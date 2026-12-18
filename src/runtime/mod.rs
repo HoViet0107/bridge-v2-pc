@@ -519,6 +519,7 @@ pub struct RuntimeSnapshot {
     pub add_project_browsing: bool,
     pub default_workspace_browsing: bool,
     pub retry_backoff_in_flight: bool,
+    pub auto_transition_in_flight: bool,
     pub cached_fs: CachedWorkspaceFsInfo,
 }
 
@@ -827,6 +828,7 @@ impl RuntimeInner {
                 add_project_browsing: false,
                 default_workspace_browsing: false,
                 retry_backoff_in_flight: false,
+                auto_transition_in_flight: false,
                 cached_fs: initial_cached_fs,
             },
             governance,
@@ -9696,6 +9698,7 @@ impl OrchestrationRuntimeCtx {
 
         {
             let mut g = self.inner.lock().unwrap();
+            g.snapshot.auto_transition_in_flight = false;
             g.push_event(
                 "ORCH-DISP",
                 slot_id.display_name(),
@@ -12531,6 +12534,36 @@ impl OrchestrationRuntimeCtx {
                     true
                 }
             };
+            let _auto_transition_guard = {
+                let mut g = ctx.inner.lock().unwrap();
+                let will_auto_chain = confirmed_stop
+                    && g.orchestration
+                        .control
+                        .execution_mode
+                        .auto_continues_after_operation()
+                    && !g.orchestration.control.manual_pause_active
+                    && !g.orchestration.control.control_state.blocks_new_dispatch();
+                if will_auto_chain {
+                    g.snapshot.auto_transition_in_flight = true;
+                }
+                let inner_t = Arc::clone(&ctx.inner);
+                let upd_t = Arc::clone(&ctx.on_update);
+                ResetOnDrop::new(move || {
+                    let snap_opt = {
+                        let mut g = inner_t.lock().unwrap();
+                        if g.snapshot.auto_transition_in_flight {
+                            g.snapshot.auto_transition_in_flight = false;
+                            Some(g.snapshot.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(snap) = snap_opt {
+                        (upd_t)(snap);
+                    }
+                })
+            };
+
             let final_state = ctx.finalize_orchestrated_operation(
                 &op_id,
                 &attempt_id,
@@ -12687,6 +12720,7 @@ impl OrchestrationRuntimeCtx {
                         let (backoff_tx, backoff_rx) = oneshot::channel::<()>();
                         {
                             let mut g = ctx.inner.lock().unwrap();
+                            g.snapshot.auto_transition_in_flight = false;
                             g.snapshot.retry_backoff_in_flight = true;
                             g.retry_backoff_cancel = Some(backoff_tx);
                         }
@@ -12728,6 +12762,7 @@ impl OrchestrationRuntimeCtx {
                     if let Err(halt_reason) = ctx.step_next_orchestration(&workspace) {
                         let ctrl_opt = {
                             let mut g = ctx.inner.lock().unwrap();
+                            g.snapshot.auto_transition_in_flight = false;
                             if !g.orchestration.control.manual_pause_active
                                 && !g.orchestration.control.control_state.blocks_new_dispatch()
                             {

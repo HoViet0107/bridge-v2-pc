@@ -274,7 +274,10 @@ fn detect_task_user_wait_signature(
     ) {
         return None;
     }
-    if snap.codex_mediating_permission || snap.retry_backoff_in_flight {
+    if snap.codex_mediating_permission
+        || snap.retry_backoff_in_flight
+        || snap.auto_transition_in_flight
+    {
         return None;
     }
 
@@ -315,16 +318,42 @@ fn detect_task_user_wait_signature(
         return Some((sig, "amber".into(), title, body));
     }
 
-    // 2. Write / Command Approval (`OperationState::Waiting(WaitingApproval)` or pending governance approval)
+    // 2. Scope Expansion (`modify_task_target_scope` Pending DA3) & Write/Command Approval (`WaitingApproval`)
+    let pending_scope_app = snap.governance.approvals.iter().find(|a| {
+        a.task_id == t.task_id
+            && a.action_kind == "modify_task_target_scope"
+            && a.status == ApprovalStatus::Pending
+    });
+    if let Some(scope_ap) = pending_scope_app {
+        let sig = format!("scope_approval:{}:{}", t.task_id, scope_ap.approval_id);
+        let title = if vi {
+            format!("Quy trình {} chờ bạn duyệt mở rộng phạm vi", t.task_id)
+        } else {
+            format!("Workflow {} waiting for scope approval", t.task_id)
+        };
+        let body = if vi {
+            format!(
+                "Bước '{}' đề nghị mở rộng danh sách tệp được phép sửa. Mở Quy trình để xem và phê duyệt DA3.",
+                short_title
+            )
+        } else {
+            format!(
+                "Step '{}' requested target scope expansion. Open Workflows to review and approve.",
+                short_title
+            )
+        };
+        return Some((sig, "amber".into(), title, body));
+    }
+
     let waiting_app_op = task_ops.iter().copied().find(|o| {
         o.state == OperationState::Waiting
             && o.waiting_reason == Some(WaitingReason::WaitingApproval)
     });
-    let pending_gov_app = snap
-        .governance
-        .approvals
-        .iter()
-        .find(|a| a.task_id == t.task_id && a.status == ApprovalStatus::Pending);
+    let pending_gov_app = snap.governance.approvals.iter().find(|a| {
+        a.task_id == t.task_id
+            && a.action_kind != "modify_task_target_scope"
+            && a.status == ApprovalStatus::Pending
+    });
     if waiting_app_op.is_some() || pending_gov_app.is_some() {
         let sig_key = waiting_app_op
             .map(|o| o.operation_id.as_str())
@@ -588,11 +617,36 @@ fn detect_task_user_wait_signature(
     None
 }
 
+fn slot_running_internal_work(snap: &RuntimeSnapshot, sid: SlotId) -> bool {
+    let orch_active = snap.orchestration.control.active_execution_op_id.is_some();
+    let orch_owner = snap.orchestration.control.active_execution_owner_slot;
+    if orch_active && orch_owner == Some(sid) {
+        return true;
+    }
+    if snap
+        .orchestration
+        .operations
+        .iter()
+        .any(|o| o.slot_id == sid && o.state.is_in_flight())
+    {
+        return true;
+    }
+    if sid == SlotId::Codex {
+        let view = snap.slot(SlotId::Codex);
+        if snap.codex_mediating_permission || view.current_assignment.contains("Codex (DA2)") {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 struct NotificationTracker {
     seeded: bool,
     prev_slot_states: [SlotOperationState; 6],
     prev_slot_was_orch: [bool; 6],
+    prev_slot_attempt_counts: [usize; 6],
+    prev_slot_last_msg_ids: [u64; 6],
     prev_task_states: HashMap<String, TaskState>,
     prev_task_wait_sigs: HashMap<String, String>,
     prev_completed_ops: HashSet<String>,
@@ -605,6 +659,8 @@ impl Default for NotificationTracker {
             seeded: false,
             prev_slot_states: [SlotOperationState::Idle; 6],
             prev_slot_was_orch: [false; 6],
+            prev_slot_attempt_counts: [0; 6],
+            prev_slot_last_msg_ids: [0; 6],
             prev_task_states: HashMap::new(),
             prev_task_wait_sigs: HashMap::new(),
             prev_completed_ops: HashSet::new(),
@@ -616,17 +672,22 @@ impl Default for NotificationTracker {
 impl NotificationTracker {
     fn seed_from_snapshot(&mut self, snap: &RuntimeSnapshot) {
         let vi = is_vi(snap);
-        let orch_owner = snap.orchestration.control.active_execution_owner_slot;
-        let orch_active = snap.orchestration.control.active_execution_op_id.is_some();
         for sid in SlotId::ALL {
             let idx = sid.as_index();
-            let st = snap.slot(sid).operation_state;
+            let view = snap.slot(sid);
+            let st = view.operation_state;
             self.prev_slot_states[idx] = st;
             self.prev_slot_was_orch[idx] = matches!(
                 st,
                 SlotOperationState::Sending | SlotOperationState::Cancelling
-            ) && orch_active
-                && orch_owner == Some(sid);
+            ) && slot_running_internal_work(snap, sid);
+            self.prev_slot_attempt_counts[idx] = snap
+                .orchestration
+                .attempts
+                .iter()
+                .filter(|a| a.slot_id == sid)
+                .count();
+            self.prev_slot_last_msg_ids[idx] = view.messages.last().map(|m| m.id).unwrap_or(0);
         }
         self.prev_task_states.clear();
         self.prev_task_wait_sigs.clear();
@@ -654,10 +715,33 @@ impl NotificationTracker {
             return Vec::new();
         }
 
+        // Hold transient transitions between auto-chained workflow steps so we never emit a premature
+        // blocked/stopped push while Bridge immediately dispatches the next step or Codex (DA2) arbitration.
+        if snap.auto_transition_in_flight {
+            for sid in SlotId::ALL {
+                let idx = sid.as_index();
+                let st = snap.slot(sid).operation_state;
+                if matches!(st, SlotOperationState::Sending | SlotOperationState::Cancelling)
+                    && slot_running_internal_work(snap, sid)
+                {
+                    self.prev_slot_was_orch[idx] = true;
+                }
+                self.prev_slot_states[idx] = st;
+            }
+            return Vec::new();
+        }
+
         let vi = is_vi(snap);
         let mut events = Vec::new();
-        let orch_owner = snap.orchestration.control.active_execution_owner_slot;
         let orch_active = snap.orchestration.control.active_execution_op_id.is_some();
+        let workflow_still_running = orch_active
+            || snap.codex_mediating_permission
+            || snap.retry_backoff_in_flight
+            || snap
+                .orchestration
+                .operations
+                .iter()
+                .any(|o| o.state.is_in_flight());
 
         // Pre-scan workflow task milestones AND operation-level user-wait halts FIRST so if an autonomous
         // Agent turn ends and the workflow simultaneously halts (even with `t.state == InProgress/Ready`),
@@ -677,24 +761,37 @@ impl NotificationTracker {
                 match t.state {
                     TaskState::Accepted => {
                         milestone_fired_for_task.insert(t.task_id.clone());
+                        let awaiting_user_acceptance = !t.user_accepted && !workflow_still_running;
                         milestone_events.push(AppNotificationEvent {
                             tone: "blue".into(),
-                            title: if vi {
-                                format!("{} đã đạt duyệt kỹ thuật — chờ bạn nghiệm thu", t.task_id)
+                            title: if awaiting_user_acceptance {
+                                if vi {
+                                    format!("{} đã đạt duyệt kỹ thuật — chờ bạn nghiệm thu", t.task_id)
+                                } else {
+                                    format!("{} passed Codex Technical Review", t.task_id)
+                                }
+                            } else if vi {
+                                format!("Bước {} đạt duyệt kỹ thuật — đang tự chạy bước tiếp", t.task_id)
                             } else {
-                                format!("{} passed Codex Technical Review", t.task_id)
+                                format!("{} passed technical review — advancing", t.task_id)
                             },
-                            body: if vi {
-                                format!("Bước '{}' đã sẵn sàng để bạn mở xem và bấm Nghiệm thu.", short_title)
+                            body: if awaiting_user_acceptance {
+                                if vi {
+                                    format!("Bước '{}' đã sẵn sàng để bạn mở xem và bấm Nghiệm thu.", short_title)
+                                } else {
+                                    format!("'{}' is ready for your final User Acceptance.", short_title)
+                                }
+                            } else if vi {
+                                format!("Bước '{}' đã đạt kiểm chứng; quy trình đang tự chạy tiếp.", short_title)
                             } else {
-                                format!("'{}' is ready for your final User Acceptance.", short_title)
+                                format!("'{}' passed technical review; continuing workflow automatically.", short_title)
                             },
                             target_page: 1,
                             target_slot: -1,
                             target_task_id: t.task_id.clone(),
                             target_turn_id: String::new(),
                             target_plan_uid: String::new(),
-                            allow_sound_and_lockscreen: true,
+                            allow_sound_and_lockscreen: awaiting_user_acceptance,
                         });
                     }
                     TaskState::Completed => {
@@ -716,7 +813,7 @@ impl NotificationTracker {
                             target_task_id: t.task_id.clone(),
                             target_turn_id: String::new(),
                             target_plan_uid: String::new(),
-                            allow_sound_and_lockscreen: true,
+                            allow_sound_and_lockscreen: false, // SILENT in-app N1 only after user acceptance
                         });
                     }
                     _ => {}
@@ -746,20 +843,38 @@ impl NotificationTracker {
         self.prev_task_states = next_task_map;
         self.prev_task_wait_sigs = next_wait_sigs;
 
-        // 1. Direct Manual Chat turn completions (excluding orchestrated ops & Sidecar Translator)
+        // 1. Direct Manual Chat turn completions (excluding orchestrated ops, Codex DA2 internal turns & Sidecar Translator)
         for sid in SlotId::ALL {
             let idx = sid.as_index();
             let prev_st = self.prev_slot_states[idx];
             let was_orch = self.prev_slot_was_orch[idx];
+            let prev_attempts = self.prev_slot_attempt_counts[idx];
+            let prev_last_msg_id = self.prev_slot_last_msg_ids[idx];
             let view = snap.slot(sid);
             let cur_st = view.operation_state;
+            let cur_attempts = snap
+                .orchestration
+                .attempts
+                .iter()
+                .filter(|a| a.slot_id == sid)
+                .count();
+            let cur_last_msg = view.messages.last();
+            let cur_last_msg_id = cur_last_msg.map(|m| m.id).unwrap_or(0);
+            let is_new_da2_card = cur_last_msg_id != prev_last_msg_id
+                && cur_last_msg.is_some_and(|m| {
+                    m.body.contains("[DA2")
+                        || m.body.contains("[Codex DA2")
+                        || m.body.contains("Codex (DA2)")
+                });
+            let is_internal_turn =
+                was_orch || cur_attempts > prev_attempts || slot_running_internal_work(snap, sid) || is_new_da2_card;
             let now_inflight = matches!(
                 cur_st,
                 SlotOperationState::Sending | SlotOperationState::Cancelling
             );
 
             if now_inflight {
-                if orch_active && orch_owner == Some(sid) {
+                if slot_running_internal_work(snap, sid) || cur_attempts > prev_attempts {
                     self.prev_slot_was_orch[idx] = true;
                 } else if !matches!(
                     prev_st,
@@ -772,8 +887,9 @@ impl NotificationTracker {
                 SlotOperationState::Sending | SlotOperationState::Cancelling
             ) {
                 self.prev_slot_was_orch[idx] = false;
-                // Deduplication: if this slot was running an orchestrated op, never emit a duplicate chat notification
-                if !was_orch {
+                // Deduplication: if this slot was running an orchestrated op or internal Codex DA2 arbitration,
+                // never emit a duplicate direct chat notification!
+                if !is_internal_turn {
                     if cur_st == SlotOperationState::Unknown || view.error.is_some() {
                         events.push(AppNotificationEvent {
                             tone: "amber".into(),
@@ -851,21 +967,24 @@ impl NotificationTracker {
                                 target_task_id: String::new(),
                                 target_turn_id: String::new(),
                                 target_plan_uid: proposed_plan_uid.unwrap_or_default(),
-                                allow_sound_and_lockscreen: true,
+                                // Push/chime ONLY when Codex proposes a plan awaiting user approval;
+                                // plain chat replies stay silent in-app (N1).
+                                allow_sound_and_lockscreen: has_plan,
                             });
                         }
                     }
                 }
             }
             self.prev_slot_states[idx] = cur_st;
+            self.prev_slot_attempt_counts[idx] = cur_attempts;
+            self.prev_slot_last_msg_ids[idx] = cur_last_msg_id;
         }
 
         // 2. Append workflow milestones collected above
         events.extend(milestone_events);
 
-        // 3. Step Handoff & Autonomous Progress / Retry notifications
-        // - ManualTaskExecution (`notify_on_handoff`): user is waiting to click next step -> sound/lockscreen allowed.
-        // - Autonomous modes (`SelectedTaskExecution` / `BoundedAuto`): auto-retry & auto-step transitions are SILENT in-app only!
+        // 3. Step Progress & Retry notifications — strictly SILENT in-app only (`allow_sound_and_lockscreen = false`)!
+        // Only actual stops for approval, permission, error/block, or user acceptance use sound/push (`milestone_events`).
         let mut next_completed_ops = HashSet::new();
         let mut next_op_retries = HashMap::with_capacity(snap.orchestration.operations.len());
         let exec_mode = snap.orchestration.control.execution_mode;
@@ -925,16 +1044,6 @@ impl NotificationTracker {
             if op.state == OperationState::Completed {
                 let newly_done = !self.prev_completed_ops.contains(&op.operation_id);
                 next_completed_ops.insert(op.operation_id.clone());
-                let next_step_actually_running = snap
-                    .orchestration
-                    .control
-                    .active_execution_op_id
-                    .is_some()
-                    || snap
-                        .orchestration
-                        .operations
-                        .iter()
-                        .any(|o| o.state.is_in_flight());
                 if newly_done
                     && !milestone_fired_for_task.contains(&op.task_id)
                     && !currently_waiting_tasks.contains(&op.task_id)
@@ -944,7 +1053,7 @@ impl NotificationTracker {
                             tone: "blue".into(),
                             title: if vi {
                                 format!(
-                                    "Bước {} ({}) đã xong — chờ bạn chạy tiếp",
+                                    "Bước {} ({}) đã xong — sẵn sàng chạy tiếp",
                                     localized_op_kind_short(op.kind, true),
                                     op.slot_id.display_name()
                                 )
@@ -957,20 +1066,20 @@ impl NotificationTracker {
                             },
                             body: if vi {
                                 format!(
-                                    "{} đang chờ bạn bấm Chạy Bước tiếp theo.",
+                                    "{} đã xong lượt này. Mở Quy trình khi bạn muốn chạy bước tiếp theo.",
                                     op.task_id
                                 )
                             } else {
-                                format!("{} is ready for the next manual step.", op.task_id)
+                                format!("{} completed this step.", op.task_id)
                             },
                             target_page: 1,
                             target_slot: -1,
                             target_task_id: op.task_id.clone(),
                             target_turn_id: String::new(),
                             target_plan_uid: String::new(),
-                            allow_sound_and_lockscreen: true,
+                            allow_sound_and_lockscreen: false, // SILENT in-app N1 only!
                         });
-                    } else if is_auto_mode && next_step_actually_running {
+                    } else if is_auto_mode && workflow_still_running {
                         events.push(AppNotificationEvent {
                             tone: "blue".into(),
                             title: if vi {
@@ -1111,6 +1220,23 @@ fn classify_notification_event(
     ev: &AppNotificationEvent,
     vi: bool,
 ) -> (&'static str, &'static str, &'static str, String) {
+    // Any silent event (autonomous progress, auto-retries, normal chat replies, final Completed log)
+    // MUST stay strictly N1 In-App without sound, floating banner popup, or ntfy lockscreen push!
+    if !ev.allow_sound_and_lockscreen {
+        let cat = if !ev.target_task_id.is_empty() {
+            "workflow_progress"
+        } else if ev.target_page == 0 {
+            "agent_reply"
+        } else {
+            "system"
+        };
+        let cta_kind = if ev.target_page == 0 {
+            "open_interaction"
+        } else {
+            "open_workflow"
+        };
+        return ("N1", cat, cta_kind, String::new());
+    }
     let lower_title = ev.title.to_ascii_lowercase();
     if ev.tone == "red" {
         let lbl = if vi { "Kiểm tra ngay" } else { "Inspect" };
@@ -1140,24 +1266,21 @@ fn classify_notification_event(
         let lbl = if vi { "Mở nghiệm thu ->" } else { "Open Acceptance ->" };
         return ("N3", "user_acceptance", "open_acceptance", lbl.to_string());
     }
-    if ev.allow_sound_and_lockscreen {
-        let cta_kind = if ev.target_page == 0 {
-            "open_interaction"
+    let cta_kind = if ev.target_page == 0 {
+        "open_interaction"
+    } else {
+        "open_workflow"
+    };
+    let lbl = if vi {
+        if ev.target_page == 0 {
+            "Mở hội thoại ->"
         } else {
-            "open_workflow"
-        };
-        let lbl = if vi {
-            if ev.target_page == 0 {
-                "Mở hội thoại ->"
-            } else {
-                "Mở quy trình ->"
-            }
-        } else {
-            "Open ->"
-        };
-        return ("N2", "agent_reply", cta_kind, lbl.to_string());
-    }
-    ("N1", "system", "open_workflow", String::new())
+            "Mở quy trình ->"
+        }
+    } else {
+        "Open ->"
+    };
+    ("N3", "agent_reply", cta_kind, lbl.to_string())
 }
 
 fn notification_category_enabled(settings: &AppSettingsRecord, category: &str, level: &str) -> bool {
@@ -21804,5 +21927,191 @@ VERDICT: PASS",
             should_play_notification_chime_at(&qh_cfg, &ev_plan, 10, 15),
             "N3 chime should play normally outside Quiet Hours"
         );
+    }
+
+    #[test]
+    fn fix4_strict_push_vs_silent_inapp_notification_classification() {
+        let tmp_ws = std::env::temp_dir().join(format!("bridge_fix4_notif_ws_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(tmp_ws.join("src")).unwrap();
+        std::fs::write(tmp_ws.join("src").join("app.ts"), "export const x = 1;\n").unwrap();
+        let ws_str = tmp_ws.to_string_lossy().to_string();
+        let (store, db_path) = temp_store("fix4_notif");
+        let rt = RuntimeManager::new(store, Arc::new(|_| {})).expect("rt init");
+        let mut tracker = NotificationTracker::default();
+
+        let (task1, _ops1) = rt
+            .create_orchestrated_task(
+                "Bước 1 Flowcard".into(),
+                "Xác minh không spam push".into(),
+                "Fix4Proj".into(),
+                ws_str.clone(),
+                vec!["src/app.ts".into()],
+                vec![],
+                SlotId::Neon,
+                SlotId::Carbon,
+                false,
+            )
+            .expect("task1");
+        let (task2, _ops2) = rt
+            .create_orchestrated_task(
+                "Bước 2 Flowcard".into(),
+                "Xác minh bước kế".into(),
+                "Fix4Proj".into(),
+                ws_str,
+                vec!["src/app.ts".into()],
+                vec![task1.task_id.clone()],
+                SlotId::Neon,
+                SlotId::Carbon,
+                false,
+            )
+            .expect("task2");
+
+        let mut snap = rt.snapshot();
+        snap.app_settings.language = "vi".into();
+        snap.orchestration.control.execution_mode = ExecutionMode::SelectedTaskExecution;
+        tracker.seed_from_snapshot(&snap);
+
+        // 1. Plain non-plan chat reply -> SILENT In-App N1 (no push/sound)
+        snap.slot_mut(SlotId::Neon).operation_state = SlotOperationState::Sending;
+        assert!(tracker.observe(&snap).is_empty());
+        snap.slot_mut(SlotId::Neon).operation_state = SlotOperationState::Idle;
+        let evs_chat = tracker.observe(&snap);
+        assert_eq!(evs_chat.len(), 1);
+        assert!(!evs_chat[0].allow_sound_and_lockscreen, "Plain chat reply must be silent in-app only");
+        assert_eq!(classify_notification_event(&evs_chat[0], true).0, "N1");
+
+        // 2. Internal Codex (DA2) arbitration turn -> ZERO direct chat reply notifications
+        snap.codex_mediating_permission = true;
+        snap.slot_mut(SlotId::Codex).current_assignment = "Codex (DA2) · đang thẩm định".into();
+        snap.slot_mut(SlotId::Codex).operation_state = SlotOperationState::Sending;
+        assert!(tracker.observe(&snap).is_empty());
+        snap.codex_mediating_permission = false;
+        snap.slot_mut(SlotId::Codex).current_assignment.clear();
+        snap.slot_mut(SlotId::Codex).operation_state = SlotOperationState::Idle;
+        assert!(
+            tracker.observe(&snap).is_empty(),
+            "Internal Codex (DA2) turn must never emit 'Codex đã trả lời xong'"
+        );
+
+        // 3. Transient `auto_transition_in_flight == true` between steps (even when op blocked briefly before DA2/next step)
+        //    MUST emit 0 halt/push events, then once next step starts running, only silent N1 progress!
+        snap.auto_transition_in_flight = true;
+        snap.orchestration.operations[0].state = OperationState::Blocked;
+        snap.orchestration.operations[0].blocker_reason = "Zero-change check before DA2".into();
+        assert!(
+            tracker.observe(&snap).is_empty(),
+            "Transient auto_transition_in_flight gap must NOT trigger premature blocked push"
+        );
+        snap.auto_transition_in_flight = false;
+        snap.orchestration.operations[0].state = OperationState::Completed;
+        snap.orchestration.operations[0].blocker_reason.clear();
+        snap.orchestration.operations[1].state = OperationState::Running;
+        snap.orchestration.control.active_execution_op_id =
+            Some(snap.orchestration.operations[1].operation_id.clone());
+        let evs_chain = tracker.observe(&snap);
+        assert_eq!(evs_chain.len(), 1);
+        assert!(!evs_chain[0].allow_sound_and_lockscreen);
+        assert_eq!(classify_notification_event(&evs_chain[0], true).0, "N1");
+
+        // 4. Task 1 reaches Accepted WHILE Task 2 is still running (`workflow_still_running == true`) -> SILENT In-App N1
+        snap.orchestration
+            .tasks
+            .iter_mut()
+            .find(|t| t.task_id == task1.task_id)
+            .unwrap()
+            .state = TaskState::Accepted;
+        let evs_mid_acc = tracker.observe(&snap);
+        assert_eq!(evs_mid_acc.len(), 1);
+        assert!(!evs_mid_acc[0].allow_sound_and_lockscreen, "Mid-chain step acceptance must stay silent while next step runs");
+        assert_eq!(classify_notification_event(&evs_mid_acc[0], true).0, "N1");
+
+        // 5. Task 2 reaches Accepted AND workflow stops awaiting user DA3 acceptance -> Push + Sound N3!
+        snap.orchestration.control.active_execution_op_id = None;
+        snap.orchestration.control.active_execution_owner_slot = None;
+        for o in &mut snap.orchestration.operations {
+            if o.state.is_in_flight() {
+                o.state = OperationState::Completed;
+            }
+        }
+        snap.orchestration
+            .tasks
+            .iter_mut()
+            .find(|t| t.task_id == task2.task_id)
+            .unwrap()
+            .state = TaskState::Accepted;
+        let evs_final_acc = tracker.observe(&snap);
+        assert_eq!(evs_final_acc.len(), 1);
+        assert!(evs_final_acc[0].allow_sound_and_lockscreen, "Stopped final Acceptance gate MUST allow push & sound");
+        assert_eq!(evs_final_acc[0].target_task_id, task2.task_id);
+        let (lvl_acc, cat_acc, _, _) = classify_notification_event(&evs_final_acc[0], true);
+        assert_eq!(lvl_acc, "N3");
+        assert_eq!(cat_acc, "user_acceptance");
+
+        // 6. Task 2 transitions to Completed after user clicks Accept -> SILENT In-App N1 (no redundant push)
+        {
+            let t2_mut = snap
+                .orchestration
+                .tasks
+                .iter_mut()
+                .find(|t| t.task_id == task2.task_id)
+                .unwrap();
+            t2_mut.user_accepted = true;
+            t2_mut.state = TaskState::Completed;
+        }
+        let evs_completed = tracker.observe(&snap);
+        assert_eq!(evs_completed.len(), 1);
+        assert!(!evs_completed[0].allow_sound_and_lockscreen);
+        assert_eq!(classify_notification_event(&evs_completed[0], true).0, "N1");
+
+        // 7. Pending DA3 Scope Expansion -> Push + Sound N3
+        let mut snap_scope = rt.snapshot();
+        snap_scope.app_settings.language = "vi".into();
+        let mut scope_tracker = NotificationTracker::default();
+        scope_tracker.seed_from_snapshot(&snap_scope);
+        snap_scope
+            .orchestration
+            .tasks
+            .iter_mut()
+            .find(|t| t.task_id == task1.task_id)
+            .unwrap()
+            .state = TaskState::Blocked;
+        snap_scope.governance.approvals.push(governance::ApprovalRecord {
+            approval_id: "AP-SCOPE-FIX4".into(),
+            action_kind: "modify_task_target_scope".into(),
+            target_slot_id: String::new(),
+            project_id: "Fix4Proj".into(),
+            workspace_path: String::new(),
+            task_id: task1.task_id.clone(),
+            session_generation: 0,
+            scope: governance::ApprovalScope::Task,
+            status: governance::ApprovalStatus::Pending,
+            granted_by: String::new(),
+            requested_reason: "Cần mở rộng phạm vi sang tệp kiểm thử".into(),
+            decision_note: String::new(),
+            conditions: vec![],
+            created_at: "2026-12-18T16:00:00Z".into(),
+            decided_at: String::new(),
+            revoked_at: String::new(),
+        });
+        let evs_scope = scope_tracker.observe(&snap_scope);
+        assert_eq!(evs_scope.len(), 1);
+        assert!(evs_scope[0].title.contains("mở rộng phạm vi"));
+        assert!(evs_scope[0].allow_sound_and_lockscreen);
+        let (lvl_s, cat_s, cta_s, _) = classify_notification_event(&evs_scope[0], true);
+        assert_eq!(lvl_s, "N3");
+        assert_eq!(cat_s, "permission_request");
+        assert_eq!(cta_s, "open_scope_expansion");
+
+        // 8. Verify iOS NotificationCenterStore caps !allowSoundAndLockscreen strictly to .n1Info
+        let ios_notif = include_str!("../../v2-mobile-ios/BridgeMobile/Core/NotificationCenterStore.swift");
+        assert!(
+            ios_notif.contains("if !allowSoundAndLockscreen {")
+                && ios_notif.contains("return (.n1Info, cat, false)"),
+            "iOS NotificationCenterStore.classify must keep silent notifications strictly .n1Info"
+        );
+
+        rt.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+        let _ = std::fs::remove_file(&db_path);
     }
 }
