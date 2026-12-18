@@ -1,0 +1,465 @@
+import { I18n, Theme, DropdownOptionModel } from "../theme.slint";
+import { VectorIcon } from "icons.slint";
+
+/// Reusable single-choice Light-Theme dropdown (`PopupWindow` menu with ✓ active state,
+/// optional subtitle line, and non-clickable disabled rows). Replaces all fake cycle buttons.
+export component SelectDropdown inherits Rectangle {
+    in property <[DropdownOptionModel]> options;
+    in property <int> selected-index: 0;
+    in property <string> selected-label: "";
+    in property <string> prefix-label: "";
+    in property <string> placeholder: I18n.vi ? "Chọn…" : "Select…";
+    in property <bool> locked: false;
+    in property <bool> compact: false;
+    in property <length> popup-width: 240px;
+
+    callback selected(int, string);
+
+    height: compact ? 29px : 33px;
+    border-radius: 8px;
+    border-width: 1px;
+    background: locked ? Theme.bg-subtle
+              : (dd-ta.has-hover ? Theme.bg-hover : Theme.bg-surface);
+    border-color: locked ? Theme.border-subtle
+                : (dd-ta.has-hover ? Theme.border-strong : Theme.border-subtle);
+
+    HorizontalLayout {
+        padding-left: compact ? 9px : 11px;
+        padding-right: compact ? 8px : 10px;
+        spacing: 6px;
+        alignment: space-between;
+
+        HorizontalLayout {
+            spacing: 4px;
+            horizontal-stretch: 1;
+            min-width: 0px;
+
+            if root.prefix-label != "": Text {
+                text: root.prefix-label;
+                font-size: compact ? 11.5px : 12px;
+                font-weight: 500;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: root.selected-label != "" ? root.selected-label : root.placeholder;
+                font-size: compact ? 11.5px : 12.5px;
+                font-weight: 600;
+                color: root.locked ? Theme.text-secondary
+                     : (root.selected-label != "" ? Theme.text-primary : Theme.text-muted);
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        VectorIcon {
+            kind: root.locked ? "lock" : "chevron-down";
+            icon-size: 12px;
+            stroke-color: Theme.text-muted;
+            y: (parent.height - self.height) / 2;
+        }
+    }
+
+    dd-ta := TouchArea {
+        enabled: !root.locked && root.options.length > 0;
+        mouse-cursor: (!root.locked && root.options.length > 0) ? pointer : default;
+        clicked => { dd-popup.show(); }
+    }
+
+    dd-popup := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: Math.max(root.width, root.popup-width);
+
+        Rectangle {
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            background: Theme.bg-surface;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: #0f172a1c;
+            drop-shadow-offset-y: 4px;
+
+            VerticalLayout {
+                padding: 5px;
+                spacing: 2px;
+
+                for opt[idx] in root.options: Rectangle {
+                    border-radius: 7px;
+                    background: opt.disabled ? transparent
+                              : idx == root.selected-index ? Theme.accent-blue-soft
+                              : (opt-ta.has-hover ? Theme.bg-hover : transparent);
+
+                    HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 10px;
+                        padding-top: opt.subtitle != "" ? 7px : 7px;
+                        padding-bottom: opt.subtitle != "" ? 7px : 7px;
+                        spacing: 8px;
+
+                        Rectangle {
+                            width: 14px;
+                            height: 14px;
+                            y: opt.subtitle != "" ? 2px : (parent.height - self.height) / 2;
+                            background: transparent;
+
+                            if idx == root.selected-index && !opt.disabled: VectorIcon {
+                                kind: "check";
+                                icon-size: 13px;
+                                stroke-color: Theme.accent-blue;
+                                x: 0px;
+                                y: 0px;
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+
+                            Text {
+                                text: opt.label;
+                                font-size: 12px;
+                                font-weight: idx == root.selected-index && !opt.disabled ? 600 : 500;
+                                color: opt.disabled ? Theme.text-subtle
+                                     : idx == root.selected-index ? Theme.accent-blue
+                                     : Theme.text-primary;
+                                overflow: elide;
+                            }
+
+                            if opt.subtitle != "": Text {
+                                text: opt.subtitle;
+                                font-size: 10.5px;
+                                color: opt.disabled ? Theme.text-subtle : Theme.text-muted;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    opt-ta := TouchArea {
+                        enabled: !opt.disabled;
+                        mouse-cursor: opt.disabled ? not-allowed : pointer;
+                        clicked => {
+                            root.selected(idx, opt.id);
+                            dd-popup.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component PillBadge inherits Rectangle {
+    in property <string> text;
+    in property <string> tone: "gray"; // gray | blue | amber | green | red
+    in property <bool> show-dot: false;
+
+    height: 22px;
+    horizontal-stretch: 0;
+    border-radius: 11px;
+    border-width: 1px;
+    background: tone == "blue" ? Theme.accent-blue-soft
+              : tone == "amber" ? Theme.status-amber-bg
+              : tone == "green" ? Theme.status-green-bg
+              : tone == "red" ? Theme.status-red-bg
+              : Theme.status-gray-bg;
+    border-color: tone == "blue" ? Theme.accent-blue-border
+                : tone == "amber" ? Theme.status-amber-border
+                : tone == "green" ? Theme.status-green-border
+                : tone == "red" ? Theme.status-red-border
+                : Theme.status-gray-border;
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        spacing: 5px;
+        alignment: center;
+
+        if show-dot: Rectangle {
+            width: 7px;
+            height: 7px;
+            border-radius: 3.5px;
+            y: (parent.height - self.height) / 2;
+            background: tone == "green" ? Theme.status-green-dot
+                      : tone == "amber" ? Theme.status-amber-dot
+                      : tone == "red" ? Theme.status-red
+                      : tone == "blue" ? Theme.accent-blue
+                      : Theme.status-gray-dot;
+        }
+
+        Text {
+            text: root.text;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: tone == "blue" ? Theme.accent-blue
+                 : tone == "amber" ? Theme.status-amber
+                 : tone == "green" ? Theme.status-green
+                 : tone == "red" ? Theme.status-red
+                 : Theme.status-gray;
+        }
+    }
+}
+
+export component GovernanceLockTag inherits Rectangle {
+    in property <string> text: "Locked by Governance";
+    height: 23px;
+    horizontal-stretch: 0;
+    border-radius: 6px;
+    border-width: 1px;
+    background: Theme.accent-blue-soft;
+    border-color: Theme.accent-blue-border;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 5px;
+        alignment: center;
+
+        VectorIcon {
+            kind: "lock";
+            icon-size: 11px;
+            stroke-color: Theme.accent-blue;
+            y: (parent.height - self.height) / 2;
+        }
+
+        Text {
+            text: root.text;
+            font-size: 11px;
+            font-weight: 600;
+            color: Theme.accent-blue;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component PageHeaderBar inherits Rectangle {
+    in property <string> icon-kind;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> badge-text;
+    in property <string> badge-tone: "gray";
+
+    background: Theme.bg-surface;
+    height: 62px;
+    vertical-stretch: 0;
+
+    HorizontalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        spacing: 12px;
+        alignment: space-between;
+
+        HorizontalLayout {
+            spacing: 12px;
+            horizontal-stretch: 1;
+
+            Rectangle {
+                width: 34px;
+                height: 34px;
+                border-radius: 17px;
+                background: Theme.accent-blue-soft;
+                border-width: 1px;
+                border-color: Theme.accent-blue-border;
+                y: (parent.height - self.height) / 2;
+
+                VectorIcon {
+                    kind: root.icon-kind;
+                    icon-size: 17px;
+                    stroke-color: Theme.accent-blue;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+
+                Text {
+                    text: root.title;
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                }
+
+                Text {
+                    text: root.subtitle;
+                    font-size: 12px;
+                    color: Theme.text-muted;
+                    overflow: elide;
+                }
+            }
+        }
+
+        if root.badge-text != "": PillBadge {
+            text: root.badge-text;
+            tone: root.badge-tone;
+            y: (parent.height - self.height) / 2;
+        }
+    }
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        width: 100%;
+        background: Theme.border-subtle;
+    }
+}
+
+export component DemoNoticeBanner inherits Rectangle {
+    in property <string> notice-text;
+    height: 33px;
+    background: Theme.status-amber-bg;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 10px;
+        alignment: space-between;
+
+        Text {
+            text: "Phase 1 Visual Preview: " + root.notice-text;
+            font-size: 11.5px;
+            font-weight: 500;
+            color: Theme.status-amber;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+
+        PillBadge {
+            text: "Sample Data Only · Disconnected";
+            tone: "amber";
+            y: (parent.height - self.height) / 2;
+        }
+    }
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        width: 100%;
+        background: Theme.status-amber-border;
+    }
+}
+
+export component KvRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    spacing: 8px;
+
+    Text {
+        width: 96px;
+        text: root.label;
+        font-size: 11.5px;
+        color: Theme.text-muted;
+    }
+
+    Text {
+        text: root.value;
+        font-size: 12px;
+        font-weight: 500;
+        color: Theme.text-primary;
+        wrap: word-wrap;
+        horizontal-stretch: 1;
+    }
+}
+
+export component LightSwitch inherits Rectangle {
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    width: 38px;
+    height: 21px;
+    border-radius: 10.5px;
+    border-width: 1px;
+    background: !enabled ? Theme.bg-muted : checked ? Theme.accent-blue : #cbd5e1;
+    border-color: !enabled ? Theme.border-subtle : checked ? Theme.accent-blue : Theme.border-strong;
+
+    Rectangle {
+        width: 15px;
+        height: 15px;
+        border-radius: 7.5px;
+        y: 2px;
+        x: checked ? 19px : 2px;
+        background: #ffffff;
+        animate x { duration: 120ms; }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : not-allowed;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+export component LightActionButton inherits Rectangle {
+    in property <string> text;
+    in property <string> icon: "";
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <bool> wrap-text: false;
+    callback clicked();
+
+    height: root.wrap-text ? max(31px, btn-lay.preferred-height) : 31px;
+    min-width: 0px;
+    horizontal-stretch: 0;
+    border-radius: 7px;
+    border-width: 1px;
+    background: !enabled ? Theme.bg-muted
+              : primary ? (ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue)
+              : (ta.has-hover ? Theme.bg-hover : Theme.bg-surface);
+    border-color: !enabled ? Theme.border-subtle
+                : primary ? Theme.accent-blue
+                : danger ? Theme.status-red-border
+                : Theme.border-strong;
+
+    btn-lay := HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        padding-top: 5px;
+        padding-bottom: 5px;
+        spacing: 6px;
+        alignment: center;
+
+        if root.icon != "": VectorIcon {
+            kind: root.icon;
+            icon-size: 13px;
+            stroke-color: !enabled ? Theme.text-subtle
+                        : primary ? #ffffff
+                        : danger ? Theme.status-red
+                        : Theme.text-secondary;
+            y: (parent.height - self.height) / 2;
+        }
+
+        Text {
+            text: root.text;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            wrap: root.wrap-text ? word-wrap : no-wrap;
+            min-width: 0px;
+            color: !enabled ? Theme.text-subtle
+                 : primary ? #ffffff
+                 : danger ? Theme.status-red
+                 : Theme.text-primary;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : not-allowed;
+        clicked => { root.clicked(); }
+    }
+}

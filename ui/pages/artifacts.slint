@@ -1,0 +1,495 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { I18n, Theme, DropdownOptionModel, ArtifactModel } from "../theme.slint";
+import { VectorIcon } from "../components/icons.slint";
+import { LightActionButton, PillBadge, SelectDropdown } from "../components/common.slint";
+
+/// Original UI Artifacts page (`04-artifacts.png` & `X.12 §11`):
+/// - Top toolbar matching `04-artifacts.png`: Filter dropdowns (`Task ▾`, `Type ▾`) + Breadcrumb/Location bar + Search input + **Grid / List view toggle** (both Grid cards like `04-artifacts.png` and compact List rows!)
+/// - Clicking an artifact displays its metadata, actions, and preview in the **Right Inspector pane** (`04-artifacts.png`), keeping the shell layout 100% unified!
+export component ArtifactsPage inherits VerticalLayout {
+    in property <string> selected-project-name: "VidiSub";
+    in property <string> selected-project-path: "";
+    in property <[ArtifactModel]> artifacts;
+    in property <int> selected-artifact-index: 0;
+
+    in property <[DropdownOptionModel]> task-filter-options;
+    in property <int> selected-task-filter-index: 0;
+    in property <string> selected-task-filter-label: "All Tasks (0)";
+
+    in property <[DropdownOptionModel]> type-filter-options;
+    in property <int> selected-type-filter-index: 0;
+    in property <string> selected-type-filter-label: "All Work Products";
+
+    in property <[DropdownOptionModel]> validity-filter-options;
+    in property <int> selected-validity-filter-index: 0;
+    in property <string> selected-validity-filter-label: "Tất cả hiệu lực";
+
+    in-out property <string> search-query: "";
+    in-out property <bool> grid-view: false;
+
+    callback select-artifact(int);
+    callback select-task-filter(int, string);
+    callback select-type-filter(int, string);
+    callback select-validity-filter(int, string);
+    callback sync-bridge-docs();
+    callback open-bridge-docs-folder();
+    callback search-changed(string);
+
+    spacing: 12px;
+    padding: 14px;
+
+    // 1. Clean 2-Row Artifacts Header & Responsive Toolbar (`PC-03D`: zero overflow alongside 440px Inspector!)
+    Rectangle {
+        vertical-stretch: 0;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        background: Theme.bg-surface;
+
+        VerticalLayout {
+            padding: 12px;
+            spacing: 10px;
+
+            // Row 1: Title + Item Count Pill + Action Buttons + Danh sách / Lưới Switch
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+
+                    Rectangle {
+                        width: 32px;
+                        height: 32px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: Theme.accent-blue-border;
+                        background: Theme.accent-blue-soft;
+                        VectorIcon {
+                            kind: "artifacts";
+                            icon-size: 16px;
+                            stroke-color: Theme.accent-blue;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 1px;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                text: I18n.vi ? "Thành phẩm" : "Artifacts";
+                                font-size: 15px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                            PillBadge {
+                                text: root.artifacts.length + (I18n.vi ? " Mục" : (root.artifacts.length == 1 ? " Item" : " Items"));
+                                tone: root.artifacts.length > 0 ? "blue" : "gray";
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+                        Text {
+                            text: I18n.vi
+                                ? ("Thành phẩm, kiểm chứng và hồ sơ quyền của " + root.selected-project-name)
+                                : ("Work products, verification reports & governance for " + root.selected-project-name);
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    horizontal-stretch: 0;
+
+                    LightActionButton {
+                        icon: "refresh";
+                        text: I18n.vi ? "Đồng bộ (.bridge)" : "Sync (.bridge)";
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.sync-bridge-docs(); }
+                    }
+
+                    LightActionButton {
+                        icon: "folder";
+                        text: I18n.vi ? "Mở thư mục" : "Open Folder";
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.open-bridge-docs-folder(); }
+                    }
+
+                    // List / Grid View Segmented Toggle (`PC-03D`)
+                    Rectangle {
+                        height: 31px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 7px;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        background: Theme.bg-subtle;
+
+                        HorizontalLayout {
+                            padding: 2px;
+                            spacing: 2px;
+
+                            Rectangle {
+                                width: 30px;
+                                height: 25px;
+                                border-radius: 5px;
+                                border-width: !root.grid-view ? 1px : 0px;
+                                border-color: !root.grid-view ? Theme.accent-blue-border : transparent;
+                                background: !root.grid-view ? Theme.accent-blue-soft : transparent;
+                                VectorIcon {
+                                    kind: "list";
+                                    icon-size: 13px;
+                                    stroke-color: !root.grid-view ? Theme.accent-blue : Theme.text-muted;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.grid-view = false; }
+                                }
+                            }
+
+                            Rectangle {
+                                width: 30px;
+                                height: 25px;
+                                border-radius: 5px;
+                                border-width: root.grid-view ? 1px : 0px;
+                                border-color: root.grid-view ? Theme.accent-blue-border : transparent;
+                                background: root.grid-view ? Theme.accent-blue-soft : transparent;
+                                VectorIcon {
+                                    kind: "grid";
+                                    icon-size: 13px;
+                                    stroke-color: root.grid-view ? Theme.accent-blue : Theme.text-muted;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.grid-view = true; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            // Row 2: Responsive Filter Dropdowns + Search Input (fits comfortably in >=540px!)
+            HorizontalLayout {
+                spacing: 8px;
+
+                SelectDropdown {
+                    compact: true;
+                    horizontal-stretch: 1.1;
+                    min-width: 130px;
+                    popup-width: 300px;
+                    prefix-label: I18n.vi ? "Tác vụ:" : "Task:";
+                    options: root.task-filter-options;
+                    selected-index: root.selected-task-filter-index;
+                    selected-label: root.selected-task-filter-label;
+                    selected(idx, id) => { root.select-task-filter(idx, id); }
+                }
+
+                SelectDropdown {
+                    compact: true;
+                    horizontal-stretch: 0.9;
+                    min-width: 112px;
+                    popup-width: 220px;
+                    prefix-label: I18n.vi ? "Loại:" : "Type:";
+                    options: root.type-filter-options;
+                    selected-index: root.selected-type-filter-index;
+                    selected-label: root.selected-type-filter-label;
+                    selected(idx, id) => { root.select-type-filter(idx, id); }
+                }
+
+                SelectDropdown {
+                    compact: true;
+                    horizontal-stretch: 0.9;
+                    min-width: 112px;
+                    popup-width: 220px;
+                    prefix-label: I18n.vi ? "Hiệu lực:" : "Validity:";
+                    options: root.validity-filter-options;
+                    selected-index: root.selected-validity-filter-index;
+                    selected-label: root.selected-validity-filter-label;
+                    selected(idx, id) => { root.select-validity-filter(idx, id); }
+                }
+
+                LineEdit {
+                    horizontal-stretch: 1.1;
+                    min-width: 135px;
+                    height: 29px;
+                    font-size: 12px;
+                    placeholder-text: I18n.vi ? "Tìm tên tài liệu, mã..." : "Search artifacts...";
+                    text <=> root.search-query;
+                    edited(txt) => { root.search-changed(txt); }
+                }
+            }
+        }
+    }
+
+    // 2. Honest Empty State when zero work products match
+    if root.artifacts.length == 0: Rectangle {
+        vertical-stretch: 1;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        background: Theme.bg-surface;
+
+        VerticalLayout {
+            alignment: center;
+            padding: 36px;
+            spacing: 8px;
+
+            Rectangle {
+                width: 46px;
+                height: 46px;
+                x: (parent.width - self.width) / 2;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                background: Theme.bg-subtle;
+                VectorIcon {
+                    kind: "folder";
+                    icon-size: 22px;
+                    stroke-color: Theme.text-muted;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            Text {
+                text: I18n.vi
+                    ? ("Chưa có thành phẩm nào được ghi nhận cho dự án " + root.selected-project-name)
+                    : ("No work products recorded for " + root.selected-project-name + " yet");
+                font-size: 15px;
+                font-weight: 700;
+                color: Theme.text-primary;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: I18n.vi
+                    ? "Thực thi một quy trình đa đặc vụ hoặc cấp quyền quản trị để ghi nhận thành phẩm đã kiểm chứng. Nhấn vào mục bất kỳ để xem chi tiết tại Bảng thông tin bên phải."
+                    : "Execute an orchestrated workflow or grant a scoped governance approval to populate verified work products. Clicking any item previews it in the Right Inspector.";
+                font-size: 12px;
+                color: Theme.text-muted;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // 3. Grid View (`04-artifacts.png` 3-column responsive cards) & List View
+    if root.artifacts.length > 0: Rectangle {
+        vertical-stretch: 1;
+        min-height: 0px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        background: Theme.bg-surface;
+        clip: true;
+
+        art-sv := ScrollView {
+            width: 100%;
+            height: 100%;
+            content-width: art-sv.visible-width;
+
+            VerticalLayout {
+                width: art-sv.visible-width - 8px;
+                alignment: start;
+                padding: 0px;
+                spacing: 0px;
+
+                // Grid View (responsive 2- or 3-column cards with full visible metadata, zero blank gaps!)
+                if root.grid-view: Rectangle {
+                    property <int> cols: art-sv.visible-width >= 680px ? 3 : 2;
+                    property <length> pad: 12px;
+                    property <length> gap: 10px;
+                    property <length> card-w: max(160px, (art-sv.visible-width - 8px - 2 * pad - (cols - 1) * gap) / cols);
+                    property <length> card-h: 118px;
+                    property <int> rows-count: Math.ceil(root.artifacts.length / cols);
+
+                    vertical-stretch: 0;
+                    width: art-sv.visible-width - 8px;
+                    height: pad * 2 + rows-count * card-h + Math.max(0, rows-count - 1) * gap;
+
+                for art[idx] in root.artifacts: Rectangle {
+                    property <int> r: Math.floor(idx / cols);
+                    property <int> c: Math.mod(idx, cols);
+                    property <bool> sel: idx == root.selected-artifact-index;
+
+                    x: pad + c * (card-w + gap);
+                    y: pad + r * (card-h + gap);
+                    width: card-w;
+                    height: card-h;
+                    border-radius: 11px;
+                    border-width: sel ? 1.5px : 1px;
+                    border-color: sel ? Theme.accent-blue : Theme.border-subtle;
+                    background: sel ? Theme.accent-blue-soft : (g-ta.has-hover ? Theme.bg-hover : Theme.bg-surface);
+                    clip: true;
+
+                    VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: 100%;
+                        height: 100%;
+                        padding: 11px;
+                        spacing: 7px;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: 6px;
+                            vertical-stretch: 0;
+
+                            Rectangle {
+                                width: 30px;
+                                height: 30px;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: sel ? Theme.accent-blue-border : Theme.border-subtle;
+                                background: sel ? Theme.bg-surface : Theme.bg-subtle;
+                                VectorIcon {
+                                    kind: art.category == "Governance" ? "shield" : "file";
+                                    icon-size: 15px;
+                                    stroke-color: sel ? Theme.accent-blue : Theme.text-secondary;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                            }
+                            PillBadge {
+                                text: art.validity;
+                                tone: art.validity-tone != "" ? art.validity-tone
+                                    : (art.validity == "Verified" || art.validity == "Completed" || art.validity == "Approved" || art.validity == "Hợp lệ" || art.validity == "Đã xác minh" || art.validity == "Chuẩn VCP") ? "green"
+                                    : (art.validity == "Pending" || art.validity == "Running" || art.validity == "Superseded" || art.validity == "Đã thay thế") ? "amber"
+                                    : (art.validity == "Failed" || art.validity == "Rejected" || art.validity == "Revoked" || art.validity == "Không hợp lệ") ? "red"
+                                    : "gray";
+                                show-dot: true;
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+
+                        Text {
+                            vertical-stretch: 1;
+                            min-height: 0px;
+                            text: art.name;
+                            font-size: 12px;
+                            font-weight: 700;
+                            color: sel ? Theme.accent-blue : Theme.text-primary;
+                            wrap: word-wrap;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            vertical-stretch: 0;
+                            text: art.artifact-type + " · " + art.agent + (art.workflow-id != "" ? (" · " + art.workflow-id) : "");
+                            font-size: 10.5px;
+                            color: Theme.text-muted;
+                            overflow: elide;
+                        }
+                    }
+
+                    g-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.select-artifact(idx); }
+                    }
+                }
+            }
+
+            // Compact List View
+            if !root.grid-view: VerticalLayout {
+                vertical-stretch: 0;
+                width: art-sv.visible-width - 8px;
+                padding: 12px;
+                spacing: 6px;
+                alignment: start;
+
+                for art[idx] in root.artifacts: Rectangle {
+                    property <bool> sel: idx == root.selected-artifact-index;
+                    height: 52px;
+                    border-radius: 10px;
+                    border-width: sel ? 1.5px : 1px;
+                    border-color: sel ? Theme.accent-blue : Theme.border-subtle;
+                    background: sel ? Theme.accent-blue-soft : (l-ta.has-hover ? Theme.bg-hover : Theme.bg-surface);
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 10px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+
+                            Rectangle {
+                                width: 32px;
+                                height: 32px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                background: Theme.bg-subtle;
+                                VectorIcon {
+                                    kind: art.category == "Governance" ? "shield" : "file";
+                                    icon-size: 15px;
+                                    stroke-color: sel ? Theme.accent-blue : Theme.text-secondary;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                Text {
+                                    text: art.name;
+                                    font-size: 12.5px;
+                                    font-weight: 700;
+                                    color: sel ? Theme.accent-blue : Theme.text-primary;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: art.artifact-type + (I18n.vi ? " · Tác giả: " : " · Author: ") + art.agent + (I18n.vi ? " · Tác vụ: " : " · Task: ") + art.workflow-id;
+                                    font-size: 11px;
+                                    color: Theme.text-muted;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        PillBadge {
+                            text: art.validity;
+                            tone: art.validity-tone != "" ? art.validity-tone
+                                : (art.validity == "Verified" || art.validity == "Completed" || art.validity == "Approved" || art.validity == "Hợp lệ") ? "green"
+                                : (art.validity == "Pending" || art.validity == "Running" || art.validity == "Superseded" || art.validity == "Đã thay thế") ? "amber"
+                                : (art.validity == "Failed" || art.validity == "Rejected" || art.validity == "Revoked" || art.validity == "Không hợp lệ") ? "red"
+                                : "gray";
+                            show-dot: true;
+                            y: (parent.height - self.height) / 2;
+                        }
+                    }
+
+                    l-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.select-artifact(idx); }
+                    }
+                }
+            }
+            }
+        }
+    }
+}

@@ -1,0 +1,1238 @@
+import { ScrollView, LineEdit } from "std-widgets.slint";
+import {
+    I18n,
+    Theme,
+    DropdownOptionModel,
+    AgentSlotModel,
+    BudgetModel,
+    GovernanceRuleModel,
+    GovernanceApprovalModel,
+} from "../theme.slint";
+import { VectorIcon } from "../components/icons.slint";
+import { GovernanceLockTag, LightActionButton, PillBadge, SelectDropdown } from "../components/common.slint";
+
+/// Unified Light-Theme Agents page matching `17-agents-redesign-configuration.png` & `18-agents-redesign-permissions.png`.
+export component AgentsPage inherits VerticalLayout {
+    in property <[AgentSlotModel]> agent-slots;
+    in property <[BudgetModel]> shared-budgets;
+    in property <int> selected-agent-index: 0;
+    in property <AgentSlotModel> selected-agent;
+    in property <[DropdownOptionModel]> project-options;
+    in property <int> selected-project-index: 0;
+    in property <string> selected-project-name: "VidiSub";
+    in property <string> copied-feedback: "";
+
+    // Real single-choice dropdown options for selected slot (no fake cycle buttons!)
+    in property <[DropdownOptionModel]> provider-options;
+    in property <int> selected-provider-index: 0;
+    in property <[DropdownOptionModel]> model-options;
+    in property <int> selected-model-index: 0;
+    in property <[DropdownOptionModel]> effort-options;
+    in property <int> selected-effort-index: 0;
+    in property <[DropdownOptionModel]> role-options;
+    in property <int> selected-role-index: 0;
+
+    // Governance / Permissions state
+    in property <string> gov-slot-assigned-role-label: "Chief Supervisor";
+    in property <string> gov-slot-authority-label: "Technical Authority";
+    in property <string> gov-slot-ownership-label: "Idle (No active write lock)";
+    in property <string> gov-slot-ownership-tone: "gray";
+    in property <bool> gov-slot-needs-ownership-reconcile: false;
+    in-out property <string> gov-reconcile-note: "";
+    in property <string> gov-reconcile-feedback: "";
+    in property <bool> gov-reconcile-feedback-error: false;
+    in property <[GovernanceRuleModel]> gov-applicable-rules;
+    in property <[GovernanceApprovalModel]> gov-approvals;
+    in property <bool> action-busy: false;
+
+    in-out property <int> detail-tab: 0; // 0 = Configuration, 1 = Role & Permissions
+    in-out property <bool> show-safety-rules: false;
+
+    callback select-agent(int);
+    callback open-session-picker(int);
+    callback create-new-session(int);
+    callback connect-slot(int);
+    callback disconnect-slot(int);
+    callback reconnect-slot(int);
+    callback unbind-slot(int);
+    callback select-slot-provider(int, string);
+    callback select-slot-model(int, int, string);
+    callback select-slot-effort(int, int, string);
+    callback select-project(int, string);
+    callback select-slot-role(int, int, string);
+    callback clear-flexible-context();
+    callback acknowledge-unknown(int);
+    callback go-to-interaction(int);
+    callback copy-text(string);
+
+    callback gov-request-write-approval(int);
+    callback gov-approve-request(string);
+    callback gov-approve-conditional(string);
+    callback gov-reject-request(string);
+    callback gov-revoke-request(string);
+    callback gov-reconcile-ownership(int, string);
+
+    spacing: 10px;
+    padding: 14px;
+
+    // Top Info Banner (`12-agents-configuration.png`)
+    Rectangle {
+        height: 40px;
+        vertical-stretch: 0;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.accent-blue-border;
+        background: Theme.accent-blue-soft;
+
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 12px;
+            spacing: 10px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 8px;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                VectorIcon {
+                    kind: "info";
+                    icon-size: 15px;
+                    stroke-color: Theme.accent-blue;
+                    y: (parent.height - self.height) / 2;
+                }
+                Text {
+                    text: I18n.vi
+                        ? "Chỉ quản lý kết nối & quyền đặc vụ — mọi hội thoại được thực hiện tại trang Tương tác."
+                        : "Agent management only — conversations are handled exclusively in the Interaction page.";
+                    font-size: 12px;
+                    font-weight: 500;
+                    color: #1e40af;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+            }
+
+            Rectangle {
+                height: 26px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 13px;
+                border-width: 1px;
+                border-color: Theme.accent-blue-border;
+                background: ban-gti-ta.has-hover ? #dbeafe : Theme.bg-surface;
+
+                HorizontalLayout {
+                    padding-left: 11px;
+                    padding-right: 11px;
+                    spacing: 5px;
+                    Text {
+                        text: I18n.vi ? "Trang Tương tác ->" : "Interaction page ->";
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: Theme.accent-blue;
+                        vertical-alignment: center;
+                    }
+                }
+                ban-gti-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.go-to-interaction(root.selected-agent-index); }
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        vertical-stretch: 1;
+        min-height: 0px;
+        spacing: 14px;
+
+        // Left Pane: Agent Slots (5) + Open in Interaction button
+        Rectangle {
+            width: 232px;
+            horizontal-stretch: 0;
+            vertical-stretch: 1;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            background: Theme.bg-surface;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        text: I18n.vi ? "Đội hình điều phối (PAS01–PAS05)" : "Orchestration Roster (01–05)";
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: Theme.text-muted;
+                    }
+
+                    for slot[idx] in root.agent-slots: VerticalLayout {
+                        spacing: 0px;
+                        if idx < 5: Rectangle {
+                            property <bool> sel: idx == root.selected-agent-index;
+                            height: 54px;
+                            border-radius: 10px;
+                            border-width: sel ? 1.5px : 1px;
+                            border-color: sel ? Theme.accent-blue : Theme.border-subtle;
+                            background: sel ? Theme.accent-blue-soft : (slot-ta.has-hover ? Theme.bg-hover : Theme.bg-surface);
+
+                            HorizontalLayout {
+                                padding-left: 11px;
+                                padding-right: 11px;
+                                spacing: 8px;
+                                alignment: space-between;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 3px;
+                                    horizontal-stretch: 1;
+
+                                    Text {
+                                        text: (idx + 1) + ". " + slot.name;
+                                        font-size: 13px;
+                                        font-weight: sel ? 700 : 600;
+                                        color: sel ? Theme.accent-blue : Theme.text-primary;
+                                        overflow: elide;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        Rectangle {
+                                            width: 7px; height: 7px; border-radius: 3.5px;
+                                            y: (parent.height - self.height) / 2;
+                                            background: slot.connection-tone == "green" ? Theme.status-green-dot
+                                                      : slot.connection-tone == "amber" ? Theme.status-amber-dot
+                                                      : slot.connection-tone == "red" ? Theme.status-red
+                                                      : Theme.status-gray-dot;
+                                        }
+                                        Text {
+                                            text: slot.connection-status;
+                                            font-size: 11px;
+                                            color: slot.connection-tone == "green" ? Theme.status-green
+                                                 : slot.connection-tone == "red" ? Theme.status-red
+                                                 : Theme.text-muted;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+
+                                if slot.pending-approval-count > 0: Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    border-radius: 4px;
+                                    y: (parent.height - self.height) / 2;
+                                    background: Theme.status-amber-dot;
+                                }
+                            }
+
+                            slot-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.select-agent(idx); }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 4px; }
+
+                    Text {
+                        text: I18n.vi ? "Đặc vụ thử nghiệm (Agent 6)" : "Experimental Agent (Slot 6)";
+                        font-size: 11.5px;
+                        font-weight: 700;
+                        color: Theme.accent-purple;
+                    }
+
+                    for slot[idx] in root.agent-slots: VerticalLayout {
+                        spacing: 0px;
+                        if idx >= 5: Rectangle {
+                            property <bool> sel: idx == root.selected-agent-index;
+                            height: 54px;
+                            border-radius: 10px;
+                            border-width: sel ? 1.5px : 1px;
+                            border-color: sel ? Theme.accent-purple : Theme.accent-purple-border;
+                            background: sel ? Theme.accent-purple-bg : (slot6-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle);
+
+                            HorizontalLayout {
+                                padding-left: 11px;
+                                padding-right: 11px;
+                                spacing: 8px;
+                                alignment: space-between;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 3px;
+                                    horizontal-stretch: 1;
+
+                                    Text {
+                                        text: "06 · " + slot.name;
+                                        font-size: 13px;
+                                        font-weight: sel ? 700 : 600;
+                                        color: Theme.accent-purple;
+                                        overflow: elide;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        Rectangle {
+                                            width: 7px; height: 7px; border-radius: 3.5px;
+                                            y: (parent.height - self.height) / 2;
+                                            background: slot.connection-tone == "green" ? Theme.status-green-dot
+                                                      : slot.connection-tone == "amber" ? Theme.status-amber-dot
+                                                      : slot.connection-tone == "red" ? Theme.status-red
+                                                      : Theme.status-gray-dot;
+                                        }
+                                        Text {
+                                            text: slot.connection-status;
+                                            font-size: 11px;
+                                            color: Theme.text-muted;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+
+                            slot6-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.select-agent(idx); }
+                            }
+                        }
+                    }
+                }
+
+                // Bottom "Need to chat? -> Go to Interaction" card (`12-agents-configuration.png`)
+                Rectangle {
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.accent-blue-border;
+                    background: Theme.accent-blue-soft;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 7px;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            VectorIcon {
+                                kind: "interaction";
+                                icon-size: 14px;
+                                stroke-color: Theme.accent-blue;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Text {
+                                text: I18n.vi ? "Cần trò chuyện?" : "Need to chat?";
+                                font-size: 12.5px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Text {
+                            text: I18n.vi
+                                ? "Mở trang Tương tác để xem lịch sử và tiếp tục hội thoại trực tiếp với Slot này."
+                                : "Open the Interaction page to view history and continue conversations.";
+                            font-size: 10.5px;
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle {
+                            height: 30px;
+                            border-radius: 7px;
+                            border-width: 1px;
+                            border-color: Theme.accent-blue-border;
+                            background: gti-ta.has-hover ? #dbeafe : Theme.bg-surface;
+
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 6px;
+                                VectorIcon {
+                                    kind: "interaction";
+                                    icon-size: 12px;
+                                    stroke-color: Theme.accent-blue;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                Text {
+                                    text: I18n.vi ? "Mở trang Tương tác ->" : "Go to Interaction ->";
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    color: Theme.accent-blue;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            gti-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.go-to-interaction(root.selected-agent-index); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Right Pane: Selected Agent Detail (Tab 1 Configuration / Tab 2 Role & Permissions)
+        Rectangle {
+            horizontal-stretch: 1;
+            vertical-stretch: 1;
+            min-width: 0px;
+            min-height: 0px;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            background: Theme.bg-surface;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                min-height: 0px;
+
+                // Slot Header (`12-agents-configuration.png`)
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Rectangle {
+                            width: 38px;
+                            height: 38px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 19px;
+                            border-width: 1px;
+                            border-color: Theme.accent-blue-border;
+                            background: Theme.accent-blue-soft;
+                            VectorIcon {
+                                kind: root.selected-agent.id;
+                                icon-size: 18px;
+                                stroke-color: root.selected-agent.id == "codex" ? Theme.text-primary : Theme.accent-blue;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Text {
+                                text: root.selected-agent.name + " (Slot " + (root.selected-agent-index + 1) + ")";
+                                font-size: 16.5px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: root.selected-agent.provider-label + " · " + root.selected-agent.short-role;
+                                font-size: 11.5px;
+                                color: Theme.text-muted;
+                            }
+                        }
+                    }
+
+                    PillBadge {
+                        text: root.selected-agent.connection-status;
+                        tone: root.selected-agent.connection-tone;
+                        show-dot: true;
+                        y: (parent.height - self.height) / 2;
+                    }
+                }
+
+                // Tab Bar: Configuration | Role & Permissions (with live N Pending badge)
+                VerticalLayout {
+                    spacing: 0px;
+
+                    HorizontalLayout {
+                        spacing: 18px;
+                        alignment: start;
+
+                        // Tab 0: Configuration
+                        Rectangle {
+                            height: 32px;
+                            background: transparent;
+                            VerticalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: I18n.vi ? "Kết nối & Điều phối thích ứng" : "Configuration";
+                                    font-size: 12.5px;
+                                    font-weight: root.detail-tab == 0 ? 700 : 500;
+                                    color: root.detail-tab == 0 ? Theme.accent-blue : Theme.text-secondary;
+                                }
+                                Rectangle {
+                                    height: 2px;
+                                    background: root.detail-tab == 0 ? Theme.accent-blue : transparent;
+                                }
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.detail-tab = 0; }
+                            }
+                        }
+
+                        // Tab 1: Role & Permissions + Live Pending Badge
+                        Rectangle {
+                            height: 32px;
+                            background: transparent;
+                            VerticalLayout {
+                                alignment: space-between;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: I18n.vi ? "Quyền hạn & Quản trị" : "Permissions & Governance";
+                                        font-size: 12.5px;
+                                        font-weight: root.detail-tab == 1 ? 700 : 500;
+                                        color: root.detail-tab == 1 ? Theme.accent-blue : Theme.text-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.selected-agent.pending-approval-count > 0: PillBadge {
+                                        text: root.selected-agent.pending-approval-count + (I18n.vi ? " Chờ duyệt" : " Pending");
+                                        tone: "amber";
+                                    }
+                                }
+                                Rectangle {
+                                    height: 2px;
+                                    background: root.detail-tab == 1 ? Theme.accent-blue : transparent;
+                                }
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.detail-tab = 1; }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+                }
+
+                // Scrollable Tab Body
+                body-sv := ScrollView {
+                    vertical-stretch: 1;
+                    min-height: 0px;
+                    preferred-height: 0px;
+
+                    VerticalLayout {
+                        width: body-sv.visible-width - 10px;
+                        spacing: 16px;
+                        padding-bottom: 24px;
+                        alignment: start;
+
+                        // =========================================================
+                        // TAB 0: ADAPTIVE ROUTING & SESSION CONFIGURATION (Stage 1: Zero Manual Model/Effort/Provider Dropdowns!)
+                        // =========================================================
+                        if root.detail-tab == 0: VerticalLayout {
+                            spacing: 14px;
+
+                            // Row 1: Fixed Runtime Provider (PAS01..PAS05) + Adaptive Model Policy / Observed Model
+                            HorizontalLayout {
+                                spacing: 14px;
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    background: Theme.bg-subtle;
+                                    VerticalLayout {
+                                        padding: 11px;
+                                        spacing: 4px;
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            Text {
+                                                text: I18n.vi ? "Nền tảng Runtime (Cố định)" : "Runtime Provider (Fixed)";
+                                                font-size: 11.5px;
+                                                font-weight: 600;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                            }
+                                            GovernanceLockTag {
+                                                text: root.selected-agent-index == 0
+                                                    ? "PAS01"
+                                                    : (root.selected-agent-index == 5 ? "Agent 6 · Ad-hoc" : "PAS02–05");
+                                            }
+                                        }
+                                        Text {
+                                            text: root.selected-agent.provider-label;
+                                            font-size: 13px;
+                                            font-weight: 700;
+                                            color: Theme.text-primary;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    background: Theme.bg-subtle;
+                                    VerticalLayout {
+                                        padding: 11px;
+                                        spacing: 4px;
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            Text {
+                                                text: I18n.vi ? "Model (Điều phối tự động)" : "Model (Adaptive Resolver)";
+                                                font-size: 11.5px;
+                                                font-weight: 600;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                            }
+                                            PillBadge {
+                                                text: root.selected-agent.adaptive-posture-label;
+                                                tone: "blue";
+                                            }
+                                        }
+                                        Text {
+                                            text: root.selected-agent.model-label;
+                                            font-size: 13px;
+                                            font-weight: 700;
+                                            color: Theme.text-primary;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Row 2: Adaptive Minimum Sufficient Effort + Active Project Selector
+                            HorizontalLayout {
+                                spacing: 14px;
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    background: Theme.bg-subtle;
+                                    VerticalLayout {
+                                        padding: 11px;
+                                        spacing: 4px;
+                                        Text {
+                                            text: I18n.vi ? "Mức suy luận (Minimum Sufficient Effort)" : "Reasoning Effort (Minimum Sufficient)";
+                                            font-size: 11.5px;
+                                            font-weight: 600;
+                                            color: Theme.text-muted;
+                                        }
+                                        Text {
+                                            text: root.selected-agent.effort-label;
+                                            font-size: 13px;
+                                            font-weight: 700;
+                                            color: Theme.accent-blue;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: root.selected-agent.adaptive-rationale;
+                                            font-size: 10.5px;
+                                            color: Theme.text-secondary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 6px;
+                                    alignment: center;
+                                    Text {
+                                        text: I18n.vi ? "Dự án đang gắn (theo tiêu đề trên)" : "Active Project (Header Scope)";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: Theme.text-secondary;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: space-between;
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 31px;
+                                            border-radius: 8px;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            background: Theme.bg-subtle;
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                spacing: 6px;
+                                                VectorIcon { kind: "folder"; icon-size: 13px; stroke-color: Theme.accent-blue; y: (parent.height - self.height) / 2; }
+                                                Text {
+                                                    text: root.selected-project-name;
+                                                    font-size: 12px;
+                                                    font-weight: 700;
+                                                    color: Theme.text-primary;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Mở hội thoại ->" : "Open Chat ->";
+                                            primary: true;
+                                            clicked => { root.go-to-interaction(root.selected-agent-index); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Session Binding Card
+                            Rectangle {
+                                border-radius: 10px;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                background: Theme.bg-subtle;
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: I18n.vi ? "Gắn kết phiên làm việc (Session Binding)" : "Session Binding";
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { width: 88px; text: I18n.vi ? "Mã phiên:" : "Session ID:"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: root.selected-agent.session-id != "" ? root.selected-agent.session-id : (I18n.vi ? "Chưa gắn phiên" : "Unbound");
+                                            font-family: "Consolas";
+                                            font-size: 11.5px;
+                                            color: Theme.text-primary;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        if root.selected-agent.session-id != "": LightActionButton {
+                                            text: root.copied-feedback != "" ? (I18n.vi ? "Đã chép" : "Copied") : (I18n.vi ? "Chép" : "Copy");
+                                            clicked => { root.copy-text(root.selected-agent.session-id); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { width: 88px; text: I18n.vi ? "Tiêu đề:" : "Title:"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: root.selected-agent.session-title != ""
+                                                ? root.selected-agent.session-title
+                                                : (I18n.vi ? "Hãy chọn một phiên sẵn có hoặc tạo phiên mới" : "Select an existing session or start a new one");
+                                            font-size: 12px;
+                                            color: Theme.text-primary;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { width: 88px; text: I18n.vi ? "Trạng thái:" : "Status:"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: root.selected-agent.session-status + (I18n.vi ? " · Thế hệ #" : " · Gen #") + root.selected-agent.session-generation;
+                                            font-size: 12px;
+                                            font-weight: 500;
+                                            color: root.selected-agent.is-connected ? Theme.status-green : Theme.text-secondary;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    if root.selected-agent.error-text != "": Rectangle {
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: Theme.status-red-border;
+                                        background: Theme.status-red-bg;
+                                        HorizontalLayout {
+                                            padding: 8px;
+                                            Text { text: root.selected-agent.error-text; font-size: 11.5px; color: Theme.status-red; wrap: word-wrap; }
+                                        }
+                                    }
+
+                                    if root.selected-agent.warning-text != "": Rectangle {
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: Theme.status-amber-border;
+                                        background: Theme.status-amber-bg;
+                                        HorizontalLayout {
+                                            padding: 8px;
+                                            Text { text: root.selected-agent.warning-text; font-size: 11.5px; color: Theme.status-amber; wrap: word-wrap; }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+
+                                        LightActionButton {
+                                            text: I18n.vi ? "Chọn phiên khác..." : "Change Session...";
+                                            enabled: !root.selected-agent.is-busy && !root.selected-agent.is-connecting && !root.action-busy;
+                                            clicked => { root.open-session-picker(root.selected-agent-index); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "+ Tạo phiên mới..." : "+ New Session...";
+                                            enabled: !root.selected-agent.is-busy && !root.selected-agent.is-connecting && !root.action-busy;
+                                            clicked => { root.create-new-session(root.selected-agent-index); }
+                                        }
+                                        if root.selected-agent.is-connecting: LightActionButton {
+                                            icon: "stop";
+                                            text: I18n.vi ? "Hủy kết nối" : "Cancel Connect";
+                                            danger: true;
+                                            clicked => { root.disconnect-slot(root.selected-agent-index); }
+                                        }
+                                        if root.selected-agent.can-connect && !root.selected-agent.is-connected && !root.selected-agent.is-connecting: LightActionButton {
+                                            text: I18n.vi ? "Kết nối" : "Connect";
+                                            primary: true;
+                                            enabled: !root.action-busy;
+                                            clicked => { root.connect-slot(root.selected-agent-index); }
+                                        }
+                                        if root.selected-agent.can-reconnect && !root.selected-agent.is-connecting: LightActionButton {
+                                            text: I18n.vi ? "Kết nối lại" : "Reconnect";
+                                            enabled: !root.action-busy;
+                                            clicked => { root.reconnect-slot(root.selected-agent-index); }
+                                        }
+                                        if root.selected-agent.is-connected: LightActionButton {
+                                            text: I18n.vi ? "Ngắt kết nối" : "Disconnect";
+                                            danger: true;
+                                            clicked => { root.disconnect-slot(root.selected-agent-index); }
+                                        }
+                                        if root.selected-agent.can-unbind && !root.selected-agent.is-connecting: LightActionButton {
+                                            text: I18n.vi ? "Gỡ gắn phiên" : "Unbind";
+                                            enabled: !root.action-busy;
+                                            clicked => { root.unbind-slot(root.selected-agent-index); }
+                                        }
+                                        if root.selected-agent.can-clear-flexible: LightActionButton {
+                                            text: I18n.vi ? "Xóa ngữ cảnh" : "Clear Context";
+                                            enabled: !root.action-busy;
+                                            clicked => { root.clear-flexible-context(); }
+                                        }
+                                        if root.selected-agent.is-unknown: LightActionButton {
+                                            text: root.action-busy
+                                                ? (I18n.vi ? "Đang đối soát..." : "Reconciling...")
+                                                : (I18n.vi ? "Xác nhận đã đối soát" : "Acknowledge Reconciled");
+                                            primary: true;
+                                            enabled: !root.action-busy;
+                                            clicked => { root.acknowledge-unknown(root.selected-agent-index); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Slot Information 3-Column Summary Footer (`12-agents-configuration.png`)
+                            VerticalLayout {
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    VectorIcon { kind: "artifacts"; icon-size: 14px; stroke-color: Theme.text-primary; y: (parent.height - self.height) / 2; }
+                                    Text {
+                                        text: I18n.vi ? "Thông tin Slot" : "Slot Information";
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    background: Theme.bg-subtle;
+
+                                    HorizontalLayout {
+                                        padding: 12px;
+                                        spacing: 14px;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 3px;
+                                            Text { text: I18n.vi ? "Mã Slot" : "Slot ID"; font-size: 11px; color: Theme.text-muted; }
+                                            Text {
+                                                text: "Slot " + (root.selected-agent-index + 1) + " – " + root.selected-agent.name;
+                                                font-size: 12.5px;
+                                                font-weight: 600;
+                                                color: Theme.text-primary;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        Rectangle { width: 1px; background: Theme.border-subtle; }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 3px;
+                                            Text { text: I18n.vi ? "Nền tảng" : "Provider"; font-size: 11px; color: Theme.text-muted; }
+                                            Text {
+                                                text: root.selected-agent.provider-label;
+                                                font-size: 12.5px;
+                                                font-weight: 600;
+                                                color: Theme.text-primary;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        Rectangle { width: 1px; background: Theme.border-subtle; }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 3px;
+                                            Text { text: I18n.vi ? "Thời gian kết nối" : "Session Age"; font-size: 11px; color: Theme.text-muted; }
+                                            Text {
+                                                text: root.selected-agent.connected-age;
+                                                font-size: 12.5px;
+                                                font-weight: 600;
+                                                color: Theme.text-primary;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // =========================================================
+                        // TAB 1: ROLE & PERMISSIONS (Stage 1: Read-Only Dynamic Role Assignment Card!)
+                        // =========================================================
+                        if root.detail-tab == 1: VerticalLayout {
+                            spacing: 16px;
+
+                            // Section 1: Role & Write Ownership
+                            VerticalLayout {
+                                spacing: 10px;
+
+                                Text {
+                                    text: I18n.vi ? "Vai trò & Quyền ghi không gian làm việc" : "Role & Write Ownership";
+                                    font-size: 13.5px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 18px;
+                                    alignment: space-between;
+
+                                    Rectangle {
+                                        horizontal-stretch: 2;
+                                        border-radius: 10px;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+                                        background: Theme.bg-subtle;
+                                        VerticalLayout {
+                                            padding: 11px;
+                                            spacing: 4px;
+                                            HorizontalLayout {
+                                                alignment: space-between;
+                                                Text {
+                                                    text: I18n.vi ? "Vai trò hiện hành (Tự động theo bước Quy trình)" : "Active Role (Dynamic Workflow Assignment)";
+                                                    font-size: 11.5px;
+                                                    font-weight: 600;
+                                                    color: Theme.text-muted;
+                                                    vertical-alignment: center;
+                                                }
+                                                GovernanceLockTag {
+                                                    text: root.selected-agent-index == 0
+                                                        ? (I18n.vi ? "Giám sát trưởng" : "Supervisor")
+                                                        : (I18n.vi ? "Tự động theo DAG" : "Auto-Routed");
+                                                }
+                                            }
+                                            Text {
+                                                text: root.gov-slot-assigned-role-label;
+                                                font-size: 13px;
+                                                font-weight: 700;
+                                                color: Theme.text-primary;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: root.selected-agent-index == 0
+                                                    ? (I18n.vi ? "Codex giữ quyền điều phối kỹ thuật (DA2) và nghiệm thu cuối cùng." : "Codex holds Chief Technical Supervisor (DA2) authority and final review.")
+                                                    : (I18n.vi ? "Vai trò Thực thi / Kiểm chứng độc lập được gán tự động theo từng bước DAG (ngăn tự chấm chéo DEC-024)." : "Executor / Independent Verifier roles are assigned automatically per workflow step (DEC-024 SoD).");
+                                                font-size: 10.5px;
+                                                color: Theme.text-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 8px;
+
+                                        VerticalLayout {
+                                            spacing: 2px;
+                                            Text { text: I18n.vi ? "Thẩm quyền" : "Authority"; font-size: 11px; color: Theme.text-muted; }
+                                            Text { text: root.gov-slot-authority-label; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; overflow: elide; }
+                                        }
+
+                                        VerticalLayout {
+                                            spacing: 2px;
+                                            Text { text: I18n.vi ? "Khóa ghi thư mục" : "Workspace Lock"; font-size: 11px; color: Theme.text-muted; }
+                                            Text {
+                                                text: root.gov-slot-ownership-label;
+                                                font-size: 12px;
+                                                font-weight: 500;
+                                                color: root.gov-slot-ownership-tone == "amber" ? Theme.status-amber
+                                                     : root.gov-slot-ownership-tone == "blue" ? Theme.accent-blue
+                                                     : Theme.text-secondary;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Conditional Ownership Reconciliation Card (shown ONLY when reconciliation is needed!)
+                                if root.gov-slot-needs-ownership-reconcile || root.selected-agent.is-unknown: Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.status-amber-border;
+                                    background: Theme.status-amber-bg;
+
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+
+                                        Text {
+                                            text: I18n.vi ? "Cần đối soát quyền ghi không gian làm việc" : "Workspace Ownership Reconciliation Required";
+                                            font-size: 12.5px;
+                                            font-weight: 700;
+                                            color: Theme.status-amber;
+                                        }
+                                        Text {
+                                            text: I18n.vi
+                                                ? "Nhập ghi chú xác nhận kiểm tra thư mục dự án (tối thiểu 8 ký tự) để giải phóng khóa an toàn. Đối soát không bao giờ tự chạy lại lệnh cũ."
+                                                : "Enter manual workspace inspection confirmation (min 8 characters) to safely release this hold. Reconciling never auto-replays.";
+                                            font-size: 11.5px;
+                                            color: #92400e;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            LineEdit {
+                                                horizontal-stretch: 1;
+                                                height: 31px;
+                                                font-size: 12px;
+                                                placeholder-text: I18n.vi ? "VD: Đã kiểm tra git status; thư mục sạch sẽ" : "e.g., Inspected git status; workspace clean";
+                                                text <=> root.gov-reconcile-note;
+                                            }
+                                            LightActionButton {
+                                                text: root.action-busy
+                                                    ? (I18n.vi ? "Đang đối soát..." : "Reconciling...")
+                                                    : (I18n.vi ? "Đối soát & Mở khóa" : "Reconcile Ownership");
+                                                primary: true;
+                                                enabled: !root.action-busy;
+                                                clicked => { root.gov-reconcile-ownership(root.selected-agent-index, root.gov-reconcile-note); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.gov-reconcile-feedback != "": Rectangle {
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: root.gov-reconcile-feedback-error ? Theme.status-red-border : Theme.status-green-border;
+                                    background: root.gov-reconcile-feedback-error ? Theme.status-red-bg : Theme.status-green-bg;
+                                    HorizontalLayout {
+                                        padding: 8px;
+                                        Text {
+                                            text: root.gov-reconcile-feedback;
+                                            font-size: 11.5px;
+                                            color: root.gov-reconcile-feedback-error ? Theme.status-red : Theme.status-green;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Section 2: Write Permissions & Requests (2-Way Synced with Workflows)
+                            VerticalLayout {
+                                spacing: 10px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text {
+                                        text: I18n.vi ? "Quyền ghi & Yêu cầu phê duyệt" : "Write Permissions & Requests";
+                                        font-size: 13.5px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                    }
+                                    LightActionButton {
+                                        text: I18n.vi ? "+ Yêu cầu quyền ghi theo Tác vụ" : "+ Request Task Write Access";
+                                        enabled: !root.action-busy;
+                                        clicked => { root.gov-request-write-approval(root.selected-agent-index); }
+                                    }
+                                }
+
+                                if root.gov-approvals.length == 0: Rectangle {
+                                    border-radius: 9px;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    background: Theme.bg-subtle;
+                                    HorizontalLayout {
+                                        padding: 12px;
+                                        Text {
+                                            text: I18n.vi
+                                                ? "Chưa có yêu cầu quyền ghi nào. Phê duyệt tại trang Quy trình hoặc tại đây đều đồng bộ 2 chiều."
+                                                : "No write permission requests recorded yet. Approving in Workflows or here stays synchronized.";
+                                            font-size: 12px;
+                                            color: Theme.text-muted;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                for ap in root.gov-approvals: Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: ap.can-decide ? Theme.status-amber-border : Theme.border-subtle;
+                                    background: ap.can-decide ? Theme.status-amber-bg : Theme.bg-subtle;
+
+                                    HorizontalLayout {
+                                        padding: 12px;
+                                        spacing: 12px;
+                                        alignment: space-between;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 3px;
+                                            min-width: 0px;
+
+                                            Text {
+                                                text: (ap.can-decide ? (I18n.vi ? "Yêu cầu quyền ghi chờ duyệt · " : "Pending Write Request · ") : "") + ap.reason;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                color: ap.can-decide ? #92400e : Theme.text-primary;
+                                                wrap: word-wrap;
+                                            }
+                                            Text {
+                                                text: "Slot: " + ap.target-slot + (I18n.vi ? " · Phạm vi: " : " · Scope: ") + ap.scope-label + (ap.conditions-summary != "" ? (" · " + ap.conditions-summary) : "");
+                                                font-size: 11px;
+                                                color: Theme.text-muted;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 0;
+
+                                            if ap.can-decide: LightActionButton {
+                                                text: I18n.vi ? "Phê duyệt" : "Approve";
+                                                primary: true;
+                                                clicked => { root.gov-approve-request(ap.approval-id); }
+                                            }
+                                            if ap.can-decide: LightActionButton {
+                                                text: I18n.vi ? "Giới hạn trong src/..." : "Restrict to src/...";
+                                                clicked => { root.gov-approve-conditional(ap.approval-id); }
+                                            }
+                                            if ap.can-decide: LightActionButton {
+                                                text: I18n.vi ? "Từ chối" : "Reject";
+                                                danger: true;
+                                                clicked => { root.gov-reject-request(ap.approval-id); }
+                                            }
+                                            if ap.can-revoke: LightActionButton {
+                                                text: I18n.vi ? "Thu hồi" : "Revoke";
+                                                danger: true;
+                                                clicked => { root.gov-revoke-request(ap.approval-id); }
+                                            }
+                                            if !ap.can-decide && !ap.can-revoke: PillBadge {
+                                                text: ap.status-label;
+                                                tone: ap.status-tone;
+                                                y: (parent.height - self.height) / 2;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Section 3: Persisted Shared Budgets (Compact 5-Pill Strip)
+                            VerticalLayout {
+                                spacing: 8px;
+
+                                Text {
+                                    text: I18n.vi ? "Ngân sách dùng chung bền vững (5 / 5 / 3 / 3 / 2)" : "Persisted Shared Budgets";
+                                    font-size: 13.5px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+
+                                    for b in root.shared-budgets: Rectangle {
+                                        height: 30px;
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+                                        background: Theme.bg-subtle;
+
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            spacing: 6px;
+                                            Text { text: b.label; font-size: 11.5px; color: Theme.text-secondary; vertical-alignment: center; }
+                                            Text { text: b.used + "/" + b.limit; font-size: 11.5px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Collapsible Safety Rules Disclosure (Default Closed — keeps mockup 18 clean!)
+                            VerticalLayout {
+                                spacing: 6px;
+
+                                Rectangle {
+                                    height: 28px;
+                                    background: transparent;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        VectorIcon {
+                                            kind: root.show-safety-rules ? "chevron-down" : "chevron-right";
+                                            icon-size: 12px;
+                                            stroke-color: Theme.text-muted;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                        Text {
+                                            text: (I18n.vi ? "Xem quy tắc an toàn đang áp dụng (" : "View Active Safety Rules (") + root.gov-applicable-rules.length + ")";
+                                            font-size: 11.5px;
+                                            font-weight: 600;
+                                            color: Theme.text-muted;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.show-safety-rules = !root.show-safety-rules; }
+                                    }
+                                }
+
+                                if root.show-safety-rules: VerticalLayout {
+                                    spacing: 6px;
+                                    for r in root.gov-applicable-rules: Rectangle {
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+                                        background: Theme.bg-subtle;
+                                        VerticalLayout {
+                                            padding: 9px;
+                                            spacing: 3px;
+                                            HorizontalLayout {
+                                                alignment: space-between;
+                                                Text { text: r.rule-id + " · " + r.layer-label; font-size: 11.5px; font-weight: 700; color: Theme.text-primary; }
+                                                PillBadge { text: r.effect-label; tone: r.effect-tone; }
+                                            }
+                                            Text { text: r.summary; font-size: 11px; color: Theme.text-secondary; wrap: word-wrap; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,2531 @@
+import { ScrollView } from "std-widgets.slint";
+import { I18n, Theme, DropdownOptionModel, ChatMessageModel, ConversationChannelModel } from "../theme.slint";
+import { VectorIcon } from "../components/icons.slint";
+import { LightActionButton, PillBadge, SelectDropdown } from "../components/common.slint";
+import { MarkdownMessageView } from "../components/markdown_view.slint";
+
+component ChatAgentActions inherits HorizontalLayout {
+    in property <string> message-key;
+    in property <string> body;
+    in property <string> copied-message-key;
+    in property <bool> can-translate: false;
+    in property <bool> streaming: false;
+    in property <bool> is-translating: false;
+    in property <bool> show-translation: false;
+    in property <string> translated-vi: "";
+    callback copy-message(string, string);
+    callback request-translate(string, string);
+
+    spacing: 7px;
+    horizontal-stretch: 0;
+
+    // 1-Click Full-Response Copy Button (`Stage 3.5 Req 1`)
+    if !root.streaming && root.body != "": ag-cp-pill := Rectangle {
+        property <bool> is-copied: root.copied-message-key != "" && root.copied-message-key == root.message-key;
+        height: 22px;
+        border-radius: 11px;
+        border-width: 1px;
+        border-color: self.is-copied ? Theme.status-green-border : Theme.border-subtle;
+        background: self.is-copied
+            ? Theme.status-green-bg
+            : (ag-cp-ta.has-hover ? #eef2f7 : #f8fafc);
+        y: (parent.height - self.height) / 2;
+
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 4px;
+            VectorIcon {
+                kind: ag-cp-pill.is-copied ? "check" : "copy";
+                icon-size: 11px;
+                stroke-color: ag-cp-pill.is-copied ? Theme.status-green : Theme.text-secondary;
+                y: (parent.height - self.height) / 2;
+            }
+            Text {
+                text: ag-cp-pill.is-copied
+                    ? (I18n.vi ? "Đã chép" : "Copied")
+                    : (I18n.vi ? "Chép" : "Copy");
+                font-size: 10.5px;
+                font-weight: 600;
+                color: ag-cp-pill.is-copied ? Theme.status-green : Theme.text-secondary;
+                vertical-alignment: center;
+            }
+        }
+        ag-cp-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.copy-message(root.message-key, root.body); }
+        }
+    }
+
+    // Layer 3: On-Demand Isolated AGY Sidecar Vietnamese Translation Button (`Stage 1 §4`)
+    if root.can-translate && !root.streaming: Rectangle {
+        height: 22px;
+        border-radius: 11px;
+        border-width: 1px;
+        border-color: root.translated-vi != "" ? Theme.status-green-border : Theme.accent-blue-border;
+        background: root.translated-vi != ""
+            ? (tr-ta.has-hover ? #dcfce7 : Theme.status-green-bg)
+            : (tr-ta.has-hover ? #dbeafe : Theme.accent-blue-soft);
+        y: (parent.height - self.height) / 2;
+
+        HorizontalLayout {
+            padding-left: 9px;
+            padding-right: 9px;
+            spacing: 4px;
+            VectorIcon {
+                kind: root.is-translating ? "refresh"
+                    : root.translated-vi != "" ? "check"
+                    : "globe";
+                icon-size: 11px;
+                stroke-color: root.translated-vi != "" ? Theme.status-green : Theme.accent-blue;
+                y: (parent.height - self.height) / 2;
+            }
+            Text {
+                text: root.is-translating
+                    ? (I18n.vi ? "Đang dịch..." : "Translating...")
+                    : root.translated-vi != ""
+                        ? (root.show-translation
+                            ? (I18n.vi ? "Bản dịch TV (Ẩn)" : "VI Translation (Hide)")
+                            : (I18n.vi ? "Hiện bản dịch TV" : "Show VI Translation"))
+                        : (I18n.vi ? "Dịch sang Tiếng Việt" : "Translate to Vietnamese");
+                font-size: 10.5px;
+                font-weight: 600;
+                color: root.translated-vi != "" ? Theme.status-green : Theme.accent-blue;
+                vertical-alignment: center;
+            }
+        }
+        tr-ta := TouchArea {
+            enabled: !root.is-translating;
+            mouse-cursor: root.is-translating ? default : pointer;
+            clicked => { root.request-translate(root.message-key, root.body); }
+        }
+    }
+}
+
+export component InteractionPage inherits Rectangle {
+    in property <[ChatMessageModel]> messages;
+    in property <[ConversationChannelModel]> channels;
+    in-out property <string> channel-search-query: "";
+    in-out property <string> active-review-plan-uid: "";
+    in property <[DropdownOptionModel]> slot-options;
+    in property <int> target-index: 0;
+    in property <int> slot-dropdown-index: 1;
+    in property <bool> is-group-chat: false;
+    in property <bool> is-codex-recipient: true;
+    in property <string> target-slot-name: "Codex";
+    in property <string> target-slot-label: "Codex (Slot 1 · Disconnected)";
+    in property <string> target-slot-icon: "codex";
+    in property <[DropdownOptionModel]> project-options;
+    in property <int> selected-project-index: 0;
+    in property <string> selected-project-name: "VidiSub";
+    in property <[DropdownOptionModel]> linked-task-options;
+    in property <int> linked-task-index: 0;
+    in property <string> linked-task-label: "None (Direct Free Chat)";
+    in property <string> status-badge-text: "Codex: Disconnected";
+    in property <string> status-badge-tone: "gray";
+    in property <bool> target-connected: false;
+    in property <bool> target-sending: false;
+    in property <bool> target-cancelling: false;
+    in property <bool> target-connecting: false;
+    in property <bool> global-turn-locked: false;
+    in property <string> active-session-id: "";
+    in property <string> active-session-short: "";
+    in property <string> active-session-title: "";
+    in property <bool> history-loading: false;
+    in property <bool> history-has-more: false;
+    in property <string> history-notice: "";
+    in property <string> model-label: "";
+    in property <string> quota-warning: "";
+    in property <string> error-text: "";
+    in property <string> copied-notice-code: "";
+    in property <string> copied-message-key: "";
+    in property <string> link-feedback: "";
+    in property <int> scroll-conversation-gen: 0;
+    in property <int> prepend-ready-seq: 0;
+    in property <int> append-seq: 0;
+    in-out property <string> focus-plan-uid: "";
+    in property <int> focus-plan-seq: 0;
+    in-out property <bool> metadata-collapsed: false;
+    in-out property <bool> ask-plan-mode: false;
+    in-out property <bool> call-subagent-mode: false;
+    in-out property <string> draft-text: "";
+
+    // Scroll-anchor preservation & Jump-to-Latest state (DEF-04) — preserved intact!
+    property <bool> pending-prepend: false;
+    property <int> pending-prepend-gen: -1;
+    property <int> applied-prepend-seq: 0;
+    property <int> prepend-wait-ticks: 0;
+    property <bool> pending-follow-bottom: true;
+    property <length> anchor-old-content-h: 0px;
+    property <length> anchor-old-content-y: 0px;
+    property <bool> follow-latest: true;
+    property <length> max-scroll: max(0px, chat-sv.content-height - chat-sv.visible-height);
+    property <length> distance-from-bottom: max(0px, root.max-scroll + chat-sv.content-y);
+    property <bool> show-jump-to-latest: chat-sv.content-height > chat-sv.visible-height + 80px && root.distance-from-bottom > 120px;
+
+    function try-apply-prepend-anchor() {
+        if (root.pending-prepend
+            && root.pending-prepend-gen == root.scroll-conversation-gen
+            && !root.history-loading
+            && root.prepend-ready-seq > root.applied-prepend-seq
+            && chat-sv.content-height > root.anchor-old-content-h + 4px)
+        {
+            chat-sv.content-y = clamp(
+                root.anchor-old-content-y - (chat-sv.content-height - root.anchor-old-content-h),
+                -max(0px, chat-sv.content-height - chat-sv.visible-height),
+                0px
+            );
+            root.applied-prepend-seq = root.prepend-ready-seq;
+            root.pending-prepend = false;
+            root.prepend-wait-ticks = 0;
+            root.follow-latest = false;
+        }
+    }
+
+    prepend-anchor-timer := Timer {
+        interval: 16ms;
+        running: root.pending-prepend
+            && root.pending-prepend-gen == root.scroll-conversation-gen
+            && !root.history-loading
+            && root.prepend-ready-seq > root.applied-prepend-seq
+            && root.prepend-wait-ticks < 20;
+        triggered => {
+            root.prepend-wait-ticks += 1;
+            root.try-apply-prepend-anchor();
+            if (root.prepend-wait-ticks >= 20) {
+                root.applied-prepend-seq = root.prepend-ready-seq;
+                root.pending-prepend = false;
+                root.prepend-wait-ticks = 0;
+            }
+        }
+    }
+
+    append-follow-timer := Timer {
+        interval: 16ms;
+        running: root.pending-follow-bottom && !root.pending-prepend && root.follow-latest;
+        triggered => {
+            root.pending-follow-bottom = false;
+            if (!root.pending-prepend && root.follow-latest) {
+                chat-sv.content-y = -max(0px, chat-sv.content-height - chat-sv.visible-height);
+            }
+        }
+    }
+
+    function jump-to-latest() {
+        root.focus-plan-uid = "";
+        chat-sv.content-y = -max(0px, chat-sv.content-height - chat-sv.visible-height);
+        root.follow-latest = true;
+        root.pending-follow-bottom = false;
+    }
+
+    changed scroll-conversation-gen => {
+        root.pending-prepend = false;
+        root.pending-prepend-gen = -1;
+        root.prepend-wait-ticks = 0;
+        root.applied-prepend-seq = root.prepend-ready-seq;
+        if (root.focus-plan-uid != "") {
+            root.follow-latest = false;
+            root.pending-follow-bottom = false;
+        } else {
+            root.follow-latest = true;
+            root.pending-follow-bottom = true;
+        }
+    }
+
+    changed history-loading => {
+        if (!root.history-loading) {
+            root.try-apply-prepend-anchor();
+            if (root.prepend-ready-seq <= root.applied-prepend-seq) {
+                root.pending-prepend = false;
+                root.prepend-wait-ticks = 0;
+            }
+        }
+    }
+
+    changed prepend-ready-seq => {
+        root.prepend-wait-ticks = 0;
+        root.try-apply-prepend-anchor();
+    }
+
+    changed append-seq => {
+        if (!root.pending-prepend && root.follow-latest && root.distance-from-bottom <= 36px) {
+            root.pending-follow-bottom = true;
+        }
+    }
+
+    callback select-target-slot(int);
+    callback select-target-slot-option(int, string);
+    callback copy-message(string, string);
+    callback select-project(int, string);
+    callback select-linked-task(int, string);
+    callback draft-edited(string);
+    callback open-expanded-editor();
+    callback load-older-history();
+    callback send-message();
+    callback cancel-active();
+    callback open-agents();
+    callback new-codex-thread();
+    callback approve-plan-and-start(string);
+    callback create-plan-only(string);
+    callback request-plan-revision(string);
+    callback open-plan-workflow(string);
+    callback copy-text(string);
+    callback open-link(string);
+    callback request-translate(string, string);
+
+    background: Theme.bg-shell;
+
+    HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        spacing: 0px;
+
+        // LEFT CONVERSATION RAIL (244px — `PC-01A / PC-01B`, 01..05 + separated 06 Agent 6)
+        Rectangle {
+            width: 244px;
+            horizontal-stretch: 0;
+            background: Theme.bg-surface;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+                height: 100%;
+
+                HorizontalLayout {
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    alignment: space-between;
+
+                    Text {
+                        text: I18n.vi ? "Kênh hội thoại" : "Channels";
+                        font-size: 12.5px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+
+                    PillBadge {
+                        text: root.channels.length > 0 ? (root.channels.length + "") : (root.slot-options.length + "");
+                        tone: "gray";
+                    }
+                }
+
+                Rectangle {
+                    height: 31px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    background: Theme.bg-subtle;
+
+                    HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 8px;
+                        spacing: 6px;
+
+                        VectorIcon {
+                            kind: "search";
+                            icon-size: 12px;
+                            stroke-color: Theme.text-muted;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        TextInput {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text <=> root.channel-search-query;
+                            font-size: 11.5px;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.width;
+
+                    VerticalLayout {
+                        spacing: 4px;
+
+                        for ch in root.channels: VerticalLayout {
+                            spacing: 0px;
+                            if !ch.is-agent6: Rectangle {
+                            height: 52px;
+                            border-radius: 9px;
+                            border-width: ch.is-active ? 1px : 0px;
+                            border-color: Theme.accent-blue-border;
+                            background: ch.is-active ? Theme.accent-blue-soft
+                                      : ch-ta.has-hover ? Theme.bg-hover : transparent;
+
+                            ch-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.select-target-slot-option(-1, ch.id); }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 9px;
+                                spacing: 8px;
+
+                                Rectangle {
+                                    width: 28px;
+                                    height: 28px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 8px;
+                                    background: ch.is-active ? Theme.accent-blue : Theme.bg-muted;
+
+                                    Text {
+                                        text: ch.index-badge;
+                                        font-size: 10.5px;
+                                        font-weight: 700;
+                                        color: ch.is-active ? #ffffff : Theme.text-secondary;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    alignment: center;
+                                    spacing: 2px;
+
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: ch.title;
+                                            font-size: 12px;
+                                            font-weight: ch.is-active ? 700 : 600;
+                                            color: ch.is-active ? Theme.accent-blue : Theme.text-primary;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                        }
+
+                                        if ch.has-draft: Rectangle {
+                                            height: 15px;
+                                            border-radius: 4px;
+                                            background: Theme.status-amber-bg;
+                                            border-width: 1px;
+                                            border-color: Theme.status-amber-border;
+                                            HorizontalLayout {
+                                                padding-left: 4px;
+                                                padding-right: 4px;
+                                                Text {
+                                                    text: I18n.vi ? "Nháp" : "Draft";
+                                                    font-size: 9px;
+                                                    font-weight: 700;
+                                                    color: Theme.status-amber;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        Rectangle {
+                                            width: 6px;
+                                            height: 6px;
+                                            border-radius: 3px;
+                                            y: (parent.height - self.height) / 2;
+                                            background: ch.connection-tone == "green" ? Theme.status-green-dot
+                                                      : ch.connection-tone == "amber" ? Theme.status-amber-dot
+                                                      : ch.connection-tone == "red" ? Theme.status-red
+                                                      : Theme.status-gray-dot;
+                                        }
+
+                                        Text {
+                                            text: ch.subtitle != "" ? ch.subtitle : ch.provider-label;
+                                            font-size: 10.5px;
+                                            color: Theme.text-muted;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                        }
+
+                                        if ch.unread-count > 0: Rectangle {
+                                            min-width: 16px;
+                                            height: 16px;
+                                            border-radius: 8px;
+                                            background: Theme.accent-blue;
+                                            Text {
+                                                text: ch.unread-count;
+                                                font-size: 9.5px;
+                                                font-weight: 700;
+                                                color: #ffffff;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        }
+
+                        // Separated section for Experimental Agent 6 (`PC-01A / PC-01B`)
+                        Rectangle {
+                            height: 24px;
+                            background: transparent;
+                            Text {
+                                x: 4px;
+                                y: 8px;
+                                text: I18n.vi ? "ĐẶC VỤ THỬ NGHIỆM" : "EXPERIMENTAL";
+                                font-size: 9.5px;
+                                font-weight: 700;
+                                color: Theme.text-subtle;
+                            }
+                        }
+
+                        for ch in root.channels: VerticalLayout {
+                            spacing: 0px;
+                            if ch.is-agent6: Rectangle {
+                            height: 54px;
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: ch.is-active ? Theme.accent-purple : Theme.accent-purple-border;
+                            background: ch.is-active ? Theme.accent-purple-bg
+                                      : a6-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle;
+
+                            a6-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.select-target-slot-option(-1, ch.id); }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 9px;
+                                spacing: 8px;
+
+                                Rectangle {
+                                    width: 28px;
+                                    height: 28px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 8px;
+                                    background: ch.is-active ? Theme.accent-purple : Theme.accent-purple-bg;
+                                    border-width: 1px;
+                                    border-color: Theme.accent-purple-border;
+
+                                    Text {
+                                        text: "06";
+                                        font-size: 10.5px;
+                                        font-weight: 700;
+                                        color: ch.is-active ? #ffffff : Theme.accent-purple;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    alignment: center;
+                                    spacing: 2px;
+
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: ch.title;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.accent-purple;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                        }
+                                        if ch.has-draft: Text {
+                                            text: I18n.vi ? "Nháp" : "Draft";
+                                            font-size: 9px;
+                                            font-weight: 700;
+                                            color: Theme.status-amber;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: ch.subtitle != "" ? ch.subtitle : "Flexible CLI / Trial";
+                                        font-size: 10.5px;
+                                        color: Theme.text-muted;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                        }
+
+                        // Graceful fallback if Rust channel list not yet populated
+                        if root.channels.length == 0: VerticalLayout {
+                            spacing: 4px;
+                            for opt[o-idx] in root.slot-options: Rectangle {
+                            height: 44px;
+                            border-radius: 8px;
+                            border-width: o-idx == root.slot-dropdown-index ? 1px : 0px;
+                            border-color: Theme.accent-blue-border;
+                            background: o-idx == root.slot-dropdown-index ? Theme.accent-blue-soft
+                                      : opt-fb-ta.has-hover ? Theme.bg-hover : transparent;
+
+                            opt-fb-ta := TouchArea {
+                                enabled: !opt.disabled;
+                                mouse-cursor: opt.disabled ? not-allowed : pointer;
+                                clicked => { root.select-target-slot-option(o-idx, opt.id); }
+                            }
+
+                            VerticalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                alignment: center;
+                                Text {
+                                    text: opt.label;
+                                    font-size: 11.5px;
+                                    font-weight: o-idx == root.slot-dropdown-index ? 700 : 600;
+                                    color: o-idx == root.slot-dropdown-index ? Theme.accent-blue : Theme.text-primary;
+                                    overflow: elide;
+                                }
+                                if opt.subtitle != "": Text {
+                                    text: opt.subtitle;
+                                    font-size: 10px;
+                                    color: Theme.text-muted;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                height: 100%;
+                background: Theme.border-subtle;
+            }
+        }
+
+        // CENTER CHAT COLUMN
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            height: 100%;
+            spacing: 0px;
+
+    // Single Slim Unified Chat Header (NO duplicate Project dropdown — Project lives exclusively in Header `PC-A02`)
+    Rectangle {
+        height: root.metadata-collapsed ? 32px : 46px;
+        vertical-stretch: 0;
+        background: Theme.bg-subtle;
+
+        if root.metadata-collapsed: HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 8px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 8px;
+                min-width: 0px;
+                horizontal-stretch: 1;
+
+                VectorIcon { kind: root.target-slot-icon; icon-size: 13px; stroke-color: Theme.accent-blue; y: (parent.height - self.height) / 2; }
+                Text {
+                    text: root.target-slot-label;
+                    font-size: 11.5px;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                }
+                if root.active-session-short != "": Text {
+                    text: (I18n.vi ? "Phiên: " : "Session: ") + root.active-session-short + (root.model-label != "" ? (" · " + root.model-label) : "");
+                    font-size: 11px;
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                background: exp-meta-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
+                VectorIcon { kind: "chevron-down"; icon-size: 12px; stroke-color: Theme.text-secondary; x: 5px; y: 5px; }
+                exp-meta-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.metadata-collapsed = false; }
+                }
+            }
+        }
+
+        if !root.metadata-collapsed: HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 8px;
+
+            // 1. Active Channel Summary (Channel switching is in left rail, keeping clean single-row chat header)
+            HorizontalLayout {
+                spacing: 7px;
+                horizontal-stretch: 0;
+
+                VectorIcon {
+                    kind: root.target-slot-icon;
+                    icon-size: 15px;
+                    stroke-color: Theme.accent-blue;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                Text {
+                    text: root.target-slot-label;
+                    font-size: 12.5px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                    max-width: 145px;
+                    overflow: elide;
+                }
+            }
+
+            // 2. Linked Workflow SelectDropdown (`01` & `13`) — Project dropdown intentionally omitted here (`PC-A02`)
+            SelectDropdown {
+                compact: true;
+                y: (parent.height - self.height) / 2;
+                horizontal-stretch: 1;
+                min-width: 95px;
+                popup-width: 340px;
+                prefix-label: I18n.vi ? "Quy trình:" : "Workflow:";
+                options: root.linked-task-options;
+                selected-index: root.linked-task-index;
+                selected-label: root.linked-task-label;
+                selected(idx, id) => { root.select-linked-task(idx, id); }
+            }
+
+            // 4. Right: Session Reference Pill + Quick `+ New Thread` (when Codex or Group Chat is active & idle!) + Collapse Chevron
+            if root.is-codex-recipient && !root.target-sending: Rectangle {
+                property <bool> new-thr-ok: !root.target-connecting && !root.global-turn-locked;
+                height: 28px;
+                horizontal-stretch: 0;
+                y: (parent.height - self.height) / 2;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: new-thr-ok ? Theme.accent-blue-border : Theme.border-subtle;
+                background: !new-thr-ok ? Theme.bg-subtle
+                          : (new-thr-ta.has-hover ? #dbeafe : Theme.accent-blue-soft);
+                opacity: new-thr-ok ? 1.0 : 0.56;
+
+                HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    spacing: 4px;
+                    VectorIcon {
+                        kind: "plus";
+                        icon-size: 11px;
+                        stroke-color: new-thr-ok ? Theme.accent-blue : Theme.text-muted;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    Text {
+                        text: root.target-connecting
+                            ? (I18n.vi ? "Đang tạo..." : "Connecting...")
+                            : (I18n.vi ? "Thread mới" : "New Thread");
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: new-thr-ok ? Theme.accent-blue : Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                }
+                new-thr-ta := TouchArea {
+                    enabled: new-thr-ok;
+                    mouse-cursor: new-thr-ok ? pointer : default;
+                    clicked => { root.new-codex-thread(); }
+                }
+            }
+
+            Rectangle {
+                height: 28px;
+                max-width: 148px;
+                clip: true;
+                horizontal-stretch: 0;
+                y: (parent.height - self.height) / 2;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                background: Theme.bg-surface;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 5px;
+                    spacing: 4px;
+
+                    Text {
+                        text: root.active-session-short != ""
+                            ? ((I18n.vi ? "Phiên: " : "Session: ") + root.active-session-short)
+                            : (I18n.vi ? "Phiên: Chưa gắn" : "Session: Unbound");
+                        font-family: "Consolas";
+                        font-size: 11px;
+                        color: root.active-session-short != "" ? Theme.text-secondary : Theme.text-subtle;
+                        vertical-alignment: center;
+                        min-width: 0px;
+                        overflow: elide;
+                    }
+
+                    if root.active-session-id != "": Rectangle {
+                        width: 20px;
+                        height: 20px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 4px;
+                        background: s-cp-ta.has-hover ? Theme.bg-hover : transparent;
+                        VectorIcon { kind: "copy"; icon-size: 11px; stroke-color: Theme.text-muted; x: 4.5px; y: 4.5px; }
+                        s-cp-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.copy-text(root.active-session-id); }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 20px;
+                        height: 20px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 4px;
+                        background: s-ag-ta.has-hover ? Theme.bg-hover : transparent;
+                        VectorIcon { kind: "external-link"; icon-size: 11px; stroke-color: Theme.accent-blue; x: 4.5px; y: 4.5px; }
+                        s-ag-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-agents(); }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                width: 26px;
+                height: 26px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                background: col-meta-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
+                VectorIcon { kind: "chevron-up"; icon-size: 13px; stroke-color: Theme.text-secondary; x: 6.5px; y: 6.5px; }
+                col-meta-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.metadata-collapsed = true; }
+                }
+            }
+        }
+
+        Rectangle {
+            y: parent.height - 1px;
+            height: 1px;
+            width: 100%;
+            background: Theme.border-subtle;
+        }
+    }
+
+    // Concise Contextual Status Bars (shown only when genuinely relevant)
+    if root.error-text != "": Rectangle {
+        height: 36px;
+        vertical-stretch: 0;
+        background: Theme.status-red-bg;
+        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.status-red-border; }
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 8px;
+            VectorIcon { kind: "alert"; icon-size: 13px; stroke-color: Theme.status-red; y: (parent.height - self.height) / 2; }
+            Text { text: root.error-text; font-size: 11.5px; color: Theme.status-red; vertical-alignment: center; min-width: 0px; horizontal-stretch: 1; overflow: elide; }
+            LightActionButton { text: I18n.vi ? "Quản lý tại Đặc vụ" : "Manage in Agents"; y: (parent.height - self.height) / 2; clicked => { root.open-agents(); } }
+        }
+    }
+
+    if root.error-text == "" && !root.target-connected: Rectangle {
+        height: 36px;
+        vertical-stretch: 0;
+        background: Theme.status-amber-bg;
+        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.status-amber-border; }
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 8px;
+            VectorIcon { kind: "info"; icon-size: 13px; stroke-color: Theme.status-amber; y: (parent.height - self.height) / 2; }
+            Text {
+                text: root.active-session-id != ""
+                    ? (I18n.vi
+                        ? (root.target-slot-name + " hiện đang ngắt kết nối — hiển thị lịch sử đã lưu. Hãy kết nối tại trang Đặc vụ để gửi tin mới.")
+                        : (root.target-slot-name + " is currently disconnected — showing persisted history. Connect in Agents to send new messages."))
+                    : (I18n.vi
+                        ? (root.target-slot-name + " chưa gắn phiên làm việc nào. Hãy chọn & kết nối phiên tại trang Đặc vụ.")
+                        : (root.target-slot-name + " has no connected session yet. Select & connect a session on the Agents page."));
+                font-size: 11.5px;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+                min-width: 0px;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            LightActionButton { text: I18n.vi ? "Mở Đặc vụ" : "Open Agents"; primary: true; y: (parent.height - self.height) / 2; clicked => { root.open-agents(); } }
+        }
+    }
+
+    if root.target-connected && root.quota-warning != "": Rectangle {
+        height: 32px;
+        vertical-stretch: 0;
+        background: Theme.status-red-bg;
+        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.status-red-border; }
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 8px;
+            VectorIcon { kind: "alert"; icon-size: 12px; stroke-color: Theme.status-red; y: (parent.height - self.height) / 2; }
+            Text { text: root.quota-warning; font-size: 11px; color: Theme.status-red; vertical-alignment: center; min-width: 0px; horizontal-stretch: 1; overflow: elide; }
+        }
+    }
+
+    if root.link-feedback != "": Rectangle {
+        height: 30px;
+        vertical-stretch: 0;
+        background: Theme.accent-blue-soft;
+        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.accent-blue-border; }
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 8px;
+            VectorIcon { kind: "info"; icon-size: 12px; stroke-color: Theme.accent-blue; y: (parent.height - self.height) / 2; }
+            Text { text: root.link-feedback; font-size: 11px; color: Theme.accent-blue; vertical-alignment: center; min-width: 0px; horizontal-stretch: 1; overflow: elide; }
+        }
+    }
+
+    // FULL-HEIGHT CONVERSATION VIEWPORT (occupies 100% of available vertical height + floating Jump to Latest)
+    Rectangle {
+        vertical-stretch: 1;
+        min-height: 0px;
+        preferred-height: 0px;
+        clip: true;
+
+        chat-sv := ScrollView {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            content-width: chat-sv.visible-width;
+
+            scrolled => {
+                if (!root.pending-prepend) {
+                    root.follow-latest = max(0px, max(0px, chat-sv.content-height - chat-sv.visible-height) + chat-sv.content-y) <= 28px;
+                }
+            }
+
+            VerticalLayout {
+                width: chat-sv.visible-width - 8px;
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 14px;
+                padding-bottom: 56px;
+                spacing: 14px;
+                alignment: start;
+
+                // Async history loading indicator or "Load Older Messages" pagination control
+                if root.history-loading: HorizontalLayout {
+                    alignment: center;
+                    PillBadge { text: I18n.vi ? "Đang tải lịch sử hội thoại gốc..." : "Loading native conversation history..."; tone: "blue"; show-dot: true; }
+                }
+
+                if !root.history-loading && root.history-has-more: HorizontalLayout {
+                    alignment: center;
+                    LightActionButton {
+                        text: I18n.vi ? "Tải tin nhắn cũ hơn" : "Load Older Messages";
+                        clicked => {
+                            root.anchor-old-content-h = chat-sv.content-height;
+                            root.anchor-old-content-y = chat-sv.content-y;
+                            root.pending-prepend-gen = root.scroll-conversation-gen;
+                            root.applied-prepend-seq = root.prepend-ready-seq;
+                            root.prepend-wait-ticks = 0;
+                            root.pending-prepend = true;
+                            root.follow-latest = false;
+                            root.load-older-history();
+                        }
+                    }
+                }
+
+            // Compact partial history notice ONLY when needed
+            if !root.history-loading && root.history-notice != "": HorizontalLayout {
+                alignment: center;
+                Text {
+                    text: root.history-notice;
+                    font-size: 11px;
+                    color: Theme.text-muted;
+                }
+            }
+
+            // Genuine empty state (Individual Slot vs Unified 5-Agent Group Chat)
+            if root.messages.length == 0 && !root.history-loading: Rectangle {
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: root.is-group-chat ? Theme.accent-blue-border : Theme.border-subtle;
+                background: root.is-group-chat ? Theme.accent-blue-soft : Theme.bg-subtle;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 7px;
+                    alignment: center;
+                    Text {
+                        text: root.is-group-chat
+                            ? (I18n.vi
+                                ? "Kênh Chung · Nhóm 6 Agent (Codex, Hydrogen, Neon, Carbon, Flexible, Agent 6)"
+                                : "Group Chat · All 6 Agents (Codex, Hydrogen, Neon, Carbon, Flexible, Agent 6)")
+                            : root.target-connected
+                                ? ((I18n.vi ? "Đã kết nối với " : "Connected to ") + root.target-slot-name + (root.active-session-title != "" ? (" · " + root.active-session-title) : ""))
+                                : ((I18n.vi ? "Chưa tải lịch sử hội thoại cho " : "No Conversation History Loaded for ") + root.target-slot-name);
+                        font-size: 13.5px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                    }
+                    Text {
+                        text: root.is-group-chat
+                            ? (I18n.vi
+                                ? "Kênh Chung hiển thị toàn bộ phản hồi của 6 Agent (Codex, Hydrogen, Neon, Carbon, Flexible, Agent 6) theo đúng thứ tự thời gian ai nói trước hiện trước. Khi bạn nhắn tin tại đây, tin nhắn sẽ gửi trực tiếp tới Codex (hỗ trợ bật Yêu cầu Codex lập Kế hoạch hoặc Gọi agent con)."
+                                : "Group Chat displays every response across all 6 Agents (Codex, Hydrogen, Neon, Carbon, Flexible, Agent 6) in strict chronological order. Messages typed here send directly to Codex (with Plan Mode or Subagent Call support).")
+                            : root.target-connected
+                                ? (I18n.vi
+                                    ? "Nhập tin nhắn bên dưới để trao đổi trực tiếp trên phiên đã gắn kết. Toàn bộ lịch sử được lưu bền vững theo từng phiên và cô lập riêng cho mỗi Slot đặc vụ."
+                                    : "Type a message below to send directly to this bound native session. All messages persist locally per session and remain isolated per Agent Slot.")
+                                : (I18n.vi
+                                    ? ("Hãy chọn và kết nối phiên làm việc cho " + root.target-slot-name + " tại trang Đặc vụ để xem lịch sử hoặc bắt đầu trò chuyện.")
+                                    : ("Select and connect a native session for " + root.target-slot-name + " in Agents to view native history or begin chatting."));
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // Formatted Message List — Messenger-Style Right-Aligned User Bubbles & Left-Aligned Distinct Agent Cards (`Stage 3.5`)
+            for msg in root.messages: msg-row := VerticalLayout {
+                spacing: 0px;
+
+                // A. RIGHT-ALIGNED MESSENGER USER BUBBLE (`msg.sender-kind == "you"`)
+                if msg.sender-kind == "you": HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+
+                    // Hidden 0x0 clipped single-line natural width probe so short user messages shrink-wrap tightly
+                    Rectangle {
+                        width: 0px;
+                        height: 0px;
+                        clip: true;
+                        user-probe := Text {
+                            text: msg.body;
+                            font-size: 13px;
+                        }
+                    }
+
+                    // Flexible left spacer keeps user bubbles anchored on the right side
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 64px;
+                    }
+
+                    // Right-aligned user header + shrink-wrapped/word-wrapped sky-blue Messenger bubble
+                    VerticalLayout {
+                        property <length> max-user-w: max(240px, (chat-sv.visible-width - 88px) * 0.74);
+                        property <length> bubble-w: clamp(user-probe.preferred-width + 30px, 140px, self.max-user-w);
+                        horizontal-stretch: 0;
+                        spacing: 4px;
+
+                        HorizontalLayout {
+                            spacing: 7px;
+                            alignment: end;
+
+                            Text {
+                                text: msg.timestamp;
+                                font-size: 11px;
+                                color: Theme.text-subtle;
+                                vertical-alignment: center;
+                                horizontal-stretch: 0;
+                            }
+
+                            if msg.body != "": u-cp-pill := Rectangle {
+                                property <bool> is-copied: root.copied-message-key != "" && root.copied-message-key == msg.message-key;
+                                height: 20px;
+                                border-radius: 10px;
+                                border-width: 1px;
+                                border-color: self.is-copied ? Theme.status-green-border : Theme.border-subtle;
+                                background: self.is-copied
+                                    ? Theme.status-green-bg
+                                    : (u-cp-ta.has-hover ? #e2e8f0 : #f8fafc);
+                                y: (parent.height - self.height) / 2;
+
+                                HorizontalLayout {
+                                    padding-left: 7px;
+                                    padding-right: 7px;
+                                    spacing: 4px;
+                                    VectorIcon {
+                                        kind: u-cp-pill.is-copied ? "check" : "copy";
+                                        icon-size: 10px;
+                                        stroke-color: u-cp-pill.is-copied ? Theme.status-green : Theme.text-muted;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                    Text {
+                                        text: u-cp-pill.is-copied
+                                            ? (I18n.vi ? "Đã chép" : "Copied")
+                                            : (I18n.vi ? "Chép" : "Copy");
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                        color: u-cp-pill.is-copied ? Theme.status-green : Theme.text-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                u-cp-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.copy-message(msg.message-key, msg.body); }
+                                }
+                            }
+
+                            Text {
+                                text: I18n.vi ? "Bạn" : "You";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: #1d4ed8;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            Rectangle {
+                                width: bubble-w;
+                                border-radius: 14px;
+                                border-top-right-radius: 4px;
+                                border-width: 1px;
+                                border-color: #bfdbfe;
+                                background: #dbeafe;
+
+                                VerticalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-top: 10px;
+                                    padding-bottom: 10px;
+                                    Text {
+                                        width: parent.width - 28px;
+                                        text: msg.body;
+                                        font-size: 13px;
+                                        color: #0f172a;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Far-right 28px circular user avatar
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        y: 2px;
+                        horizontal-stretch: 0;
+                        border-radius: 14px;
+                        border-width: 1px;
+                        background: #dbeafe;
+                        border-color: #93c5fd;
+
+                        VectorIcon {
+                            kind: "user";
+                            icon-size: 14px;
+                            stroke-color: #1d4ed8;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+                    }
+                }
+
+                // B. LEFT-ALIGNED AGENT / SYSTEM / ERROR MESSAGE CARD (`msg.sender-kind != "you"`)
+                if msg.sender-kind != "you": HorizontalLayout {
+                    spacing: 11px;
+
+                    // Distinct Per-Agent Light-Theme Circular Avatar (`codex`, `hydrogen`, `neon`, `carbon`, `flexible`)
+                    Rectangle {
+                        width: 32px;
+                        height: 32px;
+                        y: 2px;
+                        horizontal-stretch: 0;
+                        border-radius: 16px;
+                        border-width: 1px;
+                        background: msg.sender-kind == "error" ? Theme.status-red-bg
+                                  : msg.slot-id == "codex" ? #f1f5f9
+                                  : msg.slot-id == "hydrogen" ? #eff6ff
+                                  : msg.slot-id == "neon" ? #ecfdf5
+                                  : msg.slot-id == "carbon" ? #f5f3ff
+                                  : msg.slot-id == "flexible" ? #fffbeb
+                                  : msg.slot-id == "agent6" ? #ecfeff
+                                  : Theme.accent-blue-soft;
+                        border-color: msg.sender-kind == "error" ? Theme.status-red-border
+                                    : msg.slot-id == "codex" ? #cbd5e1
+                                    : msg.slot-id == "hydrogen" ? #bfdbfe
+                                    : msg.slot-id == "neon" ? #a7f3d0
+                                    : msg.slot-id == "carbon" ? #ddd6fe
+                                    : msg.slot-id == "flexible" ? #fde68a
+                                    : msg.slot-id == "agent6" ? #a5f3fc
+                                    : Theme.accent-blue-border;
+
+                        VectorIcon {
+                            kind: msg.sender-kind == "error" ? "alert"
+                                : msg.sender-kind == "bridge" ? "artifacts"
+                                : (msg.slot-id != "" ? msg.slot-id : root.target-slot-icon);
+                            icon-size: 16px;
+                            stroke-color: msg.sender-kind == "error" ? Theme.status-red
+                                        : msg.slot-id == "codex" ? #0f172a
+                                        : msg.slot-id == "hydrogen" ? #2563eb
+                                        : msg.slot-id == "neon" ? #059669
+                                        : msg.slot-id == "carbon" ? #7c3aed
+                                        : msg.slot-id == "flexible" ? #d97706
+                                        : msg.slot-id == "agent6" ? #0891b2
+                                        : Theme.accent-blue;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+                    }
+
+                    // Author Header + Formatted Message Card
+                    header-col := VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        spacing: 5px;
+
+                        HorizontalLayout {
+                            spacing: 7px;
+                            alignment: start;
+
+                            Text {
+                                text: msg.author;
+                                font-size: 12.5px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                                horizontal-stretch: 0;
+                                min-width: 0px;
+                                max-width: 220px;
+                                overflow: elide;
+                            }
+
+                            if msg.model-badge != "" && msg.sender-kind == "agent": PillBadge {
+                                text: msg.model-badge;
+                                tone: msg.slot-id == "neon" ? "green"
+                                    : msg.slot-id == "flexible" ? "amber"
+                                    : msg.slot-id == "codex" ? "gray"
+                                    : "blue";
+                            }
+
+                            Text {
+                                text: msg.timestamp;
+                                font-size: 11px;
+                                color: Theme.text-subtle;
+                                vertical-alignment: center;
+                                horizontal-stretch: 0;
+                            }
+
+                            if msg.streaming: PillBadge { text: I18n.vi ? "Đang phản hồi" : "Streaming"; tone: "blue"; }
+                            if msg.sender-kind == "error": PillBadge { text: I18n.vi ? "Lỗi" : "Error"; tone: "red"; }
+                            Rectangle { horizontal-stretch: 1; }
+
+                            if chat-sv.visible-width >= 800px: ChatAgentActions {
+                                message-key: msg.message-key;
+                                body: msg.body;
+                                copied-message-key: root.copied-message-key;
+                                can-translate: msg.can-translate;
+                                streaming: msg.streaming;
+                                is-translating: msg.is-translating;
+                                show-translation: msg.show-translation;
+                                translated-vi: msg.translated-vi;
+                                copy-message(k, b) => { root.copy-message(k, b); }
+                                request-translate(k, b) => { root.request-translate(k, b); }
+                            }
+                        }
+
+                        if chat-sv.visible-width < 800px && ((!msg.streaming && msg.body != "") || (msg.can-translate && !msg.streaming)): HorizontalLayout {
+                            alignment: start;
+                            ChatAgentActions {
+                                message-key: msg.message-key;
+                                body: msg.body;
+                                copied-message-key: root.copied-message-key;
+                                can-translate: msg.can-translate;
+                                streaming: msg.streaming;
+                                is-translating: msg.is-translating;
+                                show-translation: msg.show-translation;
+                                translated-vi: msg.translated-vi;
+                                copy-message(k, b) => { root.copy-message(k, b); }
+                                request-translate(k, b) => { root.request-translate(k, b); }
+                            }
+                        }
+
+                        msg-card := Rectangle {
+                            property <bool> details-expanded: false;
+                            border-radius: 12px;
+                            border-top-left-radius: 4px;
+                            border-width: 1px;
+                            background: msg.sender-kind == "error" ? Theme.status-red-bg : Theme.bg-surface;
+                            border-color: msg.sender-kind == "error" ? Theme.status-red-border : Theme.border-subtle;
+
+                            VerticalLayout {
+                                padding: 13px;
+                                spacing: 10px;
+
+                                // Item 2B: Flowcard turn link strip (exact Mục 1 turn ID, or step-only "Mở bước" when turn is ambiguous)
+                                if msg.flowcard-turn-id != "" || msg.flowcard-task-id != "" || msg.flowcard-missing-note != "": Rectangle {
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: msg.flowcard-missing-note != "" ? Theme.status-amber-border : Theme.border-subtle;
+                                    background: msg.flowcard-missing-note != "" ? Theme.status-amber-bg : Theme.bg-subtle;
+
+                                    VerticalLayout {
+                                        padding: 9px;
+                                        spacing: 5px;
+
+                                        if msg.flowcard-step-title != "": Text {
+                                            text: msg.flowcard-step-title;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text-primary;
+                                            wrap: word-wrap;
+                                        }
+
+                                        if msg.flowcard-turn-id != "": VerticalLayout {
+                                            spacing: 5px;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                alignment: start;
+                                                if msg.flowcard-code != "": PillBadge { text: msg.flowcard-code; tone: "gray"; }
+                                                if msg.flowcard-turn-label != "": PillBadge { text: msg.flowcard-turn-label; tone: "blue"; }
+                                                if msg.flowcard-status-label != "": PillBadge {
+                                                    text: msg.flowcard-status-label;
+                                                    tone: msg.flowcard-status-tone;
+                                                }
+                                                Rectangle { horizontal-stretch: 1; }
+                                                if msg.flowcard-task-id != "": LightActionButton {
+                                                    text: I18n.vi ? "Mở lượt Flowcard" : "Open Flowcard Turn";
+                                                    clicked => {
+                                                        root.open-link("bridge://flowcard/" + msg.flowcard-task-id + "/" + msg.flowcard-turn-id);
+                                                    }
+                                                }
+                                            }
+                                            if msg.flowcard-executed-at != "" || msg.flowcard-result-at != "": HorizontalLayout {
+                                                spacing: 10px;
+                                                alignment: start;
+                                                if msg.flowcard-executed-at != "": Text {
+                                                    text: msg.flowcard-executed-at;
+                                                    font-size: 11px;
+                                                    color: Theme.text-secondary;
+                                                    wrap: word-wrap;
+                                                }
+                                                if msg.flowcard-result-at != "": Text {
+                                                    text: msg.flowcard-result-at;
+                                                    font-size: 11px;
+                                                    color: Theme.text-secondary;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+
+                                        if msg.flowcard-turn-id == "" && msg.flowcard-task-id != "": HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: start;
+                                            if msg.flowcard-code != "": PillBadge { text: msg.flowcard-code; tone: "gray"; }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            LightActionButton {
+                                                text: I18n.vi ? "Mở bước" : "Open Step";
+                                                clicked => {
+                                                    root.open-link("bridge://flowcard/" + msg.flowcard-task-id + "/");
+                                                }
+                                            }
+                                        }
+
+                                        if msg.flowcard-missing-note != "": Text {
+                                            text: msg.flowcard-missing-note;
+                                            font-size: 11px;
+                                            color: Theme.status-amber;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                // P0-B: Truthful live progress inside empty streaming assistant message card
+                                if msg.streaming && msg.body == "": Rectangle {
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: Theme.accent-blue-border;
+                                    background: Theme.accent-blue-soft;
+                                    HorizontalLayout {
+                                        padding-left: 11px;
+                                        padding-right: 11px;
+                                        padding-top: 8px;
+                                        padding-bottom: 8px;
+                                        spacing: 8px;
+                                        Rectangle {
+                                            width: 8px;
+                                            height: 8px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 4px;
+                                            background: Theme.accent-blue;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: msg.status-text != ""
+                                                ? msg.status-text
+                                                : (I18n.vi ? "Codex đang suy nghĩ và phân tích mã nguồn..." : "Codex is thinking & analyzing workspace...");
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            color: #1e40af;
+                                            wrap: word-wrap;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                // Item 2B: Human-readable Vietnamese summary card at top of long reports + collapsible technical details
+                                if msg.is-long-report && !msg.streaming: Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: msg.report-verdict-tone == "red" ? Theme.status-red-border
+                                        : msg.report-verdict-tone == "amber" ? Theme.status-amber-border
+                                        : msg.report-verdict-tone == "green" ? Theme.status-green-border
+                                        : Theme.accent-blue-border;
+                                    background: msg.report-verdict-tone == "red" ? #fef2f2
+                                        : msg.report-verdict-tone == "amber" ? #fffbeb
+                                        : msg.report-verdict-tone == "green" ? #f0fdf4
+                                        : #f5f9ff;
+
+                                    VerticalLayout {
+                                        padding: 11px;
+                                        spacing: 6px;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            if msg.report-verdict-label != "": PillBadge {
+                                                text: msg.report-verdict-label;
+                                                tone: msg.report-verdict-tone;
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                text: msg.report-headline;
+                                                font-size: 13px;
+                                                font-weight: 700;
+                                                color: Theme.text-primary;
+                                                wrap: word-wrap;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        if msg.report-impact != "": Text {
+                                            text: (I18n.vi ? "Ảnh hưởng: " : "Impact: ") + msg.report-impact;
+                                            font-size: 12px;
+                                            color: Theme.text-secondary;
+                                            wrap: word-wrap;
+                                        }
+
+                                        if msg.report-action != "": Text {
+                                            text: (I18n.vi ? "Việc cần làm: " : "Action: ") + msg.report-action;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            color: Theme.text-primary;
+                                            wrap: word-wrap;
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            LightActionButton {
+                                                text: msg-card.details-expanded
+                                                    ? (I18n.vi ? "Thu gọn chi tiết kiểm tra" : "Hide technical details")
+                                                    : (I18n.vi ? "Xem chi tiết kiểm tra (đã thu gọn)" : "View technical details (collapsed)");
+                                                clicked => {
+                                                    msg-card.details-expanded = !msg-card.details-expanded;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (msg.body != "" || !msg.streaming) && (!msg.is-long-report || msg.streaming || msg-card.details-expanded): MarkdownMessageView {
+                                    blocks: msg.blocks;
+                                    fallback-text: msg.body;
+                                    is-error: msg.sender-kind == "error";
+                                    is-streaming: msg.streaming;
+                                    copied-notice-code: root.copied-notice-code;
+                                    copy-text(txt) => { root.copy-text(txt); }
+                                    open-link(url) => { root.open-link(url); }
+                                }
+
+                                // Layer 3 Translation Error Notice (if sidecar translator failed)
+                                if msg.translation-error != "": Rectangle {
+                                    border-radius: 7px;
+                                    border-width: 1px;
+                                    border-color: Theme.status-red-border;
+                                    background: Theme.status-red-bg;
+                                    HorizontalLayout {
+                                        padding: 8px;
+                                        Text {
+                                            text: msg.translation-error;
+                                            font-size: 11px;
+                                            color: Theme.status-red;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                // Layer 3 Cached Vietnamese Translation Box (Light Theme, preserves code blocks & Markdown + 1-click Copy Translation)
+                                if msg.translated-vi != "" && msg.show-translation: Rectangle {
+                                    border-radius: 9px;
+                                    border-width: 1px;
+                                    border-color: Theme.accent-blue-border;
+                                    background: #f5f9ff;
+
+                                    VerticalLayout {
+                                        padding: 11px;
+                                        spacing: 6px;
+
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            spacing: 8px;
+                                            HorizontalLayout {
+                                                spacing: 5px;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                VectorIcon {
+                                                    kind: "globe";
+                                                    icon-size: 11px;
+                                                    stroke-color: Theme.accent-blue;
+                                                    y: (parent.height - self.height) / 2;
+                                                }
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    text: I18n.vi
+                                                        ? "Bản dịch Tiếng Việt (AGY Sidecar cô lập · Lưu cache SQLite)"
+                                                        : "Vietnamese Translation (Isolated AGY Sidecar · SQLite Cached)";
+                                                    font-size: 10.5px;
+                                                    font-weight: 700;
+                                                    color: Theme.accent-blue;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            tr-cp-pill := Rectangle {
+                                                property <string> tr-copy-key: msg.message-key + ":vi";
+                                                property <bool> tr-copied: root.copied-message-key != "" && root.copied-message-key == self.tr-copy-key;
+                                                height: 20px;
+                                                horizontal-stretch: 0;
+                                                border-radius: 10px;
+                                                border-width: 1px;
+                                                border-color: self.tr-copied ? Theme.status-green-border : Theme.accent-blue-border;
+                                                background: self.tr-copied
+                                                    ? Theme.status-green-bg
+                                                    : (tr-cp-ta.has-hover ? #dbeafe : #ffffff);
+
+                                                HorizontalLayout {
+                                                    padding-left: 7px;
+                                                    padding-right: 7px;
+                                                    spacing: 4px;
+                                                    VectorIcon {
+                                                        kind: tr-cp-pill.tr-copied ? "check" : "copy";
+                                                        icon-size: 10px;
+                                                        stroke-color: tr-cp-pill.tr-copied ? Theme.status-green : Theme.accent-blue;
+                                                        y: (parent.height - self.height) / 2;
+                                                    }
+                                                    Text {
+                                                        text: tr-cp-pill.tr-copied
+                                                            ? (I18n.vi ? "Đã chép" : "Copied")
+                                                            : (I18n.vi ? "Chép bản dịch" : "Copy VI");
+                                                        font-size: 10px;
+                                                        font-weight: 600;
+                                                        color: tr-cp-pill.tr-copied ? Theme.status-green : Theme.accent-blue;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                                tr-cp-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.copy-message(tr-cp-pill.tr-copy-key, msg.translated-vi); }
+                                                }
+                                            }
+                                        }
+
+                                        MarkdownMessageView {
+                                            blocks: msg.translated-blocks;
+                                            fallback-text: msg.translated-vi;
+                                            is-error: false;
+                                            is-streaming: false;
+                                            copied-notice-code: root.copied-notice-code;
+                                            copy-text(txt) => { root.copy-text(txt); }
+                                            open-link(url) => { root.open-link(url); }
+                                        }
+                                    }
+                                }
+
+                            // Batch B §3.3: Native Light-Theme Structured Workflow Plan Proposal Card inside Codex message
+                            if msg.has-plan: plan-card-rect := Rectangle {
+                                property <int> applied-focus-seq: 0;
+                                property <int> focus-ticks: 0;
+                                Timer {
+                                    interval: 16ms;
+                                    running: root.focus-plan-uid != ""
+                                        && root.focus-plan-uid == msg.plan-uid
+                                        && root.focus-plan-seq > plan-card-rect.applied-focus-seq;
+                                    triggered => {
+                                        plan-card-rect.focus-ticks += 1;
+                                        root.follow-latest = false;
+                                        root.pending-follow-bottom = false;
+                                        chat-sv.content-y = -clamp(
+                                            msg-row.y + plan-card-rect.y - 20px,
+                                            0px,
+                                            max(0px, chat-sv.content-height - chat-sv.visible-height)
+                                        );
+                                        if (plan-card-rect.focus-ticks >= 2) {
+                                            plan-card-rect.applied-focus-seq = root.focus-plan-seq;
+                                            plan-card-rect.focus-ticks = 0;
+                                            root.focus-plan-uid = "";
+                                        }
+                                    }
+                                }
+                                border-radius: 10px;
+                                border-width: 1.5px;
+                                border-color: msg.plan-linked-task-id != "" ? Theme.status-green-border
+                                            : msg.plan-is-valid ? Theme.accent-blue-border
+                                            : Theme.status-amber-border;
+                                background: Theme.bg-subtle;
+
+                                VerticalLayout {
+                                    padding: 13px;
+                                    spacing: 9px;
+                                    alignment: start;
+
+                                    // Card Header: WORKFLOW PLAN PROPOSAL pill + Complexity/Project badges + Full Wrapped Title
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        HorizontalLayout {
+                                            spacing: 7px;
+                                            alignment: space-between;
+
+                                            PillBadge {
+                                                text: msg.plan-linked-task-id != ""
+                                                    ? ((I18n.vi ? "ĐÃ DUYỆT · " : "APPROVED · ") + msg.plan-linked-task-id)
+                                                    : (I18n.vi ? "ĐỀ XUẤT KẾ HOẠCH QUY TRÌNH" : "WORKFLOW PLAN PROPOSAL");
+                                                tone: msg.plan-linked-task-id != "" ? "green" : (msg.plan-is-valid ? "blue" : "amber");
+                                                show-dot: true;
+                                            }
+
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                if msg.plan-complexity-badge != "": PillBadge {
+                                                    text: msg.plan-complexity-badge;
+                                                    tone: "blue";
+                                                }
+                                                PillBadge {
+                                                    text: (I18n.vi ? "Dự án: " : "Project: ") + root.selected-project-name;
+                                                    tone: "gray";
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: msg.plan-title;
+                                            font-size: 13.5px;
+                                            font-weight: 700;
+                                            color: Theme.text-primary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    // Objective Summary
+                                    Text {
+                                        text: msg.plan-objective;
+                                        font-size: 12px;
+                                        color: Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+
+                                    // Scoped Target Paths Row
+                                    Rectangle {
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+                                        background: Theme.bg-surface;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            padding-top: 6px;
+                                            padding-bottom: 6px;
+                                            spacing: 7px;
+                                            Text {
+                                                text: I18n.vi ? "Phạm vi mục tiêu:" : "Scoped Targets:";
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 0;
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                text: msg.plan-targets-label;
+                                                font-family: "Consolas";
+                                                font-size: 11.5px;
+                                                color: Theme.text-primary;
+                                                wrap: word-wrap;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+
+                                    // Visual Role Pipeline Row
+                                    Rectangle {
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: Theme.accent-blue-border;
+                                        background: Theme.accent-blue-soft;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            padding-top: 6px;
+                                            padding-bottom: 6px;
+                                            spacing: 7px;
+                                            VectorIcon {
+                                                kind: "workflows";
+                                                icon-size: 13px;
+                                                stroke-color: Theme.accent-blue;
+                                                y: (parent.height - self.height) / 2;
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                text: msg.plan-pipeline-label;
+                                                font-size: 11.5px;
+                                                font-weight: 600;
+                                                color: #1e40af;
+                                                wrap: word-wrap;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+
+                                    // Adaptive Routing Rationale Row (`Stage 1 §3.2`)
+                                    if msg.plan-routing-rationale != "": Text {
+                                        text: msg.plan-routing-rationale;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: Theme.accent-blue;
+                                        wrap: word-wrap;
+                                    }
+
+                                    // Steps Summary
+                                    if msg.plan-steps-text != "": Text {
+                                        text: msg.plan-steps-text;
+                                        font-size: 11.5px;
+                                        color: Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+
+                                    // Validation Warning / Normalization Notice
+                                    if msg.plan-warning != "": Rectangle {
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: msg.plan-is-valid ? Theme.status-amber-border : Theme.status-red-border;
+                                        background: msg.plan-is-valid ? Theme.status-amber-bg : Theme.status-red-bg;
+                                        HorizontalLayout {
+                                            padding: 8px;
+                                            spacing: 6px;
+                                            VectorIcon {
+                                                kind: "alert";
+                                                icon-size: 12px;
+                                                stroke-color: msg.plan-is-valid ? Theme.status-amber : Theme.status-red;
+                                                y: 2px;
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                text: msg.plan-warning;
+                                                font-size: 11px;
+                                                color: msg.plan-is-valid ? #92400e : Theme.status-red;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
+                                    // Action Footer (Unapproved State — Clean 2-column grid so zero clipping!)
+                                    if msg.plan-linked-task-id == "": VerticalLayout {
+                                        spacing: 7px;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+
+                                            Rectangle {
+                                                property <bool> plan-btn-ok: msg.plan-is-valid && !msg.plan-approving && !root.global-turn-locked;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                min-height: 32px;
+                                                border-radius: 7px;
+                                                background: !plan-btn-ok ? #94a3b8
+                                                          : ap-start-ta.has-hover ? Theme.accent-blue-hover
+                                                          : Theme.accent-blue;
+                                                opacity: plan-btn-ok ? 1.0 : 0.65;
+                                                HorizontalLayout {
+                                                    padding-left: 12px;
+                                                    padding-right: 12px;
+                                                    padding-top: 6px;
+                                                    padding-bottom: 6px;
+                                                    spacing: 5px;
+                                                    alignment: center;
+                                                    VectorIcon {
+                                                        kind: "check";
+                                                        icon-size: 11px;
+                                                        stroke-color: #ffffff;
+                                                        y: (parent.height - self.height) / 2;
+                                                    }
+                                                    Text {
+                                                        text: msg.plan-approving
+                                                            ? (I18n.vi ? "Đang khởi tạo quy trình..." : "Initializing workflow...")
+                                                            : (I18n.vi ? "Duyệt & Bắt đầu Quy trình" : "Approve & Start Workflow");
+                                                        font-size: 11.5px;
+                                                        font-weight: 700;
+                                                        color: #ffffff;
+                                                        vertical-alignment: center;
+                                                        wrap: word-wrap;
+                                                    }
+                                                }
+                                                ap-start-ta := TouchArea {
+                                                    enabled: plan-btn-ok;
+                                                    mouse-cursor: plan-btn-ok ? pointer : default;
+                                                    clicked => { root.approve-plan-and-start(msg.plan-uid); }
+                                                }
+                                            }
+
+                                            if msg.plan-is-valid: LightActionButton {
+                                                horizontal-stretch: 1;
+                                                wrap-text: true;
+                                                text: I18n.vi ? "Chỉ tạo Kế hoạch (Xem sơ đồ DAG)" : "Create Plan Only (Review DAG)";
+                                                enabled: !msg.plan-approving && !root.global-turn-locked;
+                                                clicked => { root.create-plan-only(msg.plan-uid); }
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+
+                                            LightActionButton {
+                                                horizontal-stretch: 1;
+                                                wrap-text: true;
+                                                text: I18n.vi ? "Xem chi tiết (2 cột)" : "Review Plan (2-Col)";
+                                                clicked => { root.active-review-plan-uid = msg.plan-uid; }
+                                            }
+
+                                            LightActionButton {
+                                                horizontal-stretch: 1;
+                                                wrap-text: true;
+                                                text: I18n.vi ? "Yêu cầu chỉnh sửa" : "Request Revision";
+                                                enabled: !msg.plan-approving;
+                                                clicked => { root.request-plan-revision(msg.plan-title); }
+                                            }
+                                        }
+                                    }
+
+                                    // Action Footer (Approved / Created State — 2 rows so text & buttons never collide!)
+                                    if msg.plan-linked-task-id != "": VerticalLayout {
+                                        spacing: 8px;
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            VectorIcon {
+                                                kind: "check";
+                                                icon-size: 13px;
+                                                stroke-color: Theme.status-green;
+                                                y: 2px;
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                text: I18n.vi
+                                                    ? ("Đã phê duyệt -> " + msg.plan-linked-task-id + " (Sơ đồ DAG & quyền ghi đã gắn)")
+                                                    : ("Approved -> " + msg.plan-linked-task-id + " (DAG & Task write scope bound)");
+                                                font-size: 11.5px;
+                                                font-weight: 700;
+                                                color: Theme.status-green;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            LightActionButton {
+                                                text: I18n.vi ? "Chi tiết" : "Details";
+                                                clicked => { root.active-review-plan-uid = msg.plan-uid; }
+                                            }
+                                            LightActionButton {
+                                                text: I18n.vi ? "Xem Quy trình ->" : "View Workflow ->";
+                                                primary: true;
+                                                clicked => { root.open-plan-workflow(msg.plan-linked-task-id); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    }
+
+                    // Right visual margin spacer (`44px`) so left-aligned Agent cards stay visually distinct from right-aligned user bubbles
+                    Rectangle {
+                        width: 44px;
+                        horizontal-stretch: 0;
+                    }
+                }
+            }
+        }
+        }
+
+        // Unobtrusive native "Jump to Latest" control — appears only when scrolled sufficiently above latest message
+        if root.show-jump-to-latest: Rectangle {
+            width: jtl-row.preferred-width;
+            x: (parent.width - self.width) / 2;
+            y: parent.height - self.height - 12px;
+            height: 30px;
+            border-radius: 15px;
+            border-width: 1px;
+            border-color: Theme.accent-blue-border;
+            background: jtl-ta.has-hover ? #dbeafe : Theme.bg-surface;
+            drop-shadow-blur: 10px;
+            drop-shadow-offset-y: 2px;
+            drop-shadow-color: #0f172a24;
+
+            jtl-row := HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 5px;
+                VectorIcon {
+                    kind: "chevron-down";
+                    icon-size: 13px;
+                    stroke-color: Theme.accent-blue;
+                    y: (parent.height - self.height) / 2;
+                }
+                Text {
+                    text: I18n.vi ? "Xuống tin mới nhất" : "Jump to Latest";
+                    font-size: 11.5px;
+                    font-weight: 700;
+                    color: Theme.accent-blue;
+                    vertical-alignment: center;
+                }
+            }
+            jtl-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.jump-to-latest(); }
+            }
+        }
+    }
+
+    // BOTTOM-ANCHORED MULTILINE COMPOSER (NO dead space below, NO unsupported attachment icon!)
+    Rectangle {
+        vertical-stretch: 0;
+        background: Theme.bg-surface;
+
+        Rectangle {
+            y: 0px;
+            height: 1px;
+            width: 100%;
+            background: Theme.border-subtle;
+        }
+
+        VerticalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 8px;
+            padding-bottom: 11px;
+            spacing: 6px;
+
+            // Batch B §3.1 + Stage 3.5: `"✦ Ask Codex for Plan"` assisted prompt toggle (shown when `Slot 1 · Codex` or `Group Chat` is active)
+            if root.is-codex-recipient: HorizontalLayout {
+                spacing: 8px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+
+                    Rectangle {
+                        height: 25px;
+                        border-radius: 12.5px;
+                        border-width: 1px;
+                        border-color: root.ask-plan-mode ? Theme.accent-blue : Theme.border-strong;
+                        background: root.ask-plan-mode
+                            ? (plan-tog-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue)
+                            : (plan-tog-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle);
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 5px;
+                            VectorIcon {
+                                kind: "sparkles";
+                                icon-size: 12px;
+                                stroke-color: root.ask-plan-mode ? #ffffff : Theme.accent-blue;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Text {
+                                text: root.ask-plan-mode
+                                    ? (I18n.vi ? "Yêu cầu Codex lập Kế hoạch: BẬT" : "Ask Codex for Plan: ON")
+                                    : (I18n.vi ? "Yêu cầu Codex lập Kế hoạch" : "Ask Codex for Plan");
+                                font-size: 11px;
+                                font-weight: 700;
+                                color: root.ask-plan-mode ? #ffffff : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        plan-tog-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.ask-plan-mode = !root.ask-plan-mode;
+                                if (root.ask-plan-mode) {
+                                    root.call-subagent-mode = false;
+                                }
+                            }
+                        }
+                    }
+
+                    if root.is-group-chat: Rectangle {
+                        height: 25px;
+                        border-radius: 12.5px;
+                        border-width: 1px;
+                        border-color: root.call-subagent-mode ? Theme.accent-blue : Theme.border-strong;
+                        background: root.call-subagent-mode
+                            ? (subagent-tog-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue)
+                            : (subagent-tog-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle);
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 5px;
+                            VectorIcon {
+                                kind: "zap";
+                                icon-size: 12px;
+                                stroke-color: root.call-subagent-mode ? #ffffff : Theme.status-amber;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Text {
+                                text: root.call-subagent-mode
+                                    ? (I18n.vi ? "Gọi agent con: BẬT" : "Call Subagent: ON")
+                                    : (I18n.vi ? "Gọi agent con" : "Call Subagent");
+                                font-size: 11px;
+                                font-weight: 700;
+                                color: root.call-subagent-mode ? #ffffff : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        subagent-tog-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.call-subagent-mode = !root.call-subagent-mode;
+                                if (root.call-subagent-mode) {
+                                    root.ask-plan-mode = false;
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: root.call-subagent-mode && root.is-group-chat
+                            ? (I18n.vi
+                                ? "Codex sẽ chuyển yêu cầu thành 1 lượt gọi tới đúng 1 Agent con được chỉ định (ngoài quy trình)."
+                                : "Codex will route this instruction as 1 ad-hoc turn to one validated subagent outside workflows.")
+                            : root.ask-plan-mode
+                            ? (I18n.vi
+                                ? ("Codex sẽ phân tích '" + root.selected-project-name + "' & trả về Thẻ Kế hoạch Quy trình đa đặc vụ.")
+                                : ("Codex will analyze '" + root.selected-project-name + "' & return an interactive Workflow Plan Card."))
+                            : (I18n.vi
+                                ? "Bật Lập kế hoạch hoặc Gọi agent con"
+                                : "Toggle Plan or Subagent");
+                        font-size: 11px;
+                        color: (root.ask-plan-mode || (root.call-subagent-mode && root.is-group-chat)) ? Theme.accent-blue : Theme.text-muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 9px;
+                alignment: stretch;
+
+                // Compact Auto-Growing Multiline Native Text Box (1 line up to ~5 lines, then scrolls)
+                composer-box := Rectangle {
+                    // True overflow detection based on actual Slint font/width/DPI layout height!
+                    // Fixed inner scroll-view geometry guarantees zero width jitter or binding loops.
+                    property <bool> is-overflowing: composer-input.preferred-height > 96px;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    height: clamp(composer-input.preferred-height + 18px, 42px, 114px);
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: composer-input.has-focus ? Theme.accent-blue : Theme.border-strong;
+                    background: Theme.bg-subtle;
+
+                    comp-sv := ScrollView {
+                        x: 11px;
+                        y: 8px;
+                        width: parent.width - 48px;
+                        height: parent.height - 16px;
+                        content-width: self.visible-width;
+                        content-height: max(self.visible-height, composer-input.preferred-height + 4px);
+
+                        composer-input := TextInput {
+                            width: comp-sv.visible-width;
+                            height: max(comp-sv.visible-height, self.preferred-height + 4px);
+                            text <=> root.draft-text;
+                            single-line: false;
+                            wrap: word-wrap;
+                            font-size: 12.5px;
+                            color: Theme.text-primary;
+                            selection-background-color: #bfdbfe;
+                            selection-foreground-color: Theme.text-primary;
+
+                            edited => {
+                                root.draft-edited(self.text);
+                            }
+
+                            key-pressed(event) => {
+                                if (event.text == Key.Return && !event.modifiers.shift && !event.modifiers.control) {
+                                    if (root.target-connected && !root.target-sending && !root.target-connecting && !root.global-turn-locked && root.draft-text != "") {
+                                        root.follow-latest = true;
+                                        root.send-message();
+                                    }
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+                    }
+
+                    // CONDITIONAL Expand Editor Button — shown ONLY when content actually overflows!
+                    if composer-box.is-overflowing: Rectangle {
+                        x: parent.width - 35px;
+                        y: parent.height - 35px;
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 7px;
+                        border-width: 1px;
+                        border-color: Theme.accent-blue-border;
+                        background: exp-btn-ta.has-hover ? #dbeafe : Theme.accent-blue-soft;
+
+                        VectorIcon {
+                            kind: "expand";
+                            icon-size: 14px;
+                            stroke-color: Theme.accent-blue;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        exp-btn-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-expanded-editor(); }
+                        }
+                    }
+
+                    if root.draft-text == "": Text {
+                        x: 12px;
+                        y: 11px;
+                        width: parent.width - 52px;
+                        text: root.target-connected
+                            ? (I18n.vi
+                                ? ("Gửi tin nhắn cho " + root.target-slot-name + " (Enter để gửi, Shift + Enter xuống dòng)...")
+                                : ("Send message to " + root.target-slot-name + " (Enter to send, Shift + Enter for new line)..."))
+                            : (I18n.vi
+                                ? ("Hãy kết nối " + root.target-slot-name + " tại trang Đặc vụ trước khi gửi...")
+                                : ("Connect " + root.target-slot-name + " in Agents before sending..."));
+                        font-size: 12.5px;
+                        color: Theme.text-subtle;
+                        overflow: elide;
+                    }
+                }
+
+                // Right Send / Cancel Action Button (bottom-aligned cleanly)
+                VerticalLayout {
+                    alignment: end;
+                    horizontal-stretch: 0;
+
+                    if root.target-sending: Rectangle {
+                        height: 42px;
+                        border-radius: 9px;
+                        background: root.target-cancelling
+                            ? #94a3b8
+                            : (cxl-ta.has-hover ? #b91c1c : Theme.status-red);
+                        opacity: root.target-cancelling ? 0.65 : 1.0;
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 6px;
+                            Text {
+                                text: root.target-cancelling
+                                    ? (I18n.vi ? "Đang hủy…" : "Cancelling…")
+                                    : (I18n.vi ? "Hủy" : "Cancel");
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                color: #ffffff;
+                                vertical-alignment: center;
+                            }
+                        }
+                        cxl-ta := TouchArea {
+                            enabled: !root.target-cancelling;
+                            mouse-cursor: !root.target-cancelling ? pointer : default;
+                            clicked => { root.cancel-active(); }
+                        }
+                    }
+
+                    if !root.target-sending: Rectangle {
+                        property <bool> can-send: root.target-connected && !root.target-connecting && !root.global-turn-locked && root.draft-text != "";
+                        height: 42px;
+                        border-radius: 9px;
+                        background: !root.target-connected ? #94a3b8
+                                  : !can-send ? #cbd5e1
+                                  : snd-ta.has-hover ? Theme.accent-blue-hover
+                                  : Theme.accent-blue;
+
+                        HorizontalLayout {
+                            padding-left: 15px;
+                            padding-right: 15px;
+                            spacing: 6px;
+                            VectorIcon { kind: "send"; icon-size: 14px; stroke-color: #ffffff; y: (parent.height - self.height) / 2; }
+                            Text {
+                                text: root.target-connecting
+                                    ? (I18n.vi ? "Đang kết nối…" : "Connecting…")
+                                    : root.global-turn-locked
+                                    ? (I18n.vi ? "Đang bận" : "Turn Active")
+                                    : root.target-connected
+                                    ? (I18n.vi ? "Gửi" : "Send")
+                                    : (I18n.vi ? "Ngoại tuyến" : "Offline");
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                color: #ffffff;
+                                vertical-alignment: center;
+                            }
+                        }
+                        snd-ta := TouchArea {
+                            enabled: can-send;
+                            mouse-cursor: can-send ? pointer : not-allowed;
+                            clicked => {
+                                root.follow-latest = true;
+                                root.send-message();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    } // end Center Chat Column
+    } // end 3-Column Root HorizontalLayout
+
+    // 2-COLUMN PLAN REVIEW DRAWER (`PC-01E / PC-01F`: 860px wide)
+    if root.active-review-plan-uid != "": Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: #10182855;
+
+        TouchArea {
+            clicked => { root.active-review-plan-uid = ""; }
+        }
+
+        for rmsg in root.messages: VerticalLayout {
+            x: (parent.width - self.width) / 2;
+            y: max(20px, (parent.height - self.height) / 2);
+            width: min(860px, parent.width - 40px);
+            if rmsg.plan-uid != "" && rmsg.plan-uid == root.active-review-plan-uid: Rectangle {
+                height: min(620px, root.height - 40px);
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            background: Theme.bg-surface;
+            drop-shadow-blur: 28px;
+            drop-shadow-color: #10182830;
+            drop-shadow-offset-y: 8px;
+
+            TouchArea {}
+
+            VerticalLayout {
+                padding: 0px;
+                spacing: 0px;
+                height: 100%;
+
+                // Drawer Header
+                Rectangle {
+                    height: 56px;
+                    background: Theme.bg-surface;
+
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 14px;
+                        spacing: 10px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+
+                            PillBadge {
+                                text: rmsg.plan-linked-task-id != ""
+                                    ? (I18n.vi ? "Đã phê duyệt" : "Approved")
+                                    : (I18n.vi ? "Chờ bạn xem" : "Plan Review");
+                                tone: rmsg.plan-linked-task-id != "" ? "green" : (rmsg.plan-is-valid ? "blue" : "amber");
+                            }
+
+                            Text {
+                                text: rmsg.plan-title;
+                                font-size: 14.5px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                            }
+                        }
+
+                        Rectangle {
+                            width: 30px;
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 8px;
+                            background: prc-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle;
+                            VectorIcon { kind: "x"; icon-size: 14px; stroke-color: Theme.text-muted; x: 8px; y: 8px; }
+                            prc-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.active-review-plan-uid = ""; }
+                            }
+                        }
+                    }
+
+                    Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.border-subtle; }
+                }
+
+                // 2-Column Body: Left = Steps & Pipeline, Right = Objective, Scoped Targets & Summary
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    min-height: 0px;
+                    spacing: 0px;
+
+                    // Left Column (340px)
+                    ScrollView {
+                        width: 340px;
+                        content-width: self.width;
+
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+
+                            Text {
+                                text: I18n.vi ? "Các bước trong kế hoạch" : "Plan Steps";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                            }
+
+                            if rmsg.plan-pipeline-label != "": Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.accent-blue-border;
+                                background: Theme.accent-blue-soft;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    Text {
+                                        text: rmsg.plan-pipeline-label;
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        color: Theme.accent-blue;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                background: Theme.bg-subtle;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    Text {
+                                        text: rmsg.plan-steps-text != ""
+                                            ? rmsg.plan-steps-text
+                                            : (I18n.vi ? "Kế hoạch 1 bước thực thi tiêu chuẩn." : "Standard execution plan.");
+                                        font-size: 12px;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            if rmsg.plan-routing-rationale != "": Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                background: Theme.bg-surface;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 3px;
+                                    Text {
+                                        text: I18n.vi ? "Điều phối tự động (Adaptive)" : "Adaptive Routing";
+                                        font-size: 10.5px;
+                                        font-weight: 700;
+                                        color: Theme.text-muted;
+                                    }
+                                    Text {
+                                        text: rmsg.plan-routing-rationale;
+                                        font-size: 11.5px;
+                                        color: Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { width: 1px; height: 100%; background: Theme.border-subtle; }
+
+                    // Right Column (Remaining width)
+                    ScrollView {
+                        horizontal-stretch: 1;
+                        content-width: self.width;
+
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+
+                            Text {
+                                text: I18n.vi ? "Mục tiêu & Phạm vi áp dụng" : "Objective & Scope";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                            }
+
+                            Text {
+                                text: rmsg.plan-objective;
+                                font-size: 12.5px;
+                                color: Theme.text-secondary;
+                                wrap: word-wrap;
+                            }
+
+                            Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                background: Theme.bg-subtle;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 4px;
+
+                                    Text {
+                                        text: I18n.vi ? "Tệp trong phạm vi mục tiêu:" : "Scoped Target Files:";
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        color: Theme.text-muted;
+                                    }
+
+                                    Text {
+                                        text: rmsg.plan-targets-label;
+                                        font-family: "Consolas";
+                                        font-size: 11.5px;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            if rmsg.plan-warning != "": Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: rmsg.plan-is-valid ? Theme.status-amber-border : Theme.status-red-border;
+                                background: rmsg.plan-is-valid ? Theme.status-amber-bg : Theme.status-red-bg;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    Text {
+                                        text: rmsg.plan-warning;
+                                        font-size: 11.5px;
+                                        color: rmsg.plan-is-valid ? Theme.status-amber : Theme.status-red;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Drawer Footer (`approve-plan-and-start` | `create-plan-only` | `request-plan-revision`)
+                Rectangle {
+                    height: 58px;
+                    background: Theme.bg-subtle;
+
+                    Rectangle { y: 0px; height: 1px; width: 100%; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        spacing: 10px;
+                        alignment: space-between;
+
+                        LightActionButton {
+                            text: I18n.vi ? "Đóng" : "Close";
+                            clicked => { root.active-review-plan-uid = ""; }
+                        }
+
+                        if rmsg.plan-linked-task-id == "": HorizontalLayout {
+                            spacing: 8px;
+
+                            LightActionButton {
+                                text: I18n.vi ? "Yêu cầu chỉnh sửa" : "Request Revision";
+                                enabled: !rmsg.plan-approving;
+                                clicked => {
+                                    root.request-plan-revision(rmsg.plan-title);
+                                    root.active-review-plan-uid = "";
+                                }
+                            }
+
+                            if rmsg.plan-is-valid: LightActionButton {
+                                text: I18n.vi ? "Chỉ tạo Kế hoạch" : "Create Plan Only";
+                                enabled: !rmsg.plan-approving && !root.global-turn-locked;
+                                clicked => {
+                                    root.create-plan-only(rmsg.plan-uid);
+                                    root.active-review-plan-uid = "";
+                                }
+                            }
+
+                            LightActionButton {
+                                text: I18n.vi ? "Duyệt & Bắt đầu Quy trình" : "Approve & Start";
+                                primary: true;
+                                enabled: rmsg.plan-is-valid && !rmsg.plan-approving && !root.global-turn-locked;
+                                clicked => {
+                                    root.approve-plan-and-start(rmsg.plan-uid);
+                                    root.active-review-plan-uid = "";
+                                }
+                            }
+                        }
+
+                        if rmsg.plan-linked-task-id != "": LightActionButton {
+                            text: I18n.vi ? "Mở trong Quy trình ->" : "Open in Workflows ->";
+                            primary: true;
+                            clicked => {
+                                root.open-plan-workflow(rmsg.plan-linked-task-id);
+                                root.active-review-plan-uid = "";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+}

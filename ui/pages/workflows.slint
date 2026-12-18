@@ -1,0 +1,1274 @@
+import { I18n, Theme, DropdownOptionModel, WorkflowNodeModel, WorkflowEdgeModel } from "../theme.slint";
+import { VectorIcon } from "../components/icons.slint";
+import { PillBadge, SelectDropdown } from "../components/common.slint";
+
+/// Original UI Workflows page (`02 - workflows.png` + `UIF-R001` / `UIL-R004`):
+/// - Header strip matching `02 - workflows.png`: workflow icon + Active Workflow/Task selector + `"Workflow created by chat with Codex"` subtitle + status pill + progress bar (`X / Y steps`) + `Mode ▾` + `Run Step` / `Start Auto` button
+/// - No manual `+ New Task` ticket form! Empty state CTA `"Chat with Codex to Plan Workflow ->"` navigates straight to `Interaction` with `Slot 1 · Codex` selected.
+/// - Contextual governance/recovery banner when awaiting write approval, slot connection, reconciliation, or acceptance
+/// - Read-only dot-grid Canvas with floating top-left toolbar (`Pointer`, `Hand`, `Fit`, `- 100% +`) and clean rounded step nodes with corner status badges
+export component WorkflowsPage inherits VerticalLayout {
+    in property <string> selected-project-name: "VidiSub";
+    in property <[DropdownOptionModel]> task-options;
+    in property <int> selected-task-index: 0;
+    in property <string> selected-task-label: "No active workflow";
+    in property <string> task-state-label: "No Active Workflow";
+    in property <string> task-state-tone: "gray";
+    in property <bool> has-active-task: false;
+    in property <int> completed-steps: 0;
+    in property <int> total-steps: 4;
+    in property <bool> task-user-accepted: false;
+
+    in property <[DropdownOptionModel]> mode-options;
+    in property <int> selected-mode-index: 1;
+    in property <string> selected-mode-label: "Step-by-Step (Manual)";
+    in property <string> run-button-label: "Run Step";
+    in property <bool> can-run-primary: false;
+    in property <bool> action-busy: false;
+    in property <string> action-busy-label: "";
+    in property <string> layout-style: "horizontal";
+
+    // Contextual action banner
+    in property <string> banner-kind: "";
+    in property <string> banner-text: "";
+    in property <bool> needs-reassessment: false;
+    in property <string> reassessment-budget-label: "0/2";
+    in property <bool> codex-connected-for-mediation: false;
+    in property <bool> can-accept-existing-target-files: false;
+    in property <bool> can-fast-accept-verified: false;
+    in property <bool> fast-accept-has-unpassed-cases: false;
+    in property <int> scope-proposed-count: 1;
+
+    in property <[WorkflowNodeModel]> nodes;
+    in property <[WorkflowEdgeModel]> edges;
+    in property <int> selected-node-index: -1;
+    in-out property <bool> pan-mode: false;
+    in-out property <int> zoom-percent: 100;
+    in-out property <length> pan-x: 0px;
+    in-out property <length> pan-y: 0px;
+
+    callback select-task(int, string);
+    callback select-mode(int, string);
+    callback run-primary();
+    callback plan-with-codex();
+    callback select-node(int);
+    callback reset-canvas-view();
+
+    // Contextual banner actions
+    callback banner-approve-write();
+    callback banner-view-policy();
+    callback banner-configure-slot();
+    callback banner-reconcile();
+    callback banner-requeue();
+    callback banner-retry-failed();
+    callback banner-resolve-via-codex();
+    callback banner-user-grant-and-rerun();
+    callback banner-accept-existing-and-verify();
+    callback banner-reassess();
+    callback banner-accept-tech();
+    callback banner-accept-user();
+    callback banner-vcp-commit();
+    callback banner-fast-accept-verified();
+    callback banner-open-scope-modal();
+    callback banner-run-repair-after-scope();
+
+    property <float> zoom-scale: root.zoom-percent / 100.0;
+    spacing: 10px;
+    padding: 14px;
+
+    // 1. Responsive 2-Row Workflow Header Strip (zero overlap at 1280px and narrow widths!)
+    Rectangle {
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        background: Theme.bg-surface;
+
+        VerticalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: 8px;
+
+            // Row 1: Workflow icon + Task Selector/Title + Status Pill
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+
+                    Rectangle {
+                        width: 34px;
+                        height: 34px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: Theme.accent-blue-border;
+                        background: Theme.accent-blue-soft;
+                        VectorIcon {
+                            kind: "workflows";
+                            icon-size: 17px;
+                            stroke-color: Theme.accent-blue;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+
+                        Text {
+                            text: root.has-active-task
+                                ? root.selected-task-label
+                                : (root.selected-task-label != ""
+                                    ? root.selected-task-label
+                                    : ((I18n.vi ? "Quy trình — " : "Workflows — ") + root.selected-project-name));
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: I18n.vi
+                                ? "Đổi quy trình tại thanh tiêu đề trên · Lập kế hoạch cùng Codex"
+                                : "Switch workflows from top header · Planned with Codex";
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                if root.has-active-task: Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 24px;
+                    PillBadge {
+                        text: root.task-state-label;
+                        tone: root.task-state-tone;
+                        show-dot: true;
+                    }
+                }
+            }
+
+            // Row 2: Compact Step Progress Bar + Execution Mode Dropdown + Primary Run Step Button
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: space-between;
+
+                if root.has-active-task: HorizontalLayout {
+                    spacing: 8px;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+
+                    Text {
+                        text: root.completed-steps + "/" + root.total-steps + (I18n.vi ? " bước đạt" : " passed");
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 48px;
+                        max-width: 140px;
+                        height: 6px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 3px;
+                        background: Theme.bg-muted;
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            height: 100%;
+                            width: parent.width * (root.total-steps > 0 ? Math.min(1.0, root.completed-steps / root.total-steps) : 0);
+                            border-radius: 3px;
+                            background: (root.task-user-accepted && root.completed-steps >= root.total-steps && root.total-steps > 0)
+                                ? Theme.status-green
+                                : Theme.accent-blue;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 29px;
+                    spacing: 7px;
+                    horizontal-stretch: 0;
+
+                    SelectDropdown {
+                        compact: true;
+                        width: 168px;
+                        popup-width: 248px;
+                        locked: root.action-busy;
+                        prefix-label: I18n.vi ? "Chế độ:" : "Mode:";
+                        options: root.mode-options;
+                        selected-index: root.selected-mode-index;
+                        selected-label: root.selected-mode-label;
+                        selected(idx, id) => { root.select-mode(idx, id); }
+                    }
+
+                    if root.has-active-task: Rectangle {
+                        property <bool> run-enabled: root.can-run-primary && !root.action-busy;
+                        height: 29px;
+                        border-radius: 7px;
+                        background: !run-enabled ? #94a3b8
+                                  : (run-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue);
+                        opacity: run-enabled ? 1.0 : 0.62;
+                        HorizontalLayout {
+                            padding-left: 11px;
+                            padding-right: 11px;
+                            spacing: 5px;
+                            VectorIcon {
+                                kind: "play";
+                                icon-size: 11px;
+                                stroke-color: #ffffff;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Text {
+                                text: (root.action-busy && root.action-busy-label != "")
+                                    ? root.action-busy-label
+                                    : root.run-button-label;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                color: #ffffff;
+                                vertical-alignment: center;
+                            }
+                        }
+                        run-ta := TouchArea {
+                            enabled: run-enabled;
+                            mouse-cursor: run-enabled ? pointer : default;
+                            clicked => { root.run-primary(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Contextual Governance / Recovery Banner
+    if root.banner-kind != "" && root.banner-text != "": Rectangle {
+        border-radius: 10px;
+        border-width: 1px;
+        background: (root.banner-kind == "write-approval" || root.banner-kind == "disconnected" || root.banner-kind == "unknown" || root.banner-kind == "reassessment" || root.banner-kind == "reassessment-and-scope-approved" || root.banner-kind == "codex-mediating" || root.banner-kind == "group-attention")
+                    ? Theme.status-amber-bg
+                  : (root.banner-kind == "error" || root.banner-kind == "failed-step" || root.banner-kind == "blocked-step" || root.banner-kind == "scope-expansion-pending")
+                    ? #fff1f2
+                  : (root.banner-kind == "user-accept" || root.banner-kind == "vcp-commit" || root.banner-kind == "vcp-committed" || root.banner-kind == "scope-expansion-approved")
+                    ? Theme.status-green-bg
+                  : Theme.accent-blue-soft;
+        border-color: (root.banner-kind == "write-approval" || root.banner-kind == "disconnected" || root.banner-kind == "unknown" || root.banner-kind == "reassessment" || root.banner-kind == "reassessment-and-scope-approved" || root.banner-kind == "codex-mediating" || root.banner-kind == "group-attention")
+                      ? Theme.status-amber-border
+                    : (root.banner-kind == "error" || root.banner-kind == "failed-step" || root.banner-kind == "blocked-step" || root.banner-kind == "scope-expansion-pending")
+                      ? #fda4af
+                    : (root.banner-kind == "user-accept" || root.banner-kind == "vcp-commit" || root.banner-kind == "vcp-committed" || root.banner-kind == "scope-expansion-approved")
+                      ? Theme.status-green-border
+                    : Theme.accent-blue-border;
+
+        VerticalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 9px;
+            padding-bottom: 9px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                min-width: 0px;
+
+                VectorIcon {
+                    kind: root.banner-kind == "write-approval" ? "lock"
+                        : root.banner-kind == "codex-mediating" ? "codex"
+                        : (root.banner-kind == "vcp-commit" || root.banner-kind == "vcp-committed") ? "shield"
+                        : root.banner-kind == "scope-expansion-approved" ? "check"
+                        : (root.banner-kind == "error" || root.banner-kind == "failed-step" || root.banner-kind == "blocked-step" || root.banner-kind == "group-attention" || root.banner-kind == "scope-expansion-pending" || root.banner-kind == "reassessment-and-scope-approved") ? "alert"
+                        : "info";
+                    icon-size: 15px;
+                    stroke-color: (root.banner-kind == "write-approval" || root.banner-kind == "disconnected" || root.banner-kind == "unknown" || root.banner-kind == "reassessment" || root.banner-kind == "reassessment-and-scope-approved" || root.banner-kind == "codex-mediating" || root.banner-kind == "group-attention")
+                                  ? Theme.status-amber
+                                : (root.banner-kind == "error" || root.banner-kind == "failed-step" || root.banner-kind == "blocked-step" || root.banner-kind == "scope-expansion-pending")
+                                  ? #be123c
+                                : (root.banner-kind == "user-accept" || root.banner-kind == "vcp-commit" || root.banner-kind == "vcp-committed" || root.banner-kind == "scope-expansion-approved")
+                                  ? Theme.status-green
+                                : Theme.accent-blue;
+                    y: 2px;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    min-height: banner-msg-txt.preferred-height;
+                    border-radius: 5px;
+                    background: banner-jump-ta.has-hover ? #0f172a09 : transparent;
+
+                    banner-msg-txt := Text {
+                        width: 100%;
+                        text: root.banner-text;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: (root.banner-kind == "write-approval" || root.banner-kind == "disconnected" || root.banner-kind == "unknown" || root.banner-kind == "reassessment" || root.banner-kind == "reassessment-and-scope-approved" || root.banner-kind == "codex-mediating" || root.banner-kind == "group-attention")
+                               ? #92400e
+                             : (root.banner-kind == "error" || root.banner-kind == "failed-step" || root.banner-kind == "blocked-step" || root.banner-kind == "scope-expansion-pending")
+                               ? #be123c
+                             : (root.banner-kind == "user-accept" || root.banner-kind == "vcp-commit" || root.banner-kind == "vcp-committed" || root.banner-kind == "scope-expansion-approved")
+                               ? #166534
+                             : #1e40af;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+
+                    // Clicking the warning/callout jumps directly to the blocked or needs-reverify original step (`-2` sentinel, pure navigation!)
+                    banner-jump-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.select-node(-2); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+
+                if root.banner-kind == "scope-expansion-pending": Rectangle {
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    background: sep-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        Text {
+                            text: I18n.vi
+                                ? ("Xem và duyệt " + (root.scope-proposed-count > 0 ? root.scope-proposed-count : 1) + " tệp")
+                                : ("Review & Approve " + (root.scope-proposed-count > 0 ? root.scope-proposed-count : 1) + " File(s)");
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: #ffffff;
+                            vertical-alignment: center;
+                        }
+                    }
+                    sep-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.banner-open-scope-modal(); }
+                    }
+                }
+
+                if root.banner-kind == "scope-expansion-approved" || root.banner-kind == "reassessment-and-scope-approved": Rectangle {
+                    property <bool> run-repair-enabled: !root.action-busy && !root.needs-reassessment;
+                    height: 30px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    background: !run-repair-enabled ? #94a3b8 : (ser-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue);
+                    opacity: run-repair-enabled ? 1.0 : 0.65;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        spacing: 5px;
+                        VectorIcon { kind: root.action-busy ? "refresh" : "play"; icon-size: 11px; stroke-color: #ffffff; y: (parent.height - self.height) / 2; }
+                        Text {
+                            text: root.action-busy ? (I18n.vi ? "Đang chạy..." : "Running...") : (I18n.vi ? "Chạy bước sửa" : "Run Repair Step");
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: #ffffff;
+                            vertical-alignment: center;
+                        }
+                    }
+                    ser-ta := TouchArea {
+                        enabled: run-repair-enabled;
+                        mouse-cursor: run-repair-enabled ? pointer : default;
+                        clicked => { root.banner-run-repair-after-scope(); }
+                    }
+                }
+
+                if root.banner-kind == "group-attention": Rectangle {
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.status-amber-border;
+                    background: ga-ta.has-hover ? #fef3c7 : Theme.bg-surface;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        Text {
+                            text: I18n.vi ? "Đi tới bước cần xử lý ->" : "Jump to step needing action ->";
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: #92400e;
+                            vertical-alignment: center;
+                        }
+                    }
+                    ga-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.select-node(-2); }
+                    }
+                }
+
+                if root.banner-kind == "write-approval": Rectangle {
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    background: root.action-busy ? #94a3b8 : (apw-ta.has-hover ? #b45309 : #d97706);
+                    opacity: root.action-busy ? 0.6 : 1.0;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        Text { text: I18n.vi ? "Cấp quyền ghi mã nguồn" : "Approve Write Access"; font-size: 11.5px; font-weight: 600; color: #ffffff; vertical-alignment: center; }
+                    }
+                    apw-ta := TouchArea { enabled: !root.action-busy; mouse-cursor: !root.action-busy ? pointer : default; clicked => { root.banner-approve-write(); } }
+                }
+
+                if root.banner-kind == "write-approval": Rectangle {
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.border-strong;
+                    background: (!root.action-busy && vp-ta.has-hover) ? Theme.bg-hover : Theme.bg-surface;
+                    opacity: root.action-busy ? 0.6 : 1.0;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        Text { text: I18n.vi ? "Xem chính sách" : "View Policy"; font-size: 11.5px; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; }
+                    }
+                    vp-ta := TouchArea { enabled: !root.action-busy; mouse-cursor: !root.action-busy ? pointer : default; clicked => { root.banner-view-policy(); } }
+                }
+
+                if root.banner-kind == "disconnected": Rectangle {
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.border-strong;
+                    background: (!root.action-busy && cfg-ta.has-hover) ? Theme.bg-hover : Theme.bg-surface;
+                    opacity: root.action-busy ? 0.6 : 1.0;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        Text { text: I18n.vi ? "Kết nối Slot ->" : "Configure Slot ->"; font-size: 11.5px; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; }
+                    }
+                    cfg-ta := TouchArea { enabled: !root.action-busy; mouse-cursor: !root.action-busy ? pointer : default; clicked => { root.banner-configure-slot(); } }
+                }
+
+                if root.banner-kind == "unknown": Rectangle {
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    background: root.action-busy ? #94a3b8 : (rec-ta.has-hover ? #b45309 : #d97706);
+                    opacity: root.action-busy ? 0.6 : 1.0;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        Text { text: I18n.vi ? "Đối soát & Mở khóa" : "Reconcile & Unlock"; font-size: 11.5px; font-weight: 600; color: #ffffff; vertical-alignment: center; }
+                    }
+                    rec-ta := TouchArea { enabled: !root.action-busy; mouse-cursor: !root.action-busy ? pointer : default; clicked => { root.banner-reconcile(); } }
+                }
+
+                if root.banner-kind == "interrupted": Rectangle {
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    background: root.action-busy ? #94a3b8 : (rq-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue);
+                    opacity: root.action-busy ? 0.6 : 1.0;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        Text { text: I18n.vi ? "Xếp lại bước bị gián đoạn" : "Re-queue Interrupted Step"; font-size: 11.5px; font-weight: 600; color: #ffffff; vertical-alignment: center; }
+                    }
+                    rq-ta := TouchArea { enabled: !root.action-busy; mouse-cursor: !root.action-busy ? pointer : default; clicked => { root.banner-requeue(); } }
+                }
+
+                if root.banner-kind == "blocked-step": Rectangle {
+                    property <bool> rvc-ok: root.codex-connected-for-mediation && !root.action-busy;
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    background: !rvc-ok
+                        ? #94a3b8
+                        : (rvc-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue);
+                    opacity: rvc-ok ? 1.0 : 0.6;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        spacing: 5px;
+                        VectorIcon { kind: root.action-busy ? "refresh" : "codex"; icon-size: 11px; stroke-color: #ffffff; y: (parent.height - self.height) / 2; }
+                        Text {
+                            text: root.action-busy
+                                ? (I18n.vi ? "Đang xử lý..." : "Working...")
+                                : (I18n.vi ? "Nhờ Codex Đánh giá & Chạy lại" : "Codex Evaluate & Retry");
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: #ffffff;
+                            vertical-alignment: center;
+                        }
+                    }
+                    rvc-ta := TouchArea {
+                        enabled: rvc-ok;
+                        mouse-cursor: rvc-ok ? pointer : default;
+                        clicked => { root.banner-resolve-via-codex(); }
+                    }
+                }
+
+                if root.banner-kind == "blocked-step": Rectangle {
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    background: root.action-busy ? #94a3b8 : (ugr-ta.has-hover ? #b45309 : #d97706);
+                    opacity: root.action-busy ? 0.6 : 1.0;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 5px;
+                        VectorIcon { kind: "check"; icon-size: 11px; stroke-color: #ffffff; y: (parent.height - self.height) / 2; }
+                        Text {
+                            text: I18n.vi ? "Cấp quyền & Chạy lại" : "Grant & Retry";
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: #ffffff;
+                            vertical-alignment: center;
+                        }
+                    }
+                    ugr-ta := TouchArea { enabled: !root.action-busy; mouse-cursor: !root.action-busy ? pointer : default; clicked => { root.banner-user-grant-and-rerun(); } }
+                }
+
+                if root.banner-kind == "blocked-step" && root.can-accept-existing-target-files: Rectangle {
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    background: root.action-busy ? #94a3b8 : (aev-ta.has-hover ? #15803d : Theme.status-green);
+                    opacity: root.action-busy ? 0.6 : 1.0;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 5px;
+                        VectorIcon { kind: "arrow-right"; icon-size: 11px; stroke-color: #ffffff; y: (parent.height - self.height) / 2; }
+                        Text {
+                            text: I18n.vi ? "Giữ tệp hiện có -> Kiểm chứng" : "Keep Existing -> Verify";
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: #ffffff;
+                            vertical-alignment: center;
+                        }
+                    }
+                    aev-ta := TouchArea { enabled: !root.action-busy; mouse-cursor: !root.action-busy ? pointer : default; clicked => { root.banner-accept-existing-and-verify(); } }
+                }
+
+                if root.banner-kind == "failed-step": Rectangle {
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    background: root.action-busy ? #94a3b8 : (rf-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue);
+                    opacity: root.action-busy ? 0.6 : 1.0;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        spacing: 5px;
+                        VectorIcon { kind: "refresh"; icon-size: 11px; stroke-color: #ffffff; y: (parent.height - self.height) / 2; }
+                        Text { text: root.action-busy ? (I18n.vi ? "Đang xử lý..." : "Working...") : (I18n.vi ? "Chạy lại bước này" : "Retry This Step"); font-size: 11.5px; font-weight: 600; color: #ffffff; vertical-alignment: center; }
+                    }
+                    rf-ta := TouchArea { enabled: !root.action-busy; mouse-cursor: !root.action-busy ? pointer : default; clicked => { root.banner-retry-failed(); } }
+                }
+
+                if root.banner-kind == "failed-step": Rectangle {
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.border-strong;
+                    background: (!root.action-busy && rf-cfg-ta.has-hover) ? Theme.bg-hover : Theme.bg-surface;
+                    opacity: root.action-busy ? 0.6 : 1.0;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        Text { text: I18n.vi ? "Đổi phiên / Kết nối Slot ->" : "Configure Slot ->"; font-size: 11.5px; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; }
+                    }
+                    rf-cfg-ta := TouchArea { enabled: !root.action-busy; mouse-cursor: !root.action-busy ? pointer : default; clicked => { root.banner-configure-slot(); } }
+                }
+
+                if root.banner-kind == "reassessment" || root.banner-kind == "reassessment-and-scope-approved" || root.needs-reassessment: Rectangle {
+                    height: 30px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    background: root.action-busy ? #94a3b8 : (ra-ta.has-hover ? #b45309 : #d97706);
+                    opacity: root.action-busy ? 0.6 : 1.0;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        Text {
+                            text: I18n.vi
+                                ? ("Ghi nhận tái đánh giá (" + root.reassessment-budget-label + ")")
+                                : ("Record Reassessment (" + root.reassessment-budget-label + ")");
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: #ffffff;
+                            vertical-alignment: center;
+                        }
+                    }
+                    ra-ta := TouchArea { enabled: !root.action-busy; mouse-cursor: !root.action-busy ? pointer : default; clicked => { root.banner-reassess(); } }
+                }
+
+                if root.can-fast-accept-verified: Rectangle {
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    background: root.action-busy
+                        ? #94a3b8
+                        : root.fast-accept-has-unpassed-cases
+                            ? (fav-ta.has-hover ? #b45309 : #d97706)
+                            : (fav-ta.has-hover ? #15803d : Theme.status-green);
+                    opacity: root.action-busy ? 0.6 : 1.0;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        spacing: 5px;
+                        VectorIcon {
+                            kind: root.action-busy ? "refresh" : (root.fast-accept-has-unpassed-cases ? "alert" : "check");
+                            icon-size: 11px;
+                            stroke-color: #ffffff;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Text {
+                            text: root.action-busy
+                                ? (I18n.vi ? "Đang chốt..." : "Accepting...")
+                                : root.fast-accept-has-unpassed-cases
+                                    ? (I18n.vi ? "Chốt Đạt dù còn ca chưa đạt (DA3)" : "DA3 Accept With Remaining Failures")
+                                    : (I18n.vi ? "Chốt Đạt & Bỏ qua Sửa đổi thừa" : "Accept Verified & Skip Revision");
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: #ffffff;
+                            vertical-alignment: center;
+                        }
+                    }
+                    fav-ta := TouchArea {
+                        enabled: !root.action-busy;
+                        mouse-cursor: !root.action-busy ? pointer : default;
+                        clicked => { root.banner-fast-accept-verified(); }
+                    }
+                }
+
+                if root.banner-kind == "tech-accept": Rectangle {
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    background: root.action-busy ? #94a3b8 : (ta-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue);
+                    opacity: root.action-busy ? 0.6 : 1.0;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        Text { text: I18n.vi ? "Codex duyệt kỹ thuật" : "Codex Tech Accept"; font-size: 11.5px; font-weight: 600; color: #ffffff; vertical-alignment: center; }
+                    }
+                    ta-ta := TouchArea { enabled: !root.action-busy; mouse-cursor: !root.action-busy ? pointer : default; clicked => { root.banner-accept-tech(); } }
+                }
+
+                if root.banner-kind == "user-accept": Rectangle {
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    background: root.action-busy ? #94a3b8 : (ua-ta.has-hover ? #15803d : Theme.status-green);
+                    opacity: root.action-busy ? 0.6 : 1.0;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        Text { text: I18n.vi ? "Nghiệm thu & Hoàn thành" : "Approve & Complete Task"; font-size: 11.5px; font-weight: 600; color: #ffffff; vertical-alignment: center; }
+                    }
+                    ua-ta := TouchArea { enabled: !root.action-busy; mouse-cursor: !root.action-busy ? pointer : default; clicked => { root.banner-accept-user(); } }
+                }
+
+                if root.banner-kind == "vcp-commit": Rectangle {
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 7px;
+                    background: root.action-busy ? #94a3b8 : (vcp-ta.has-hover ? #15803d : Theme.status-green);
+                    opacity: root.action-busy ? 0.6 : 1.0;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        spacing: 5px;
+                        VectorIcon { kind: "shield"; icon-size: 11px; stroke-color: #ffffff; y: (parent.height - self.height) / 2; }
+                        Text {
+                            text: root.action-busy
+                                ? (I18n.vi ? "Đang tạo VCP Commit..." : "Recording VCP Commit...")
+                                : (I18n.vi ? "Lưu giữ mã đã kiểm chứng (VCP Commit)" : "Preserve Verified Code (VCP Local Commit)");
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: #ffffff;
+                            vertical-alignment: center;
+                        }
+                    }
+                    vcp-ta := TouchArea { enabled: !root.action-busy; mouse-cursor: !root.action-busy ? pointer : default; clicked => { root.banner-vcp-commit(); } }
+                }
+            }
+        }
+    }
+
+    // 3. Read-Only Dot-Grid Workflow Canvas Viewport (`02 - workflows.png`)
+    viewport := Rectangle {
+        vertical-stretch: 1;
+        min-height: 220px;
+        preferred-height: 360px;
+        min-width: 0px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        clip: true;
+        background: #fbfcfe;
+
+        for col in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]: Rectangle {
+            x: col * 48px;
+            width: 1px;
+            height: 100%;
+            background: #eef2f7;
+        }
+        for row in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]: Rectangle {
+            y: row * 48px;
+            height: 1px;
+            width: 100%;
+            background: #eef2f7;
+        }
+
+        // Honest Empty State with `"Chat with Codex to Plan Workflow ->"` (`UIF-R001`, `UIL-R004`)
+        if !root.has-active-task || root.nodes.length == 0: Rectangle {
+            width: Math.min(430px, parent.width - 48px);
+            x: (parent.width - self.width) / 2;
+            y: max(56px, (parent.height - self.height) / 2);
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            background: Theme.bg-surface;
+            drop-shadow-blur: 16px;
+            drop-shadow-color: #0f172a0f;
+            drop-shadow-offset-y: 4px;
+
+            VerticalLayout {
+                padding: 26px;
+                spacing: 10px;
+                alignment: center;
+
+                Rectangle {
+                    width: 44px;
+                    height: 44px;
+                    x: (parent.width - self.width) / 2;
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: Theme.accent-blue-border;
+                    background: Theme.accent-blue-soft;
+                    VectorIcon {
+                        kind: "workflows";
+                        icon-size: 22px;
+                        stroke-color: Theme.accent-blue;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                    }
+                }
+
+                Text {
+                    text: root.selected-task-label == "Không còn quy trình nào chờ xử lý" || root.selected-task-label == "No workflows awaiting action"
+                        ? root.selected-task-label
+                        : (I18n.vi
+                            ? ("Chưa có quy trình nào trong dự án " + root.selected-project-name)
+                            : ("No active workflow in " + root.selected-project-name + " yet"));
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: I18n.vi
+                        ? "Quy trình trong Bridge V2 được lập kế hoạch trực tiếp qua hội thoại với Codex (Slot 1 · Giám sát kỹ thuật), sau đó tự động bàn giao tuần tự qua các Slot đặc vụ đã kết nối."
+                        : "Workflows in Bridge V2 are planned conversationally with Codex (Slot 1 · Technical Authority), then executed sequentially across your connected Agent Slots.";
+                    font-size: 12px;
+                    color: Theme.text-muted;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    padding-top: 6px;
+                    Rectangle {
+                        height: 34px;
+                        border-radius: 8px;
+                        background: emp-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue;
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            spacing: 6px;
+                            VectorIcon {
+                                kind: "interaction";
+                                icon-size: 13px;
+                                stroke-color: #ffffff;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Text {
+                                text: I18n.vi ? "Trao đổi với Codex để lập Kế hoạch ->" : "Chat with Codex to Plan Workflow ->";
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                color: #ffffff;
+                                vertical-alignment: center;
+                            }
+                        }
+                        emp-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.plan-with-codex(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Direct Single-Coordinate Pan & Wheel-Scrollable Viewport (NO nested ScrollView offset drift!):
+        // - `root.pan-x` / `root.pan-y` are the SOLE scroll/pan coordinates of the tree stage.
+        // - Mouse wheel scrolls vertically (or horizontally with Shift), drag-pan works in Hand mode,
+        //   live snapshots NEVER mutate `pan-x`/`pan-y` (preserving reading position),
+        //   and clicking the top warning banner (`select-node(-2)`) brings the exact blocked step directly into view!
+        if root.has-active-task && root.nodes.length > 0: Rectangle {
+            width: 100%;
+            height: 100%;
+            background: transparent;
+
+            canvas-ta := TouchArea {
+                property <length> press-x;
+                property <length> press-y;
+                property <length> origin-x;
+                property <length> origin-y;
+                property <length> max-stage-h: (root.nodes.length * 74px + 260px) * root.zoom-scale;
+                property <length> min-pan-y: Math.min(0px, viewport.height - max-stage-h);
+
+                width: 100%;
+                height: 100%;
+                mouse-cursor: root.pan-mode ? grab : default;
+
+                scroll-event(ev) => {
+                    if (ev.delta-x != 0px) {
+                        root.pan-x = Math.min(80px, Math.max(-960px * root.zoom-scale, root.pan-x + ev.delta-x));
+                    }
+                    if (ev.delta-y != 0px) {
+                        root.pan-y = Math.min(40px, Math.max(self.min-pan-y, root.pan-y + ev.delta-y));
+                    }
+                    return accept;
+                }
+
+                pointer-event(ev) => {
+                    if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                        press-x = self.mouse-x;
+                        press-y = self.mouse-y;
+                        origin-x = root.pan-x;
+                        origin-y = root.pan-y;
+                    }
+                }
+
+                moved => {
+                    if (self.pressed && root.pan-mode) {
+                        root.pan-x = origin-x + (self.mouse-x - press-x);
+                        root.pan-y = origin-y + (self.mouse-y - press-y);
+                    }
+                }
+
+                clicked => {
+                    if (!root.pan-mode) {
+                        root.select-node(-1);
+                    }
+                }
+            }
+
+            // Horizontal 3-Column Tree Stage:
+            // Left: Root Workflow Card (`state-kind == "root"`)
+            // Middle: Original Step Cards (`state-kind == "step"` / `"step-expanded"`)
+            // Right: Activity Turn Branch Cards of the Expanded Step (`state-kind == "turn"` / `"turn-selected"`)
+            Rectangle {
+                x: root.pan-x;
+                y: root.pan-y;
+                width: 1600px * root.zoom-scale;
+                height: 3600px * root.zoom-scale;
+                background: transparent;
+
+                    for edge in root.edges: Path {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        viewbox-x: 0;
+                        viewbox-y: 0;
+                        viewbox-width: 1600;
+                        viewbox-height: 3600;
+                        stroke: #cbd5e1;
+                        stroke-width: 1.7px;
+                        fill: transparent;
+
+                        MoveTo { x: edge.from-x; y: edge.from-y; }
+                        CubicTo {
+                            control-1-x: (edge.from-x + edge.to-x) / 2.0;
+                            control-1-y: edge.from-y;
+                            control-2-x: (edge.from-x + edge.to-x) / 2.0;
+                            control-2-y: edge.to-y;
+                            x: edge.to-x;
+                            y: edge.to-y;
+                        }
+                    }
+
+                    for node[idx] in root.nodes: Rectangle {
+                        property <bool> is-root: node.state-kind == "root";
+                        property <bool> is-turn: node.state-kind == "turn" || node.state-kind == "turn-selected";
+                        property <bool> is-expanded-step: node.state-kind == "step-expanded";
+                        property <bool> is-selected: idx == root.selected-node-index || node.state-kind == "turn-selected";
+
+                        x: node.x * root.zoom-scale;
+                        y: node.y * root.zoom-scale;
+                        width: (is-root ? 220px : is-turn ? 268px : 292px) * root.zoom-scale;
+                        height: (is-root ? 98px : is-turn ? 54px : 68px) * root.zoom-scale;
+                        border-radius: (is-turn ? 10px : 12px);
+                        background: is-selected
+                            ? (node.status-tone == "amber" ? #fffdf5 : node.status-tone == "red" ? #fffafb : #f8fbff)
+                            : Theme.bg-surface;
+                        border-width: (is-selected || is-expanded-step) ? 2px : 1.25px;
+                        border-color: is-selected
+                                    ? (node.status-tone == "amber" ? Theme.status-amber : node.status-tone == "red" ? Theme.status-red : Theme.accent-blue)
+                                    : is-expanded-step
+                                    ? (node.status-tone == "amber" ? Theme.status-amber-dot : Theme.accent-blue)
+                                    : node.status-tone == "green" ? Theme.status-green-border
+                                    : node.status-tone == "amber" ? Theme.status-amber-border
+                                    : node.status-tone == "blue" ? Theme.accent-blue-border
+                                    : node.status-tone == "red" ? Theme.status-red-border
+                                    : Theme.border-strong;
+                        drop-shadow-blur: (is-selected || is-expanded-step) ? 14px : 7px;
+                        drop-shadow-color: is-selected ? #2563eb22 : #0f172a10;
+                        drop-shadow-offset-y: 2px;
+
+                        // 1. ROOT WORKFLOW NODE (Left Column)
+                        if is-root: VerticalLayout {
+                            padding: 12px;
+                            spacing: 7px;
+                            alignment: center;
+
+                            HorizontalLayout {
+                                spacing: 9px;
+                                Rectangle {
+                                    width: 32px;
+                                    height: 32px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 9px;
+                                    background: Theme.accent-blue-soft;
+                                    border-width: 1px;
+                                    border-color: Theme.accent-blue-border;
+                                    VectorIcon {
+                                        kind: "artifacts";
+                                        icon-size: 16px;
+                                        stroke-color: Theme.accent-blue;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 2px;
+                                    alignment: center;
+                                    Text {
+                                        text: node.title;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: node.subtitle;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: (root.task-user-accepted && root.completed-steps >= root.total-steps && root.total-steps > 0)
+                                            ? Theme.status-green
+                                            : Theme.text-secondary;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.bg-muted;
+                                Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    height: 100%;
+                                    width: parent.width * (root.total-steps > 0 ? Math.min(1.0, root.completed-steps / root.total-steps) : 0);
+                                    border-radius: 3px;
+                                    background: (root.task-user-accepted && root.completed-steps >= root.total-steps && root.total-steps > 0)
+                                        ? Theme.status-green
+                                        : Theme.accent-blue;
+                                }
+                            }
+                        }
+
+                        // 2. ORIGINAL STEP NODE (Middle Column: Step Number + Wrapping Title + Status Pill + Chevron)
+                        if !is-root && !is-turn: HorizontalLayout {
+                            padding-left: 11px;
+                            padding-right: 10px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            spacing: 9px;
+
+                            // Step Number Badge (`node.agent-slot` holds step number string `"1".."N"` on step cards)
+                            Rectangle {
+                                width: 26px;
+                                height: 26px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 13px;
+                                background: node.status-tone == "green" ? Theme.status-green-bg
+                                          : node.status-tone == "amber" ? Theme.status-amber-bg
+                                          : node.status-tone == "red" ? Theme.status-red-bg
+                                          : node.status-tone == "blue" ? Theme.accent-blue-soft
+                                          : Theme.bg-subtle;
+                                border-width: 1px;
+                                border-color: node.status-tone == "green" ? Theme.status-green-border
+                                            : node.status-tone == "amber" ? Theme.status-amber-border
+                                            : node.status-tone == "red" ? Theme.status-red-border
+                                            : node.status-tone == "blue" ? Theme.accent-blue-border
+                                            : Theme.border-subtle;
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: node.agent-slot;
+                                    font-size: 11.5px;
+                                    font-weight: 700;
+                                    color: node.status-tone == "green" ? Theme.status-green
+                                         : node.status-tone == "amber" ? #b45309
+                                         : node.status-tone == "red" ? Theme.status-red
+                                         : node.status-tone == "blue" ? Theme.accent-blue
+                                         : Theme.text-secondary;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                alignment: center;
+                                spacing: 4px;
+
+                                Text {
+                                    text: node.title;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    wrap: word-wrap;
+                                    overflow: elide;
+                                }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 6px;
+                                    PillBadge {
+                                        text: node.status-label;
+                                        tone: node.status-tone;
+                                        show-dot: true;
+                                    }
+                                    Text {
+                                        text: node.subtitle;
+                                        font-size: 10.5px;
+                                        color: Theme.text-muted;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            VectorIcon {
+                                kind: is-expanded-step ? "chevron-down" : "chevron-right";
+                                icon-size: 13px;
+                                stroke-color: is-expanded-step ? Theme.accent-blue : Theme.text-muted;
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+
+                        // 3. ACTIVITY TURN BRANCH NODE (Right Column: Status Icon + `HH:MM · Hành động` + Outcome Pill)
+                        if is-turn: HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            spacing: 8px;
+
+                            Rectangle {
+                                width: 20px;
+                                height: 20px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 10px;
+                                background: node.status-tone == "green" ? Theme.status-green-bg
+                                          : node.status-tone == "red" ? Theme.status-red-bg
+                                          : node.status-tone == "amber" ? Theme.status-amber-bg
+                                          : node.status-tone == "blue" ? Theme.accent-blue-soft
+                                          : Theme.bg-subtle;
+                                border-width: 1px;
+                                border-color: node.status-tone == "green" ? Theme.status-green-border
+                                            : node.status-tone == "red" ? Theme.status-red-border
+                                            : node.status-tone == "amber" ? Theme.status-amber-border
+                                            : node.status-tone == "blue" ? Theme.accent-blue-border
+                                            : Theme.border-subtle;
+                                VectorIcon {
+                                    kind: node.status-tone == "green" ? "check"
+                                        : node.status-tone == "red" ? "win-close"
+                                        : node.status-tone == "amber" ? "alert"
+                                        : node.status-tone == "blue" ? "play"
+                                        : "clock";
+                                    icon-size: 10px;
+                                    stroke-color: node.status-tone == "green" ? Theme.status-green
+                                                : node.status-tone == "red" ? Theme.status-red
+                                                : node.status-tone == "amber" ? Theme.status-amber
+                                                : node.status-tone == "blue" ? Theme.accent-blue
+                                                : Theme.text-muted;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                alignment: center;
+                                spacing: 2px;
+
+                                Text {
+                                    text: node.title;
+                                    font-size: 11.5px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: node.subtitle;
+                                    font-size: 10px;
+                                    color: Theme.text-muted;
+                                    overflow: elide;
+                                }
+                            }
+
+                            Rectangle {
+                                y: (parent.height - self.height) / 2;
+                                height: 20px;
+                                PillBadge {
+                                    text: node.status-label;
+                                    tone: node.status-tone;
+                                }
+                            }
+                        }
+
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            scroll-event(ev) => {
+                                if (ev.delta-x != 0px) {
+                                    root.pan-x = Math.min(80px, Math.max(-960px * root.zoom-scale, root.pan-x + ev.delta-x));
+                                }
+                                if (ev.delta-y != 0px) {
+                                    root.pan-y = Math.min(40px, Math.max(canvas-ta.min-pan-y, root.pan-y + ev.delta-y));
+                                }
+                                return accept;
+                            }
+                            clicked => { root.select-node(idx); }
+                        }
+                    }
+                }
+            }
+
+        // Floating Top-Left Canvas Navigation & Zoom Toolbar (`02 - workflows.png`)
+        Rectangle {
+            x: 14px;
+            y: 12px;
+            width: canvas-tb-row.preferred-width;
+            height: 34px;
+            border-radius: 9px;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            background: Theme.bg-surface;
+            drop-shadow-blur: 8px;
+            drop-shadow-color: #0f172a12;
+            drop-shadow-offset-y: 2px;
+
+            canvas-tb-row := HorizontalLayout {
+                padding: 4px;
+                spacing: 3px;
+
+                Rectangle {
+                    width: 28px;
+                    height: 26px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    background: !root.pan-mode ? Theme.accent-blue-soft : transparent;
+                    border-color: !root.pan-mode ? Theme.accent-blue-border : transparent;
+                    VectorIcon {
+                        kind: "pointer";
+                        icon-size: 13px;
+                        stroke-color: !root.pan-mode ? Theme.accent-blue : Theme.text-secondary;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    TouchArea { mouse-cursor: pointer; clicked => { root.pan-mode = false; } }
+                }
+
+                Rectangle {
+                    width: 28px;
+                    height: 26px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    background: root.pan-mode ? Theme.accent-blue-soft : transparent;
+                    border-color: root.pan-mode ? Theme.accent-blue-border : transparent;
+                    VectorIcon {
+                        kind: "hand";
+                        icon-size: 13px;
+                        stroke-color: root.pan-mode ? Theme.accent-blue : Theme.text-secondary;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    TouchArea { mouse-cursor: pointer; clicked => { root.pan-mode = true; } }
+                }
+
+                Rectangle {
+                    width: 28px;
+                    height: 26px;
+                    border-radius: 6px;
+                    background: fit-ta.has-hover ? Theme.bg-hover : transparent;
+                    VectorIcon {
+                        kind: "fit";
+                        icon-size: 13px;
+                        stroke-color: Theme.text-secondary;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    fit-ta := TouchArea { mouse-cursor: pointer; clicked => { root.reset-canvas-view(); } }
+                }
+
+                Rectangle { width: 1px; height: 16px; y: 5px; background: Theme.border-subtle; }
+
+                Rectangle {
+                    width: 24px; height: 26px; border-radius: 6px;
+                    background: zo-ta.has-hover ? Theme.bg-hover : transparent;
+                    Text { text: "-"; font-size: 14px; font-weight: 700; color: Theme.text-secondary; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                    zo-ta := TouchArea { mouse-cursor: pointer; clicked => { root.zoom-percent = Math.max(70, root.zoom-percent - 10); } }
+                }
+
+                Text {
+                    width: 42px;
+                    text: root.zoom-percent + "%";
+                    font-size: 11.5px;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    width: 24px; height: 26px; border-radius: 6px;
+                    background: zi-ta.has-hover ? Theme.bg-hover : transparent;
+                    Text { text: "+"; font-size: 13px; font-weight: 700; color: Theme.text-secondary; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                    zi-ta := TouchArea { mouse-cursor: pointer; clicked => { root.zoom-percent = Math.min(140, root.zoom-percent + 10); } }
+                }
+            }
+        }
+    }
+}

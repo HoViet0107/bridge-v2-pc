@@ -1,0 +1,256 @@
+import { ScrollView } from "std-widgets.slint";
+import { I18n, Theme } from "../theme.slint";
+import { VectorIcon } from "icons.slint";
+import { LightActionButton, PillBadge } from "common.slint";
+
+export component ExpandedEditorDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> target-slot-name: "Codex";
+    in property <string> target-slot-icon: "codex";
+    in property <string> status-badge-text: "";
+    in property <string> status-badge-tone: "gray";
+    in property <bool> target-connected: false;
+    in property <bool> target-sending: false;
+    in property <bool> target-cancelling: false;
+    in property <bool> target-connecting: false;
+    in property <bool> global-turn-locked: false;
+    in property <string> session-summary: "";
+    in-out property <string> draft-text: "";
+
+    callback draft-edited(string);
+    callback collapse-editor();
+    callback send-message();
+    callback cancel-active();
+
+    background: #0f172a66;
+
+    // Catch clicks behind dialog
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.collapse-editor(); }
+    }
+
+    Rectangle {
+        width: Math.min(980px, root.width - 64px);
+        height: Math.min(620px, root.height - 56px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 14px;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        background: Theme.bg-surface;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #0f172a33;
+        drop-shadow-offset-y: 8px;
+        clip: true;
+
+        // Absorb inner clicks so backdrop click does not dismiss while typing
+        TouchArea { width: 100%; height: 100%; }
+
+        VerticalLayout {
+            width: 100%;
+            height: 100%;
+            spacing: 0px;
+
+            // Header
+            Rectangle {
+                height: 54px;
+                background: Theme.bg-subtle;
+                border-top-left-radius: 14px;
+                border-top-right-radius: 14px;
+
+                HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 16px;
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Rectangle {
+                            width: 30px;
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.accent-blue-border;
+                            background: Theme.accent-blue-soft;
+                            VectorIcon {
+                                kind: root.target-slot-icon;
+                                icon-size: 16px;
+                                stroke-color: Theme.accent-blue;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 1px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: (I18n.vi ? "Trình soạn thảo mở rộng — " : "Expanded Message Editor — ") + root.target-slot-name;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                                PillBadge {
+                                    text: root.status-badge-text;
+                                    tone: root.status-badge-tone;
+                                    show-dot: true;
+                                }
+                            }
+                            Text {
+                                text: root.session-summary != ""
+                                    ? ((I18n.vi ? "Phiên đã gắn: " : "Bound session: ") + root.session-summary)
+                                    : (I18n.vi ? "Bản nháp được tách biệt riêng cho từng Slot đặc vụ." : "Draft is isolated to this Agent Slot.");
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                            }
+                        }
+                    }
+
+                    LightActionButton {
+                        text: I18n.vi ? "Thu gọn" : "Collapse Editor";
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.collapse-editor(); }
+                    }
+                }
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    width: 100%;
+                    background: Theme.border-subtle;
+                }
+            }
+
+            // Large Multiline Scrollable Native Editor
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 0px;
+                preferred-height: 0px;
+                background: Theme.bg-surface;
+
+                VerticalLayout {
+                    padding: 16px;
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 0px;
+                        preferred-height: 0px;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: exp-input.has-focus ? Theme.accent-blue : Theme.border-strong;
+                        background: Theme.bg-subtle;
+
+                        exp-sv := ScrollView {
+                            x: 10px;
+                            y: 10px;
+                            width: parent.width - 20px;
+                            height: parent.height - 20px;
+                            content-width: self.visible-width;
+                            content-height: max(self.visible-height, exp-input.preferred-height + 12px);
+
+                            exp-input := TextInput {
+                                width: exp-sv.visible-width;
+                                height: max(exp-sv.visible-height, self.preferred-height + 12px);
+                                text <=> root.draft-text;
+                                single-line: false;
+                                wrap: word-wrap;
+                                font-size: 13px;
+                                color: Theme.text-primary;
+                                selection-background-color: #bfdbfe;
+                                selection-foreground-color: Theme.text-primary;
+
+                                edited => {
+                                    root.draft-edited(self.text);
+                                }
+
+                                key-pressed(event) => {
+                                    if (event.text == Key.Return && event.modifiers.control) {
+                                        if (root.target-connected && !root.target-sending && !root.target-connecting && !root.global-turn-locked && root.draft-text != "") {
+                                            root.send-message();
+                                        }
+                                        return accept;
+                                    }
+                                    if (event.text == Key.Escape) {
+                                        root.collapse-editor();
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                            }
+                        }
+
+                        if root.draft-text == "": Text {
+                            x: 14px;
+                            y: 12px;
+                            text: I18n.vi
+                                ? ("Soạn tin nhắn dài cho " + root.target-slot-name + " (Enter = xuống dòng, Ctrl + Enter = gửi)...")
+                                : ("Compose a longer prompt for " + root.target-slot-name + " (Enter = new line, Ctrl + Enter = send)...");
+                            font-size: 13px;
+                            color: Theme.text-subtle;
+                        }
+                    }
+                }
+            }
+
+            // Footer
+            Rectangle {
+                height: 54px;
+                background: Theme.bg-subtle;
+                border-bottom-left-radius: 14px;
+                border-bottom-right-radius: 14px;
+
+                Rectangle { y: 0px; height: 1px; width: 100%; background: Theme.border-subtle; }
+
+                HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 16px;
+                    alignment: space-between;
+
+                    Text {
+                        text: I18n.vi
+                            ? "Enter xuống dòng · Ctrl + Enter gửi · Esc thu gọn mà không mất bản nháp"
+                            : "Enter inserts a new line · Ctrl + Enter sends · Esc collapses without losing your draft";
+                        font-size: 11.5px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LightActionButton {
+                            text: I18n.vi ? "Thu gọn" : "Collapse";
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.collapse-editor(); }
+                        }
+                        if root.target-sending: LightActionButton {
+                            text: root.target-cancelling
+                                ? (I18n.vi ? "Đang hủy…" : "Cancelling…")
+                                : (I18n.vi ? "Hủy lượt đang chạy" : "Cancel Active Turn");
+                            danger: true;
+                            enabled: !root.target-cancelling;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.cancel-active(); }
+                        }
+                        if !root.target-sending: LightActionButton {
+                            text: root.global-turn-locked
+                                ? (I18n.vi ? "Hệ thống đang bận" : "Turn Active")
+                                : root.target-connected
+                                ? (I18n.vi ? "Gửi tin nhắn" : "Send Message")
+                                : (I18n.vi ? "Chưa kết nối" : "Not Connected");
+                            primary: true;
+                            enabled: root.target-connected && !root.target-connecting && !root.global-turn-locked && root.draft-text != "";
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.send-message(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

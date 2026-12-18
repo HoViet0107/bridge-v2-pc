@@ -1,0 +1,913 @@
+source	original_id	category	line	section	original_text	candidate_groups	mapping_basis	semantic_status	verification_status	audit_disposition	semantic_equivalence	source_key	identical_text_candidate
+X.1	AAP-O08	Supplementary	72	3. Architectural objectives	Presentation Independence — separate UI from business logic.	UM13;UM16	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.1:AAP-O08:72	False
+X.1	ALL01	Supplementary	86	4. Logical architecture layers	Presentation Layer — display and receive interactions; submit requests, not authoritative decisions. UI cannot determine agent eligibility, task dispatch, file permissions, completion, commit eligibility or Codex involvement. Pause request is not proof of stopped execution.	UM01;UM02;UM13;UM18	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.1:ALL01:86	False
+X.1	ALL02	Supplementary	87	4. Logical architecture layers	Application Layer — coordinate use cases: submit request, start/pause/resume workflow, cancel assignment, submit permission decision, retrieve result. No new authority.	UM01;UM02;UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.1:ALL02:87	False
+X.1	ADEP01	Supplementary	114	5. Dependency rules	Presentation depends on application contracts.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.1:ADEP01:114	False
+X.1	ACD04	Supplementary	136	6. Control, reasoning and execution	Human Authority — User.	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.1:ACD04:136	False
+X.1	AIV19	Supplementary	275	13. Architectural invariants	No automatic continuation after manual pause or cancellation.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.1:AIV19:275	False
+X.1	AIV22	Supplementary	278	13. Architectural invariants	Research approval is not rule activation.	UM02;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.1:AIV22:278	False
+X.1	ATB02	Supplementary	302	15. Trust boundaries	UI–Core — UI cannot grant authority.	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.1:ATB02:302	False
+X.1	AAP-P08	Policy	340	18. Architectural policies	Presentation Independence	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.1:AAP-P08:340	True
+X.1	AAP-R013	Rule	382	19. Main mandatory architecture rules	Separate presentation from business logic.	UM13;UM16	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.1:AAP-R013:382	False
+X.1	AAP-R060	Rule	429	19. Main mandatory architecture rules	Do not automatically resume manually paused or cancelled work.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.1:AAP-R060:429	True
+X.1	AAP-R078	Rule	447	19. Main mandatory architecture rules	Distinguish research approval from implementation.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.1:AAP-R078:447	False
+X.1	AAP-FC008	FV	462	20. Functional verification requirements — NOT_EXECUTED	Verify presentation independence.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.1:AAP-FC008:462	False
+X.1	AAP-FC045	FV	499	20. Functional verification requirements — NOT_EXECUTED	Verify manual pause and cancellation preservation.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.1:AAP-FC045:499	False
+X.1	AAP-TU06	TU	525	21. Technical unknowns — UNVERIFIED	Existing presentation and business logic coupling	UM13;UM16	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.1:AAP-TU06:525	False
+X.1	X1-D06	AD	631	25. Approved architectural decisions	Presentation contains no authoritative business decisions.	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.1:X1-D06:631	False
+X.2	CBG01	Supplementary	53	4. Logical component groups	Presentation & Application — interaction and use cases	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:CBG01:53	False
+X.2	LCB01	Supplementary	66	5. Logical component catalog, detailed responsibilities and layer mapping	Presentation | Presentation | Input, display, interaction (Pause/Resume/Cancel), decision requests, results/evidence, settings. UI sends commands, never directly dispatches agents, grants permission or determines authoritative completion.	UM01;UM02;UM11;UM13;UM15	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:LCB01:66	False
+X.2	LCB02	Supplementary	67	5. Logical component catalog, detailed responsibilities and layer mapping	Application Coordination | Application | Submit Request, Open Project, Start Workflow, Pause Workflow, Submit Decision, Retrieve Result. Coordinate use cases without absorbing unrelated business logic.	UM05;UM13;UM16	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:LCB02:67	False
+X.2	LCB16	Supplementary	81	5. Logical component catalog, detailed responsibilities and layer mapping	Configuration Management | Application & Infrastructure | Application/project/runtime preferences. User controls Codex model and effort and product requirements; bounded adaptive AGY model/effort; approved governance controls mandatory safety. No overriding rules or unauthorized budget increases.	UM01;UM04;UM13;UM15	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:LCB16:81	False
+X.2	LCB19	Supplementary	84	5. Logical component catalog, detailed responsibilities and layer mapping	Recovery Coordination | Application | Failure classification, state/runtime/workspace reconciliation, evidence recovery, eligibility reassessment, recovery coordination. No rollback, blind replay, budget reset or automatic resume of manually paused/cancelled work.	UM02;UM04;UM08;UM11;UM13;UM17;UM18	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:LCB19:84	False
+X.2	CRT08	Supplementary	100	6. Responsibility types	Presentation — present information	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:CRT08:100	False
+X.2	CBR01	Supplementary	212	13. Mandatory governance boundaries	Presentation cannot directly dispatch agents	UM02;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:CBR01:212	False
+X.2	CBR02	Supplementary	213	13. Mandatory governance boundaries	Presentation cannot grant permission	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:CBR02:213	False
+X.2	CBR03	Supplementary	214	13. Mandatory governance boundaries	Presentation cannot determine completion	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:CBR03:214	False
+X.2	CBA-P11	Policy	336	21. Policies	Presentation Independence	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:CBA-P11:336	True
+X.2	CBA-R021	Rule	387	22. Mandatory rules	Route presentation commands through application boundaries	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:CBA-R021:387	False
+X.2	CBA-R022	Rule	388	22. Mandatory rules	Do not allow presentation to dispatch agents directly	UM02;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:CBA-R022:388	False
+X.2	CBA-R023	Rule	389	22. Mandatory rules	Do not allow presentation to grant permissions	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:CBA-R023:389	False
+X.2	CBA-R024	Rule	390	22. Mandatory rules	Do not allow presentation to determine authoritative completion	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:CBA-R024:390	False
+X.2	CBA-R089	Rule	455	22. Mandatory rules	Do not automatically resume manually paused or cancelled work	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:CBA-R089:455	True
+X.2	CBA-FC018	FV	489	23. Functional verification requirements — NOT_EXECUTED	Verify presentation dispatch restrictions	UM02;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:CBA-FC018:489	False
+X.2	CBA-FC019	FV	490	23. Functional verification requirements — NOT_EXECUTED	Verify presentation permission restrictions	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:CBA-FC019:490	False
+X.2	CBA-FC020	FV	491	23. Functional verification requirements — NOT_EXECUTED	Verify presentation completion restrictions	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:CBA-FC020:491	False
+X.2	CBA-FC076	FV	547	23. Functional verification requirements — NOT_EXECUTED	Verify manual pause and cancellation preservation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:CBA-FC076:547	False
+X.2	CBA-TU05	TU	561	24. Technical unknowns — UNVERIFIED	Existing presentation coupling	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:CBA-TU05:561	False
+X.2	X2-D13	AD	681	28. Approved architectural decisions	Presentation contains no authoritative business decisions	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.2:X2-D13:681	False
+X.3	ALC-O02	Supplementary	20	Objectives	Responsive Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3:ALC-O02:20	True
+X.3	ASP05	Supplementary	158	Startup phases	Previous State Reconciliation — unfinished workflows, assignments, writers, interruption, commits, pause/cancel; no blind replay	UM02;UM05;UM08;UM13;UM18	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3:ASP05:158	False
+X.3	CRD01	Supplementary	229	Readiness domains	Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3:CRD01:229	True
+X.3	PSR11	Supplementary	461	Project switching requirements	Do not resume workflows merely because project changes	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3:PSR11:461	False
+X.3	SOC01	Supplementary	532	Shutdown operation categories	Read-only Query — finish or cancel appropriately	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3:SOC01:532	True
+X.3	SSR10	Supplementary	575	Shutdown safety rules	Preserve manual Pause/Cancel	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3:SSR10:575	True
+X.3	SRC12	Supplementary	631	Startup reconciliation checks	Manual Pause/Cancel	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3:SRC12:631	True
+X.3	LCB01	Supplementary	700	Component responsibility mapping	Presentation — startup/shutdown display	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3:LCB01:700	False
+X.3	EX01	Supplementary	747	Practical examples	Open Bridge without project: initialize core, config, required persistence, UI and persistent slots; no workflow or reasoning	UM05;UM07;UM10;UM13;UM15	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3:EX01:747	False
+X.3	EX05	Supplementary	755	Practical examples	UI appears before runtime: Start Workflow evaluates gates, pending or blocked until eligible	UM02;UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3:EX05:755	False
+X.3	EX10	Supplementary	765	Practical examples	Manual pause before closing: no automatic resume even if all slots ready	UM07;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3:EX10:765	False
+X.3	ALC-R090	Rule	1050	Mandatory rules	Do not automatically resume manually paused or cancelled work.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3:ALC-R090:1050	True
+X.3	ALC-FC074	FV	1265	Functional verification requirements — NOT_EXECUTED	Manual Pause/Cancel preservation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3:ALC-FC074:1265	False
+X.3	ALC-TU42	TU	1388	Technical unknowns — UNVERIFIED	Actual presentation availability latency	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3:ALC-TU42:1388	True
+X.3	ALC-TU55	TU	1414	Technical unknowns — UNVERIFIED	Existing manual Pause/Cancel persistence	UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3:ALC-TU55:1414	True
+X.3	X3-D22	AD	1475	Approved architectural decisions	No blind replay, automatic rollback or unauthorized resume	UM01;UM08;UM13;UM18	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3:X3-D22:1475	True
+X.4	NAS05	Supplementary	75	Adapter responsibilities	Native Capability Representation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.4:NAS05:75	False
+X.4	NAS06	Supplementary	76	Adapter responsibilities	Native Error Representation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.4:NAS06:76	False
+X.4	NCH10	Supplementary	222	Communication handling	Preserve cancellation handling	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.4:NCH10:222	False
+X.4	NPO07	Supplementary	366	Permission outcomes	CANCEL_REQUEST	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.4:NPO07:366	False
+X.4	NPE13	Supplementary	385	Permission enforcement	Avoid unnecessary human approval	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.4:NPE13:385	False
+X.4	NIT01	Supplementary	452	Interruption triggers	User Pause	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.4:NIT01:452	False
+X.4	NIT02	Supplementary	453	Interruption triggers	User Cancel	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.4:NIT02:453	False
+X.4	NIR14	Supplementary	480	Interruption requirements	Preserve manual Pause/Cancel	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.4:NIR14:480	True
+X.4	LCB01	Supplementary	672	Component responsibility mapping	Presentation — display progress and capability status	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.4:LCB01:672	False
+X.4	NRI-R069	Rule	837	Mandatory rules	Avoid unnecessary AI or human permission decisions	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.4:NRI-R069:837	False
+X.4	NRI-R090	Rule	858	Mandatory rules	Preserve manual Pause and Cancel restrictions	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.4:NRI-R090:858	False
+X.4	NRI-FC077	FV	990	Functional verification — all NOT_EXECUTED	Verify manual Pause/Cancel preservation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.4:NRI-FC077:990	False
+X.4	NRI-TU52	TU	1070	Technical unknowns — all UNVERIFIED	AGY cancellation semantics	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.4:NRI-TU52:1070	False
+X.4	NRI-TU55	TU	1073	Technical unknowns — all UNVERIFIED	Pending permission cancellation behavior	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.4:NRI-TU55:1073	False
+X.5	SMG04	Supplementary	470	11. Session Management Operation Catalog	Resume | Restore a session when supported	UM07;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.5:SMG04:470	False
+X.5	SRR12	Supplementary	1058	Session Recovery Requirements	Preserve manual Pause and Cancel	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.5:SRR12:1058	False
+X.5	PSS-R109	Rule	1789	Group 11 — Recovery	Preserve manual Pause and Cancel.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.5:PSS-R109:1789	False
+X.5	PSS-FC087	FV	1933	36. Functional Verification Requirements	Verify manual Pause and Cancel preservation.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.5:PSS-FC087:1933	False
+X.6	ER-10	Supplementary	28	2. Research scope	Cancellation & Timeout	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.6:ER-10:28	False
+X.6	ER-AD15	AD	453	16. Architecture Decisions	Verify cancellation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.6:ER-AD15:453	True
+X.6	ER-P10	Policy	478	17. Policies	Cancellation Policy	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.6:ER-P10:478	False
+X.6	ER-R009	Rule	504	18. Mandatory Rules	Do not equate cancel request with cancelled	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.6:ER-R009:504	False
+X.6	ER-FV11	FV	543	19. Functional Verification Requirements	Handle successful cancellation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.6:ER-FV11:543	False
+X.6	ER-FV12	FV	544	19. Functional Verification Requirements	Handle uncertain cancellation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.6:ER-FV12:544	False
+X.7	P05	Supplementary	56	4. Architecture problems	Project Switching During Execution may redirect a running operation | Separate UI selection from operation workspace	UM13;UM17	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.7:P05:56	False
+X.7	AD-20	AD	319	22. Architecture Decision Catalog (APPROVED)	UI switching does not change operation binding	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.7:AD-20:319	False
+X.7	R10	Rule	366	24. Mandatory Rules (APPROVED)	Do not change binding because of UI switching	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.7:R10:366	False
+X.7	R26	Rule	382	24. Mandatory Rules (APPROVED)	Do not resume operations solely from persisted state	UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.7:R26:382	False
+X.7	FV14	FV	405	25. Functional Verification Requirements (NOT_EXECUTED)	Switch UI during running operation | Binding unchanged	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.7:FV14:405	False
+X.7	TU12	TU	433	26. Technical Unknowns Register (UNRESOLVED)	Session rebinding and resume capabilities	UM07;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.7:TU12:433	False
+X.7	G06	Supplementary	497	28. Research Handover Gates	User Architecture Approval | COMPLETED	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.7:G06:497	True
+X.8	MD15	Supplementary	82	9. Logical metadata architecture	Decision: approvals	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.8:MD15:82	False
+X.8	SPM-AD26	AD	173	28. Architecture Decision Catalog	UI cannot directly update authoritative state	UM01;UM13;UM20	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.8:SPM-AD26:173	False
+X.8	SPM-R004	Rule	214	30. Mandatory Rules	UI cannot transition authoritative execution state	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.8:SPM-R004:214	False
+X.8	SPM-R028	Rule	238	30. Mandatory Rules	No resume solely from persisted state	UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.8:SPM-R028:238	False
+X.8	SPM-FV29	FV	282	31. Functional Verification Requirements — NOT_EXECUTED	Unauthorized UI state edit: block	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.8:SPM-FV29:282	False
+X.9	EC12	Supplementary	242	13. Task eligibility	Manual pause/cancellation respected	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.9:EC12:242	False
+X.9	WCC-R016	Rule	613	34. Mandatory rules — APPROVED	Do not treat survey findings as technical approval.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.9:WCC-R016:613	False
+X.9	WCC-R047	Rule	644	34. Mandatory rules — APPROVED	Do not equate pause requested with execution paused.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.9:WCC-R047:644	False
+X.9	WCC-R048	Rule	645	34. Mandatory rules — APPROVED	Do not equate cancel requested with execution stopped.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.9:WCC-R048:645	False
+X.9	WCC-R049	Rule	646	34. Mandatory rules — APPROVED	Do not automatically resume manually paused/cancelled work.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.9:WCC-R049:646	False
+X.9	WCC-R050	Rule	647	34. Mandatory rules — APPROVED	Do not resume solely from persisted state.	UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.9:WCC-R050:647	False
+X.9	WCC-FV37	FV	697	35. Functional verification requirements — NOT_EXECUTED	User pause | No prohibited new dispatch	UM02;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.9:WCC-FV37:697	False
+X.9	WCC-FV38	FV	698	35. Functional verification requirements — NOT_EXECUTED	User cancel | No automatic continuation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.9:WCC-FV38:698	False
+X.9	WCC-TU03	TU	712	36. Technical unknowns — UNRESOLVED	Final Rust interface structure	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.9:WCC-TU03:712	False
+X.9	T02	Supplementary	742	1. VidiSub subtitle translation feature	Define translation interface | T01	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.9:T02:742	False
+X.9	G08	Supplementary	815	38. Research handover gates	User architecture approval | COMPLETED	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.9:G08:815	True
+X.10	EVT-S20	Supplementary	47	2. Research scope	UI Event Synchronization	UM12;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-S20:47	False
+X.10	EVT-P05	Supplementary	65	4. Architecture problems	Agent-reported completion is not verified approval.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-P05:65	False
+X.10	EVT-P06	Supplementary	66	4. Architecture problems	UI project switching must not contaminate event scope.	UM12;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-P06:66	False
+X.10	EVT-P08	Supplementary	68	4. Architecture problems	Event storms can delay cancellation or permission handling.	UM01;UM12;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-P08:68	False
+X.10	EVT-P13	Supplementary	73	4. Architecture problems	Missed UI events can leave stale projections.	UM12;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-P13:73	False
+X.10	EC06	Supplementary	117	8. Event classification	Presentation & Telemetry | TokenStreamUpdated, TerminalOutputReceived, ProgressUpdated; not all durable	UM09;UM10;UM13;UM20	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EC06:117	False
+X.10	MET08	Supplementary	267	33. Efficiency	UI Synchronization Latency	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:MET08:267	False
+X.10	EVT-AD17	AD	293	34. Architecture decisions	Direct interfaces where appropriate	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-AD17:293	False
+X.10	EVT-AD39	AD	315	34. Architecture decisions	UI snapshot plus incremental updates	UM13;UM20	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-AD39:315	False
+X.10	EVT-POL31	Policy	352	35. Policies	UI Synchronization	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-POL31:352	False
+X.10	EVT-R023	Rule	383	36. Mandatory rules	Do not equate cancellation requested with termination confirmed	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-R023:383	False
+X.10	EVT-R058	Rule	418	36. Mandatory rules	Do not resume solely from persisted state	UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-R058:418	False
+X.10	EVT-R059	Rule	419	36. Mandatory rules	Do not automatically resume manually paused or cancelled work	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-R059:419	True
+X.10	EVT-R061	Rule	421	36. Mandatory rules	Do not allow UI to mutate authoritative execution state	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-R061:421	False
+X.10	EVT-FV19	FV	447	37. Functional verification requirements	Cancellation requested → not termination confirmed	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-FV19:447	False
+X.10	EVT-FV45	FV	473	37. Functional verification requirements	UI missed event → resync	UM12;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-FV45:473	False
+X.10	EVT-FV46	FV	474	37. Functional verification requirements	UI reconnect → consistent snapshot	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-FV46:474	False
+X.10	EVT-FV47	FV	475	37. Functional verification requirements	Stale UI revision → no overwrite	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-FV47:475	False
+X.10	EVT-FV50	FV	478	37. Functional verification requirements	User pause before restart → no auto resume	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-FV50:478	False
+X.10	EVT-TU09	TU	494	38. Technical unknowns	Rust event representation	UM12;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-TU09:494	False
+X.10	EVT-TU21	TU	506	38. Technical unknowns	UI snapshot/subscription synchronization	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:EVT-TU21:506	False
+X.10	G08	Supplementary	555	40. Research handover gates	User architecture approval | COMPLETED	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.10:G08:555	True
+X.11	UIF-O01	Supplementary	15	1. Research objectives	Unified User Interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-O01:15	True
+X.11	UIF-O03	Supplementary	17	1. Research objectives	Minimum Necessary User Intervention	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-O03:17	True
+X.11	UIF-O04	Supplementary	18	1. Research objectives	Intent Clarification	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-O04:18	False
+X.11	UIF-O06	Supplementary	20	1. Research objectives	Autonomous Workflow Interaction	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-O06:20	False
+X.11	UIF-O08	Supplementary	22	1. Research objectives	Transparent Execution Progress	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-O08:22	False
+X.11	UIF-O09	Supplementary	23	1. Research objectives	Decision Transparency	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-O09:23	False
+X.11	UIF-O10	Supplementary	24	1. Research objectives	Safe User Intervention	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-O10:24	False
+X.11	UIF-O11	Supplementary	25	1. Research objectives	Reliable Result Handover	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-O11:25	False
+X.11	UIF-O12	Supplementary	26	1. Research objectives	Token & Interaction Efficiency	UM09;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-O12:26	False
+X.11	UIF-S01	Supplementary	32	2. Research scope	User Interaction Architecture	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S01:32	False
+X.11	UIF-S02	Supplementary	33	2. Research scope	Application Entry Flow	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S02:33	False
+X.11	UIF-S04	Supplementary	35	2. Research scope	User Request Intake	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S04:35	False
+X.11	UIF-S05	Supplementary	36	2. Research scope	Intent Classification	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S05:36	True
+X.11	UIF-S06	Supplementary	37	2. Research scope	Interaction Context Binding	UM09;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S06:37	False
+X.11	UIF-S07	Supplementary	38	2. Research scope	Clarification Flow	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S07:38	False
+X.11	UIF-S08	Supplementary	39	2. Research scope	Research Interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S08:39	True
+X.11	UIF-S09	Supplementary	40	2. Research scope	Planning Interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S09:40	True
+X.11	UIF-S10	Supplementary	41	2. Research scope	Approval & Authorization Flow	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S10:41	False
+X.11	UIF-S11	Supplementary	42	2. Research scope	Autonomous Execution Interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S11:42	False
+X.11	UIF-S12	Supplementary	43	2. Research scope	Progress Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S12:43	True
+X.11	UIF-S13	Supplementary	44	2. Research scope	Decision & Escalation Interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S13:44	False
+X.11	UIF-S14	Supplementary	45	2. Research scope	Permission Interaction	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S14:45	True
+X.11	UIF-S15	Supplementary	46	2. Research scope	User Intervention	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S15:46	True
+X.11	UIF-S16	Supplementary	47	2. Research scope	Requirement Modification	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S16:47	True
+X.11	UIF-S17	Supplementary	48	2. Research scope	Pause, Resume & Cancellation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S17:48	False
+X.11	UIF-S18	Supplementary	49	2. Research scope	Failure & Recovery Interaction	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S18:49	False
+X.11	UIF-S20	Supplementary	51	2. Research scope	Result Review	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S20:51	True
+X.11	UIF-S21	Supplementary	52	2. Research scope	Result Handover	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S21:52	True
+X.11	UIF-S22	Supplementary	53	2. Research scope	Interaction Persistence	UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S22:53	True
+X.11	UIF-S23	Supplementary	54	2. Research scope	Interaction Efficiency	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-S23:54	False
+X.11	UIF-P01	Supplementary	68	4. Architecture problems	Fragmented Interaction: separate agent conversations.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-P01:68	False
+X.11	UIF-P02	Supplementary	69	4. Architecture problems	Manual Agent Coordination: user selects every next agent.	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-P02:69	False
+X.11	UIF-P03	Supplementary	70	4. Architecture problems	Excessive Clarification: repeated questions.	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-P03:70	False
+X.11	UIF-P04	Supplementary	71	4. Architecture problems	Approval Fatigue: too many minor approvals.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-P04:71	False
+X.11	UIF-P07	Supplementary	74	4. Architecture problems	Opaque Execution: unclear activity.	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-P07:74	False
+X.11	UIF-P08	Supplementary	75	4. Architecture problems	Information Overload: excessive terminal and agent output.	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-P08:75	False
+X.11	UIF-P10	Supplementary	77	4. Architecture problems	Unsafe Intervention: changes during active operation.	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-P10:77	False
+X.11	UIF-P11	Supplementary	78	4. Architecture problems	Misleading Cancellation: reported stop without evidence.	UM11;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-P11:78	False
+X.11	UIF-P12	Supplementary	79	4. Architecture problems	Stale Approval: old approval applied to new plan.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-P12:79	False
+X.11	UIF-P13	Supplementary	80	4. Architecture problems	Cross-project Interaction: wrong project.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-P13:80	False
+X.11	UIF-P14	Supplementary	81	4. Architecture problems	Unnecessary AI Calls: simple queries invoke AI.	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-P14:81	False
+X.11	UIF-P15	Supplementary	82	4. Architecture problems	Premature Completion: missing quality gates.	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-P15:82	False
+X.11	UIF-P16	Supplementary	83	4. Architecture problems	Interaction State Loss: lost requests or decisions after restart.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-P16:83	False
+X.11	UIF-P17	Supplementary	84	4. Architecture problems	Excessive UI Complexity: unnecessary screens and mechanisms.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-P17:84	False
+X.11	RC01	Supplementary	128	10. User request intake	Information Request | Current progress?	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:RC01:128	False
+X.11	RC02	Supplementary	129	10. User request intake	Research Request | Research export architecture	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:RC02:129	False
+X.11	RC03	Supplementary	130	10. User request intake	Planning Request | Plan a feature	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:RC03:130	False
+X.11	RC04	Supplementary	131	10. User request intake	Execution Request | Execute approved plan	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:RC04:131	False
+X.11	RC05	Supplementary	132	10. User request intake	Decision Response | Choose C	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:RC05:132	False
+X.11	RC07	Supplementary	134	10. User request intake	Intervention Request | Pause workflow	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:RC07:134	False
+X.11	RC08	Supplementary	135	10. User request intake	Requirement Change | Change original requirement	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:RC08:135	False
+X.11	RC09	Supplementary	136	10. User request intake	Review Request | Review results	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:RC09:136	False
+X.11	MET01	Supplementary	229	32. Resource and token efficiency	User Intervention Count	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:MET01:229	False
+X.11	MET02	Supplementary	230	32. Resource and token efficiency	Unnecessary Clarification Count	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:MET02:230	False
+X.11	MET03	Supplementary	231	32. Resource and token efficiency	Approval Request Count	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:MET03:231	False
+X.11	MET04	Supplementary	232	32. Resource and token efficiency	Deterministic Interaction Ratio	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:MET04:232	False
+X.11	MET05	Supplementary	233	32. Resource and token efficiency	Interaction AI Token Consumption	UM09;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:MET05:233	False
+X.11	MET06	Supplementary	234	32. Resource and token efficiency	User Decision Waiting Time	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:MET06:234	False
+X.11	MET07	Supplementary	235	32. Resource and token efficiency	Request Classification Accuracy	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:MET07:235	False
+X.11	MET08	Supplementary	236	32. Resource and token efficiency	Stale Approval Rejection Accuracy	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:MET08:236	False
+X.11	MET09	Supplementary	237	32. Resource and token efficiency	Interaction Recovery Success	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:MET09:237	False
+X.11	MET10	Supplementary	238	32. Resource and token efficiency	Duplicate User Action Rate	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:MET10:238	False
+X.11	MET11	Supplementary	239	32. Resource and token efficiency	Progress Presentation Accuracy	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:MET11:239	False
+X.11	MET12	Supplementary	240	32. Resource and token efficiency	Result Handover Completeness	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:MET12:240	False
+X.11	MET14	Supplementary	242	32. Resource and token efficiency	User Interaction Latency	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:MET14:242	False
+X.11	UIF-AD01	AD	248	33. Architecture decision catalog	Bounded Adaptive Unified User Interaction Architecture	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD01:248	False
+X.11	UIF-AD02	AD	249	33. Architecture decision catalog	Unified Interaction Layer	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD02:249	False
+X.11	UIF-AD05	AD	252	33. Architecture decision catalog	Rust deterministic-first interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD05:252	False
+X.11	UIF-AD06	AD	253	33. Architecture decision catalog	No default intermediary AI	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD06:253	False
+X.11	UIF-AD07	AD	254	33. Architecture decision catalog	Separate interaction and native session	UM07;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD07:254	False
+X.11	UIF-AD09	AD	256	33. Architecture decision catalog	Startup is not resume	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD09:256	False
+X.11	UIF-AD10	AD	257	33. Architecture decision catalog	Project-scoped interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD10:257	False
+X.11	UIF-AD11	AD	258	33. Architecture decision catalog	Separate selection and operation binding	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD11:258	False
+X.11	UIF-AD12	AD	259	33. Architecture decision catalog	Request classification	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD12:259	False
+X.11	UIF-AD14	AD	261	33. Architecture decision catalog	No workflow for every interaction	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD14:261	False
+X.11	UIF-AD15	AD	262	33. Architecture decision catalog	Semantic reasoning as needed	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD15:262	False
+X.11	UIF-AD17	AD	264	33. Architecture decision catalog	Context-aware interaction	UM09;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD17:264	False
+X.11	UIF-AD18	AD	265	33. Architecture decision catalog	Minimum necessary clarification	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD18:265	False
+X.11	UIF-AD20	AD	267	33. Architecture decision catalog	Research interaction boundary	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD20:267	False
+X.11	UIF-AD21	AD	268	33. Architecture decision catalog	Planning interaction boundary	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD21:268	False
+X.11	UIF-AD22	AD	269	33. Architecture decision catalog	Structured decision requests	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD22:269	False
+X.11	UIF-AD23	AD	270	33. Architecture decision catalog	Decision type separation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD23:270	False
+X.11	UIF-AD24	AD	271	33. Architecture decision catalog	Revision-scoped approval	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD24:271	False
+X.11	UIF-AD25	AD	272	33. Architecture decision catalog	Bounded autonomous interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD25:272	False
+X.11	UIF-AD26	AD	273	33. Architecture decision catalog	Minimum necessary user intervention	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD26:273	True
+X.11	UIF-AD27	AD	274	33. Architecture decision catalog	Multi-level progress projection	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD27:274	False
+X.11	UIF-AD28	AD	275	33. Architecture decision catalog	Separate reported and verified progress	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD28:275	False
+X.11	UIF-AD29	AD	276	33. Architecture decision catalog	Attention classification	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD29:276	False
+X.11	UIF-AD31	AD	278	33. Architecture decision catalog	Scoped permission interaction	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD31:278	False
+X.11	UIF-AD32	AD	279	33. Architecture decision catalog	Intervention through coordinator	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD32:279	False
+X.11	UIF-AD33	AD	280	33. Architecture decision catalog	Separate pause semantics	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD33:280	False
+X.11	UIF-AD34	AD	281	33. Architecture decision catalog	Validated resume	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD34:281	False
+X.11	UIF-AD35	AD	282	33. Architecture decision catalog	Evidence-based cancellation	UM11;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD35:282	False
+X.11	UIF-AD36	AD	283	33. Architecture decision catalog	Requirement change impact assessment	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD36:283	True
+X.11	UIF-AD37	AD	284	33. Architecture decision catalog	Verified work preservation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD37:284	True
+X.11	UIF-AD38	AD	285	33. Architecture decision catalog	Transparent failure presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD38:285	False
+X.11	UIF-AD39	AD	286	33. Architecture decision catalog	Interaction continuity	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD39:286	True
+X.11	UIF-AD41	AD	288	33. Architecture decision catalog	Separate technical completion and product acceptance	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD41:288	False
+X.11	UIF-AD42	AD	289	33. Architecture decision catalog	Selective interaction persistence	UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD42:289	False
+X.11	UIF-AD43	AD	290	33. Architecture decision catalog	Event-driven UI synchronization	UM12;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD43:290	False
+X.11	UIF-AD44	AD	291	33. Architecture decision catalog	Duplicate interaction protection	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD44:291	False
+X.11	UIF-AD45	AD	292	33. Architecture decision catalog	Minimum sufficient interaction complexity	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-AD45:292	False
+X.11	UIF-POL01	Policy	296	34. Policy catalog	Unified User Interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL01:296	True
+X.11	UIF-POL02	Policy	297	34. Policy catalog	Interaction Authority	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL02:297	False
+X.11	UIF-POL03	Policy	298	34. Policy catalog	Deterministic Interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL03:298	False
+X.11	UIF-POL04	Policy	299	34. Policy catalog	Application Entry	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL04:299	False
+X.11	UIF-POL05	Policy	300	34. Policy catalog	Project Selection	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL05:300	True
+X.11	UIF-POL06	Policy	301	34. Policy catalog	Request Intake	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL06:301	False
+X.11	UIF-POL07	Policy	302	34. Policy catalog	Intent Classification	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL07:302	True
+X.11	UIF-POL08	Policy	303	34. Policy catalog	Interaction Context	UM09;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL08:303	False
+X.11	UIF-POL09	Policy	304	34. Policy catalog	Clarification	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL09:304	False
+X.11	UIF-POL10	Policy	305	34. Policy catalog	Research Interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL10:305	True
+X.11	UIF-POL11	Policy	306	34. Policy catalog	Planning Interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL11:306	True
+X.11	UIF-POL12	Policy	307	34. Policy catalog	Structured Decision	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL12:307	False
+X.11	UIF-POL13	Policy	308	34. Policy catalog	Approval Scope	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL13:308	False
+X.11	UIF-POL14	Policy	309	34. Policy catalog	Approval Revision	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL14:309	True
+X.11	UIF-POL16	Policy	311	34. Policy catalog	Autonomous Interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL16:311	False
+X.11	UIF-POL17	Policy	312	34. Policy catalog	Progress Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL17:312	True
+X.11	UIF-POL18	Policy	313	34. Policy catalog	Attention Management	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL18:313	False
+X.11	UIF-POL19	Policy	314	34. Policy catalog	Decision Routing	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL19:314	False
+X.11	UIF-POL20	Policy	315	34. Policy catalog	Escalation Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL20:315	False
+X.11	UIF-POL21	Policy	316	34. Policy catalog	Permission Interaction	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL21:316	True
+X.11	UIF-POL22	Policy	317	34. Policy catalog	User Intervention	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL22:317	True
+X.11	UIF-POL23	Policy	318	34. Policy catalog	Pause Policy Integration	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL23:318	False
+X.11	UIF-POL24	Policy	319	34. Policy catalog	Resume Policy Integration	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL24:319	False
+X.11	UIF-POL25	Policy	320	34. Policy catalog	Cancellation Policy Integration	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL25:320	False
+X.11	UIF-POL26	Policy	321	34. Policy catalog	Requirement Modification	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL26:321	True
+X.11	UIF-POL27	Policy	322	34. Policy catalog	Verified Work Preservation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL27:322	True
+X.11	UIF-POL28	Policy	323	34. Policy catalog	Failure Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL28:323	False
+X.11	UIF-POL29	Policy	324	34. Policy catalog	Recovery Interaction	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL29:324	False
+X.11	UIF-POL30	Policy	325	34. Policy catalog	Interaction Continuity	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL30:325	True
+X.11	UIF-POL31	Policy	326	34. Policy catalog	Result Review	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL31:326	True
+X.11	UIF-POL32	Policy	327	34. Policy catalog	Result Handover	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL32:327	True
+X.11	UIF-POL33	Policy	328	34. Policy catalog	Interaction Persistence	UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL33:328	True
+X.11	UIF-POL34	Policy	329	34. Policy catalog	Interaction Event	UM12;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL34:329	False
+X.11	UIF-POL35	Policy	330	34. Policy catalog	Duplicate Interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL35:330	False
+X.11	UIF-POL36	Policy	331	34. Policy catalog	Sensitive Interaction Data	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-POL36:331	False
+X.11	UIF-R001	Rule	337	35. Mandatory rules	Do not require manual coordination of every agent	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R001:337	False
+X.11	UIF-R004	Rule	340	35. Mandatory rules	Do not use AI for deterministic interactions Rust can handle	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R004:340	False
+X.11	UIF-R005	Rule	341	35. Mandatory rules	Do not create a separate interaction agent by default	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R005:341	False
+X.11	UIF-R006	Rule	342	35. Mandatory rules	Do not equate interaction with native session	UM07;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R006:342	False
+X.11	UIF-R007	Rule	343	35. Mandatory rules	Do not resume merely on application open	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R007:343	False
+X.11	UIF-R008	Rule	344	35. Mandatory rules	Do not resume manually paused work without valid request	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R008:344	False
+X.11	UIF-R009	Rule	345	35. Mandatory rules	Do not restart cancelled workflows automatically	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R009:345	False
+X.11	UIF-R010	Rule	346	35. Mandatory rules	Do not process wrong project	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R010:346	False
+X.11	UIF-R012	Rule	348	35. Mandatory rules	Do not change operation binding on UI selection	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R012:348	False
+X.11	UIF-R015	Rule	351	35. Mandatory rules	Do not ignore request constraints	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R015:351	False
+X.11	UIF-R018	Rule	354	35. Mandatory rules	Do not apply wrong decision ID	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R018:354	False
+X.11	UIF-R019	Rule	355	35. Mandatory rules	Do not apply decision to wrong scope	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R019:355	False
+X.11	UIF-R020	Rule	356	35. Mandatory rules	Do not repeat questions when valid information exists	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R020:356	False
+X.11	UIF-R021	Rule	357	35. Mandatory rules	Do not infer material unclear product requirements	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R021:357	False
+X.11	UIF-R022	Rule	358	35. Mandatory rules	Do not route every technical decision to user	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R022:358	False
+X.11	UIF-R023	Rule	359	35. Mandatory rules	Do not treat research as implementation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R023:359	False
+X.11	UIF-R024	Rule	360	35. Mandatory rules	Do not treat architecture approval as execution authorization	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R024:360	False
+X.11	UIF-R025	Rule	361	35. Mandatory rules	Do not silently change approved plans	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R025:361	False
+X.11	UIF-R026	Rule	362	35. Mandatory rules	Do not apply stale approval to new revision without validation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R026:362	False
+X.11	UIF-R027	Rule	363	35. Mandatory rules	Do not collapse approval types into ambiguous status	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R027:363	False
+X.11	UIF-R028	Rule	364	35. Mandatory rules	Do not present important decisions without scope	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R028:364	False
+X.11	UIF-R030	Rule	366	35. Mandatory rules	Do not repeat approval when existing authorization remains valid	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R030:366	False
+X.11	UIF-R032	Rule	368	35. Mandatory rules	Do not bypass X.6	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R032:368	False
+X.11	UIF-R033	Rule	369	35. Mandatory rules	Do not bypass X.9	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R033:369	False
+X.11	UIF-R037	Rule	373	35. Mandatory rules	Do not present reported completion as verified	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R037:373	False
+X.11	UIF-R038	Rule	374	35. Mandatory rules	Do not infer ETA from task ratio	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R038:374	False
+X.11	UIF-R040	Rule	376	35. Mandatory rules	Do not lose important decision requests	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R040:376	False
+X.11	UIF-R041	Rule	377	35. Mandatory rules	Do not hide blockers	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R041:377	False
+X.11	UIF-R043	Rule	379	35. Mandatory rules	Do not expand granted scope	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R043:379	False
+X.11	UIF-R045	Rule	381	35. Mandatory rules	Do not let UI directly modify authoritative state	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R045:381	False
+X.11	UIF-R046	Rule	382	35. Mandatory rules	Do not equate workflow and native pause	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R046:382	False
+X.11	UIF-R047	Rule	383	35. Mandatory rules	Do not claim native pause without evidence	UM11;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R047:383	False
+X.11	UIF-R048	Rule	384	35. Mandatory rules	Do not resume without authorization validation	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R048:384	False
+X.11	UIF-R049	Rule	385	35. Mandatory rules	Do not equate cancellation requested and cancelled	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R049:385	False
+X.11	UIF-R050	Rule	386	35. Mandatory rules	Do not release ownership merely on cancellation request	UM03;UM13;UM20	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R050:386	False
+X.11	UIF-R051	Rule	387	35. Mandatory rules	Do not automatically roll back on cancel	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R051:387	False
+X.11	UIF-R052	Rule	388	35. Mandatory rules	Do not automatically delete source changes when requirements change	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R052:388	False
+X.11	UIF-R053	Rule	389	35. Mandatory rules	Do not skip required impact assessment	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R053:389	False
+X.11	UIF-R054	Rule	390	35. Mandatory rules	Do not overwrite material decision history	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R054:390	False
+X.11	UIF-R062	Rule	398	35. Mandatory rules	Do not hand over as complete without required gates	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R062:398	False
+X.11	UIF-R063	Rule	399	35. Mandatory rules	Do not equate technical completion and product acceptance	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R063:399	False
+X.11	UIF-R064	Rule	400	35. Mandatory rules	Do not duplicate effects from repeated UI actions	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R064:400	False
+X.11	UIF-R066	Rule	402	35. Mandatory rules	Do not store credentials in interaction history by default	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R066:402	False
+X.11	UIF-R068	Rule	404	35. Mandatory rules	Do not overbuild interaction infrastructure	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R068:404	False
+X.11	UIF-R070	Rule	406	35. Mandatory rules	Do not implement during research	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-R070:406	False
+X.11	UIF-FV01	FV	410	36. Functional verification requirements	Application open: correct state projection	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV01:410	False
+X.11	UIF-FV02	FV	411	36. Functional verification requirements	Reopen paused workflow: no auto resume	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV02:411	False
+X.11	UIF-FV03	FV	412	36. Functional verification requirements	Reopen cancelled workflow: no auto execution	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV03:412	False
+X.11	UIF-FV05	FV	414	36. Functional verification requirements	Switch project: preserve active operation binding	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV05:414	False
+X.11	UIF-FV06	FV	415	36. Functional verification requirements	Ambiguous project: appropriate clarification	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV06:415	False
+X.11	UIF-FV08	FV	417	36. Functional verification requirements	Progress query: no unnecessary AI	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV08:417	False
+X.11	UIF-FV11	FV	420	36. Functional verification requirements	Research request: no auto implementation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV11:420	False
+X.11	UIF-FV12	FV	421	36. Functional verification requirements	Mixed intent: preserve constraints	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV12:421	False
+X.11	UIF-FV13	FV	422	36. Functional verification requirements	Semantic ambiguity: resolve or clarify	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV13:422	False
+X.11	UIF-FV15	FV	424	36. Functional verification requirements	Multiple decisions: no incorrect selection	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV15:424	False
+X.11	UIF-FV17	FV	426	36. Functional verification requirements	Product decision: no user bypass	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV17:426	False
+X.11	UIF-FV18	FV	427	36. Functional verification requirements	Architecture approval: no automatic execution authorization	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV18:427	False
+X.11	UIF-FV19	FV	428	36. Functional verification requirements	Plan revision change: revalidate approval	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV19:428	False
+X.11	UIF-FV20	FV	429	36. Functional verification requirements	Wrong scope approval: reject	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV20:429	False
+X.11	UIF-FV21	FV	430	36. Functional verification requirements	Duplicate approval: no duplicate effect	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV21:430	False
+X.11	UIF-FV27	FV	436	36. Functional verification requirements	Agent reports success: not automatically verified	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV27:436	False
+X.11	UIF-FV28	FV	437	36. Functional verification requirements	Task ratio change: no unsupported ETA	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV28:437	False
+X.11	UIF-FV33	FV	442	36. Functional verification requirements	Workflow pause: prevent scoped dispatch	UM02;UM05;UM12;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV33:442	False
+X.11	UIF-FV34	FV	443	36. Functional verification requirements	Unconfirmed native pause: no false paused claim	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV34:443	False
+X.11	UIF-FV35	FV	444	36. Functional verification requirements	Resume: validate state and authorization	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV35:444	False
+X.11	UIF-FV36	FV	445	36. Functional verification requirements	Cancel request: no false termination claim	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV36:445	False
+X.11	UIF-FV37	FV	446	36. Functional verification requirements	Unconfirmed cancellation: preserve ownership	UM03;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV37:446	False
+X.11	UIF-FV38	FV	447	36. Functional verification requirements	Cancel after source modification: no auto rollback	UM13;UM18	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV38:447	False
+X.11	UIF-FV39	FV	448	36. Functional verification requirements	Requirement clarification: assess impact	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV39:448	False
+X.11	UIF-FV41	FV	450	36. Functional verification requirements	Requirement change: preserve verified work	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV41:450	False
+X.11	UIF-FV42	FV	451	36. Functional verification requirements	Native disconnect: accurate uncertainty	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV42:451	False
+X.11	UIF-FV46	FV	455	36. Functional verification requirements	Restart: restore pending decisions	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV46:455	False
+X.11	UIF-FV47	FV	456	36. Functional verification requirements	Restart after manual pause: retain pause	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV47:456	False
+X.11	UIF-FV48	FV	457	36. Functional verification requirements	Missed UI event: resynchronize	UM12;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV48:457	False
+X.11	UIF-FV49	FV	458	36. Functional verification requirements	UI reconnect: consistent snapshot	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV49:458	False
+X.11	UIF-FV52	FV	461	36. Functional verification requirements	Agent authorization claim: not user approval	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV52:461	False
+X.11	UIF-FV57	FV	466	36. Functional verification requirements	Required product acceptance: no automatic acceptance	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV57:466	False
+X.11	UIF-FV60	FV	469	36. Functional verification requirements	Deterministic UI action: no unnecessary AI call	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-FV60:469	False
+X.11	UIF-TU01	TU	475	37. Technical unknowns register	Bridge V1 interaction architecture	UM13;UM20	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU01:475	False
+X.11	UIF-TU02	TU	476	37. Technical unknowns register	Existing UI reuse	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU02:476	False
+X.11	UIF-TU03	TU	477	37. Technical unknowns register	Native user input integration	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU03:477	False
+X.11	UIF-TU04	TU	478	37. Technical unknowns register	Codex direct interaction capabilities	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU04:478	False
+X.11	UIF-TU05	TU	479	37. Technical unknowns register	AGY direct interaction capabilities	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU05:479	False
+X.11	UIF-TU06	TU	480	37. Technical unknowns register	Minimum sufficient request envelope	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU06:480	False
+X.11	UIF-TU07	TU	481	37. Technical unknowns register	Deterministic classification coverage	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU07:481	False
+X.11	UIF-TU08	TU	482	37. Technical unknowns register	Semantic classification accuracy	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU08:482	False
+X.11	UIF-TU10	TU	484	37. Technical unknowns register	Structured decision presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU10:484	True
+X.11	UIF-TU11	TU	485	37. Technical unknowns register	Approval revision binding implementation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU11:485	False
+X.11	UIF-TU12	TU	486	37. Technical unknowns register	Permission interaction integration	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU12:486	False
+X.11	UIF-TU14	TU	488	37. Technical unknowns register	Duplicate command detection	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU14:488	False
+X.11	UIF-TU16	TU	490	37. Technical unknowns register	Native pause capabilities	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU16:490	False
+X.11	UIF-TU17	TU	491	37. Technical unknowns register	Native cancellation capabilities	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU17:491	False
+X.11	UIF-TU18	TU	492	37. Technical unknowns register	Requirement change impact assessment	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU18:492	True
+X.11	UIF-TU19	TU	493	37. Technical unknowns register	UI snapshot and subscription integration	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU19:493	False
+X.11	UIF-TU20	TU	494	37. Technical unknowns register	Interaction history storage requirements	UM13;UM14	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU20:494	False
+X.11	UIF-TU21	TU	495	37. Technical unknowns register	Result handover representation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU21:495	False
+X.11	UIF-TU22	TU	496	37. Technical unknowns register	Actual interaction latency	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU22:496	False
+X.11	UIF-TU24	TU	498	37. Technical unknowns register	User intervention frequency	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU24:498	False
+X.11	UIF-TU25	TU	499	37. Technical unknowns register	Approval fatigue measurement	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU25:499	False
+X.11	UIF-TU26	TU	500	37. Technical unknowns register	Progress presentation usability	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU26:500	False
+X.11	UIF-TU27	TU	501	37. Technical unknowns register	Interaction recovery reliability	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU27:501	False
+X.11	UIF-TU28	TU	502	37. Technical unknowns register	Bridge V1 interaction component reuse	UM13;UM20	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:UIF-TU28:502	False
+X.11	G01	Supplementary	539	39. Research handover gates	Verify X.11 title and scope | COMPLETED	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:G01:539	False
+X.11	G02	Supplementary	540	39. Research handover gates	Inherit X.1–X.10 | COMPLETED	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:G02:540	False
+X.11	G03	Supplementary	541	39. Research handover gates	Analyze architecture problems | COMPLETED	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:G03:541	True
+X.11	G04	Supplementary	542	39. Research handover gates	Compare alternatives | COMPLETED	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:G04:542	True
+X.11	G05	Supplementary	543	39. Research handover gates	User interaction architecture | APPROVED	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:G05:543	False
+X.11	G06	Supplementary	544	39. Research handover gates	Decisions, policies and rules | APPROVED	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:G06:544	True
+X.11	G08	Supplementary	546	39. Research handover gates	User architecture approval | COMPLETED	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.11:G08:546	True
+X.12	UIL-O01	Supplementary	11	1. Objectives	Unified Application Layout	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-O01:11	False
+X.12	UIL-O03	Supplementary	13	1. Objectives	Unified Interaction Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-O03:13	False
+X.12	UIL-O04	Supplementary	14	1. Objectives	Agent Visibility	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-O04:14	False
+X.12	UIL-O06	Supplementary	16	1. Objectives	Decision Accessibility	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-O06:16	False
+X.12	UIL-O07	Supplementary	17	1. Objectives	Execution Control Accessibility	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-O07:17	False
+X.12	UIL-O08	Supplementary	18	1. Objectives	Progressive Information Disclosure	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-O08:18	False
+X.12	UIL-O10	Supplementary	20	1. Objectives	UI Resource Efficiency	UM13;UM14	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-O10:20	False
+X.12	UIL-O11	Supplementary	21	1. Objectives	Visual Consistency	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-O11:21	False
+X.12	UIL-O12	Supplementary	22	1. Objectives	Minimum Sufficient UI Complexity	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-O12:22	False
+X.12	UIL-S01	Supplementary	26	2. Scope	Application Shell	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S01:26	True
+X.12	UIL-S02	Supplementary	27	2. Scope	Main Window Layout	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S02:27	False
+X.12	UIL-S03	Supplementary	28	2. Scope	Global Navigation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S03:28	False
+X.12	UIL-S04	Supplementary	29	2. Scope	Project Navigation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S04:29	False
+X.12	UIL-S06	Supplementary	31	2. Scope	Unified Interaction Panel	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S06:31	False
+X.12	UIL-S07	Supplementary	32	2. Scope	Agent Slot Presentation	UM07;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S07:32	True
+X.12	UIL-S08	Supplementary	33	2. Scope	Direct Agent Interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S08:33	False
+X.12	UIL-S10	Supplementary	35	2. Scope	Task Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S10:35	True
+X.12	UIL-S11	Supplementary	36	2. Scope	Operation Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S11:36	True
+X.12	UIL-S12	Supplementary	37	2. Scope	Decision & Approval Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S12:37	False
+X.12	UIL-S13	Supplementary	38	2. Scope	Permission Presentation	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S13:38	True
+X.12	UIL-S14	Supplementary	39	2. Scope	Execution Control Placement	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S14:39	True
+X.12	UIL-S15	Supplementary	40	2. Scope	Budget Presentation	UM04;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S15:40	True
+X.12	UIL-S16	Supplementary	41	2. Scope	Evidence & Artifact Presentation	UM11;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S16:41	False
+X.12	UIL-S18	Supplementary	43	2. Scope	Notification Presentation	UM12;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S18:43	True
+X.12	UIL-S19	Supplementary	44	2. Scope	Recovery State Presentation	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S19:44	False
+X.12	UIL-S21	Supplementary	46	2. Scope	Layout Adaptability	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S21:46	True
+X.12	UIL-S22	Supplementary	47	2. Scope	UI State Persistence	UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S22:47	False
+X.12	UIL-S23	Supplementary	48	2. Scope	UI Rendering Efficiency	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S23:48	False
+X.12	UIL-S24	Supplementary	49	2. Scope	Accessibility & Keyboard Navigation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-S24:49	False
+X.12	UIL-P02	Supplementary	60	4. Problems	Fragmented agent views: excessive switching	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-P02:60	False
+X.12	UIL-P03	Supplementary	61	4. Problems	Information overload	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-P03:61	False
+X.12	UIL-P06	Supplementary	64	4. Problems	Misleading agent availability	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-P06:64	False
+X.12	UIL-P08	Supplementary	66	4. Problems	Progress misrepresentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-P08:66	False
+X.12	UIL-P09	Supplementary	67	4. Problems	Excessive navigation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-P09:67	False
+X.12	UIL-P10	Supplementary	68	4. Problems	Unclear execution controls	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-P10:68	False
+X.12	UIL-P12	Supplementary	70	4. Problems	Rendering overhead	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-P12:70	False
+X.12	UIL-P14	Supplementary	72	4. Problems	Stale UI state	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-P14:72	False
+X.12	UIL-P15	Supplementary	73	4. Problems	Excessive UI engineering	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-P15:73	False
+X.12	LR02	Supplementary	93	7. Application shell	Navigation Sidebar — object navigation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:LR02:93	False
+X.12	LR06	Supplementary	97	7. Application shell	Status Bar — application and runtime status	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:LR06:97	False
+X.12	IC01	Supplementary	113	10. Main workspace	User Request	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:IC01:113	False
+X.12	IC02	Supplementary	114	10. Main workspace	Bridge Response	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:IC02:114	False
+X.12	IC03	Supplementary	115	10. Main workspace	Agent Contribution	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:IC03:115	False
+X.12	IC04	Supplementary	116	10. Main workspace	Research Report	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:IC04:116	False
+X.12	IC05	Supplementary	117	10. Main workspace	Planning Proposal	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:IC05:117	False
+X.12	IC06	Supplementary	118	10. Main workspace	Decision Request	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:IC06:118	False
+X.12	IC08	Supplementary	120	10. Main workspace	Execution Summary	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:IC08:120	False
+X.12	IC10	Supplementary	122	10. Main workspace	Failure Notice	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:IC10:122	False
+X.12	IC12	Supplementary	124	10. Main workspace	Result Handover	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:IC12:124	True
+X.12	AC01	Supplementary	170	21. Evidence and artifacts	Research Documents	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:AC01:170	False
+X.12	AC02	Supplementary	171	21. Evidence and artifacts	Architecture Decisions	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:AC02:171	False
+X.12	AC03	Supplementary	172	21. Evidence and artifacts	Planning Documents	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:AC03:172	False
+X.12	AC04	Supplementary	173	21. Evidence and artifacts	Implementation Reports	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:AC04:173	False
+X.12	AC06	Supplementary	175	21. Evidence and artifacts	Technical Review Reports	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:AC06:175	False
+X.12	AC08	Supplementary	177	21. Evidence and artifacts	Result Deliverables	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:AC08:177	False
+X.12	UIL-MET01	Supplementary	227	33. Metrics	Application Startup Presentation Latency	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-MET01:227	False
+X.12	UIL-MET02	Supplementary	228	33. Metrics	UI Idle CPU Usage	UM13;UM14	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-MET02:228	False
+X.12	UIL-MET03	Supplementary	229	33. Metrics	UI Memory Consumption	UM13;UM14	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-MET03:229	False
+X.12	UIL-MET04	Supplementary	230	33. Metrics	Interaction Rendering Latency	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-MET04:230	False
+X.12	UIL-MET06	Supplementary	232	33. Metrics	Unnecessary Component Render Count	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-MET06:232	False
+X.12	UIL-MET07	Supplementary	233	33. Metrics	Native Output Rendering Overhead	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-MET07:233	False
+X.12	UIL-MET08	Supplementary	234	33. Metrics	Navigation Latency	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-MET08:234	False
+X.12	UIL-MET09	Supplementary	235	33. Metrics	Pending Decision Accessibility	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-MET09:235	False
+X.12	UIL-MET11	Supplementary	237	33. Metrics	Context Binding Presentation Accuracy	UM09;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-MET11:237	False
+X.12	UIL-MET12	Supplementary	238	33. Metrics	Layout Restoration Reliability	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-MET12:238	False
+X.12	UIL-MET14	Supplementary	240	33. Metrics	User Navigation Step Count	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-MET14:240	False
+X.12	UIL-MET15	Supplementary	241	33. Metrics	UI-generated Unnecessary AI Calls	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-MET15:241	False
+X.12	UIL-AD01	AD	247	34. Architecture decisions — APPROVED	Bounded Adaptive Workspace-centric UI Architecture	UM13;UM17	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD01:247	False
+X.12	UIL-AD02	AD	248	34. Architecture decisions — APPROVED	Unified Application Shell	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD02:248	False
+X.12	UIL-AD05	AD	251	34. Architecture decisions — APPROVED	Persistent Context Presentation	UM09;UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD05:251	False
+X.12	UIL-AD07	AD	253	34. Architecture decisions — APPROVED	Minimum Sufficient Navigation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD07:253	False
+X.12	UIL-AD08	AD	254	34. Architecture decisions — APPROVED	Unified Interaction as Default Workspace	UM13;UM17	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD08:254	False
+X.12	UIL-AD09	AD	255	34. Architecture decisions — APPROVED	Structured Interaction Content	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD09:255	False
+X.12	UIL-AD10	AD	256	34. Architecture decisions — APPROVED	Agent Contribution Attribution	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD10:256	False
+X.12	UIL-AD12	AD	258	34. Architecture decisions — APPROVED	Coordination Inspector	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD12:258	True
+X.12	UIL-AD13	AD	259	34. Architecture decisions — APPROVED	Compact Agent Slot Presentation	UM07;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD13:259	False
+X.12	UIL-AD14	AD	260	34. Architecture decisions — APPROVED	Multi-dimensional Agent State	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD14:260	False
+X.12	UIL-AD15	AD	261	34. Architecture decisions — APPROVED	On-demand Agent Details	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD15:261	False
+X.12	UIL-AD16	AD	262	34. Architecture decisions — APPROVED	Direct Agent Interaction View	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD16:262	False
+X.12	UIL-AD17	AD	263	34. Architecture decisions — APPROVED	Unified Execution Boundary	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD17:263	False
+X.12	UIL-AD19	AD	265	34. Architecture decisions — APPROVED	Accurate Task Completion Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD19:265	False
+X.12	UIL-AD20	AD	266	34. Architecture decisions — APPROVED	Progressive Task and Operation Disclosure	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD20:266	False
+X.12	UIL-AD21	AD	267	34. Architecture decisions — APPROVED	Structured Decision Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD21:267	True
+X.12	UIL-AD22	AD	268	34. Architecture decisions — APPROVED	Revision-aware Approval Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD22:268	False
+X.12	UIL-AD23	AD	269	34. Architecture decisions — APPROVED	Scoped Permission Presentation	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD23:269	False
+X.12	UIL-AD25	AD	271	34. Architecture decisions — APPROVED	State-dependent Control Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD25:271	False
+X.12	UIL-AD26	AD	272	34. Architecture decisions — APPROVED	Shared Budget Presentation	UM04;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD26:272	False
+X.12	UIL-AD30	AD	276	34. Architecture decisions — APPROVED	Collapsible Auxiliary Panel	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD30:276	False
+X.12	UIL-AD32	AD	278	34. Architecture decisions — APPROVED	Pending Action Visibility	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD32:278	True
+X.12	UIL-AD34	AD	280	34. Architecture decisions — APPROVED	Compact Global Status Bar	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD34:280	False
+X.12	UIL-AD35	AD	281	34. Architecture decisions — APPROVED	Explicit Recovery Presentation	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD35:281	False
+X.12	UIL-AD36	AD	282	34. Architecture decisions — APPROVED	Evidence-based Result Presentation	UM11;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD36:282	False
+X.12	UIL-AD40	AD	286	34. Architecture decisions — APPROVED	Desktop-first Layout	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD40:286	False
+X.12	UIL-AD41	AD	287	34. Architecture decisions — APPROVED	Selective UI Preference Persistence	UM10;UM13;UM15	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD41:287	False
+X.12	UIL-AD42	AD	288	34. Architecture decisions — APPROVED	Authoritative State-derived UI Projection	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD42:288	False
+X.12	UIL-AD44	AD	290	34. Architecture decisions — APPROVED	Bounded Output Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD44:290	False
+X.12	UIL-AD45	AD	291	34. Architecture decisions — APPROVED	Lazy Detail Loading	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD45:291	False
+X.12	UIL-AD46	AD	292	34. Architecture decisions — APPROVED	Keyboard-accessible Interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD46:292	False
+X.12	UIL-AD47	AD	293	34. Architecture decisions — APPROVED	Textual Status Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD47:293	False
+X.12	UIL-AD48	AD	294	34. Architecture decisions — APPROVED	UI and Business Logic Separation	UM13;UM16	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD48:294	False
+X.12	UIL-AD49	AD	295	34. Architecture decisions — APPROVED	Minimum Sufficient UI Infrastructure	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD49:295	False
+X.12	UIL-AD50	AD	296	34. Architecture decisions — APPROVED	No Unnecessary AI Calls for UI Operations	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-AD50:296	False
+X.12	UIL-POL01	Policy	300	35. Policies — APPROVED	Application Shell	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL01:300	True
+X.12	UIL-POL02	Policy	301	35. Policies — APPROVED	Workspace Context Presentation	UM09;UM13;UM17	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL02:301	False
+X.12	UIL-POL03	Policy	302	35. Policies — APPROVED	Navigation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL03:302	False
+X.12	UIL-POL04	Policy	303	35. Policies — APPROVED	Unified Interaction Layout	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL04:303	False
+X.12	UIL-POL05	Policy	304	35. Policies — APPROVED	Agent Attribution	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL05:304	False
+X.12	UIL-POL06	Policy	305	35. Policies — APPROVED	User Input Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL06:305	False
+X.12	UIL-POL07	Policy	306	35. Policies — APPROVED	Coordination Inspector	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL07:306	True
+X.12	UIL-POL08	Policy	307	35. Policies — APPROVED	Agent Slot Presentation	UM07;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL08:307	True
+X.12	UIL-POL09	Policy	308	35. Policies — APPROVED	Agent Details	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL09:308	False
+X.12	UIL-POL10	Policy	309	35. Policies — APPROVED	Direct Agent View	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL10:309	False
+X.12	UIL-POL11	Policy	310	35. Policies — APPROVED	Workflow Presentation	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL11:310	False
+X.12	UIL-POL12	Policy	311	35. Policies — APPROVED	Task Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL12:311	True
+X.12	UIL-POL13	Policy	312	35. Policies — APPROVED	Operation Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL13:312	True
+X.12	UIL-POL14	Policy	313	35. Policies — APPROVED	Progress Accuracy	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL14:313	False
+X.12	UIL-POL15	Policy	314	35. Policies — APPROVED	Decision Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL15:314	False
+X.12	UIL-POL16	Policy	315	35. Policies — APPROVED	Approval Revision Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL16:315	False
+X.12	UIL-POL17	Policy	316	35. Policies — APPROVED	Permission Presentation	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL17:316	True
+X.12	UIL-POL18	Policy	317	35. Policies — APPROVED	Execution Control Placement	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL18:317	True
+X.12	UIL-POL19	Policy	318	35. Policies — APPROVED	Control Scope Visibility	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL19:318	False
+X.12	UIL-POL20	Policy	319	35. Policies — APPROVED	Budget Presentation	UM04;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL20:319	True
+X.12	UIL-POL21	Policy	320	35. Policies — APPROVED	Provider Quota Presentation	UM13;UM14	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL21:320	False
+X.12	UIL-POL22	Policy	321	35. Policies — APPROVED	Artifact Presentation	UM11;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL22:321	False
+X.12	UIL-POL23	Policy	322	35. Policies — APPROVED	Evidence Presentation	UM11;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL23:322	False
+X.12	UIL-POL24	Policy	323	35. Policies — APPROVED	Auxiliary Panel	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL24:323	False
+X.12	UIL-POL25	Policy	324	35. Policies — APPROVED	Diagnostic Presentation	UM13;UM16	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL25:324	False
+X.12	UIL-POL26	Policy	325	35. Policies — APPROVED	Notification Presentation	UM12;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL26:325	True
+X.12	UIL-POL27	Policy	326	35. Policies — APPROVED	Pending Action Visibility	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL27:326	True
+X.12	UIL-POL28	Policy	327	35. Policies — APPROVED	Global Status Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL28:327	False
+X.12	UIL-POL29	Policy	328	35. Policies — APPROVED	Recovery Presentation	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL29:328	False
+X.12	UIL-POL30	Policy	329	35. Policies — APPROVED	Result Handover Layout	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL30:329	False
+X.12	UIL-POL31	Policy	330	35. Policies — APPROVED	Layout Adaptability	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL31:330	True
+X.12	UIL-POL32	Policy	331	35. Policies — APPROVED	UI Preference Persistence	UM10;UM13;UM15	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL32:331	False
+X.12	UIL-POL33	Policy	332	35. Policies — APPROVED	UI Projection	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL33:332	False
+X.12	UIL-POL34	Policy	333	35. Policies — APPROVED	UI Event Integration	UM12;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL34:333	False
+X.12	UIL-POL35	Policy	334	35. Policies — APPROVED	Rendering Efficiency	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL35:334	False
+X.12	UIL-POL36	Policy	335	35. Policies — APPROVED	Bounded Output	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL36:335	False
+X.12	UIL-POL37	Policy	336	35. Policies — APPROVED	Accessibility	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL37:336	False
+X.12	UIL-POL38	Policy	337	35. Policies — APPROVED	UI Responsibility Boundary	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL38:337	False
+X.12	UIL-POL39	Policy	338	35. Policies — APPROVED	Sensitive Information Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL39:338	False
+X.12	UIL-POL40	Policy	339	35. Policies — APPROVED	Minimum UI Complexity	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-POL40:339	False
+X.12	UIL-R004	Rule	348	36. Mandatory rules — APPROVED	Do not require manual orchestration of every agent	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R004:348	False
+X.12	UIL-R009	Rule	353	36. Mandatory rules — APPROVED	Navigation must not change operation binding	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R009:353	False
+X.12	UIL-R015	Rule	359	36. Mandatory rules — APPROVED	Unsent draft is not user request	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R015:359	False
+X.12	UIL-R017	Rule	361	36. Mandatory rules — APPROVED	Preserve correct agent attribution	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R017:361	False
+X.12	UIL-R023	Rule	367	36. Mandatory rules — APPROVED	No separate direct-agent execution pipeline	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R023:367	False
+X.12	UIL-R024	Rule	368	36. Mandatory rules — APPROVED	No execution coordinator bypass	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R024:368	False
+X.12	UIL-R027	Rule	371	36. Mandatory rules — APPROVED	Reported success is not verified success	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R027:371	False
+X.12	UIL-R028	Rule	372	36. Mandatory rules — APPROVED	Task completion ratio is not ETA	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R028:372	False
+X.12	UIL-R029	Rule	373	36. Mandatory rules — APPROVED	No progress without appropriate state source	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R029:373	False
+X.12	UIL-R030	Rule	374	36. Mandatory rules — APPROVED	Opening decision is not approval	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R030:374	False
+X.12	UIL-R031	Rule	375	36. Mandatory rules — APPROVED	No default selection on behalf of user	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R031:375	False
+X.12	UIL-R032	Rule	376	36. Mandatory rules — APPROVED	No duplicate decision record from multiple views	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R032:376	False
+X.12	UIL-R033	Rule	377	36. Mandatory rules — APPROVED	Expose stale decision	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R033:377	False
+X.12	UIL-R037	Rule	381	36. Mandatory rules — APPROVED	No ambiguous control scope	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R037:381	False
+X.12	UIL-R038	Rule	382	36. Mandatory rules — APPROVED	Validate UI commands	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R038:382	False
+X.12	UIL-R039	Rule	383	36. Mandatory rules — APPROVED	Pause requested is not paused	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R039:383	False
+X.12	UIL-R040	Rule	384	36. Mandatory rules — APPROVED	Cancel requested is not cancelled	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R040:384	True
+X.12	UIL-R041	Rule	385	36. Mandatory rules — APPROVED	No unconfirmed termination claim	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R041:385	False
+X.12	UIL-R042	Rule	386	36. Mandatory rules — APPROVED	No ownership release from UI state	UM03;UM13;UM20	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R042:386	False
+X.12	UIL-R043	Rule	387	36. Mandatory rules — APPROVED	No automatic rollback on cancel	UM13;UM18	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R043:387	False
+X.12	UIL-R050	Rule	394	36. Mandatory rules — APPROVED	No default full terminal emulator	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R050:394	False
+X.12	UIL-R052	Rule	396	36. Mandatory rules — APPROVED	Pending decision survives collapsed panel	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R052:396	False
+X.12	UIL-R056	Rule	400	36. Mandatory rules — APPROVED	Dismissal is not blocker resolution	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R056:400	False
+X.12	UIL-R060	Rule	404	36. Mandatory rules — APPROVED	Technical completion is not product acceptance	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R060:404	False
+X.12	UIL-R061	Rule	405	36. Mandatory rules — APPROVED	UI cache is not authoritative recovery state	UM01;UM08;UM13;UM14	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R061:405	False
+X.12	UIL-R062	Rule	406	36. Mandatory rules — APPROVED	No auto resume on layout restoration	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R062:406	False
+X.12	UIL-R065	Rule	409	36. Mandatory rules — APPROVED	No unnecessary full app rerender	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R065:409	False
+X.12	UIL-R066	Rule	410	36. Mandatory rules — APPROVED	No default simultaneous rendering of all native output	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R066:410	False
+X.12	UIL-R067	Rule	411	36. Mandatory rules — APPROVED	Collapsing panel must not stop operation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R067:411	False
+X.12	UIL-R069	Rule	413	36. Mandatory rules — APPROVED	No AI for deterministic UI when Rust sufficient	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R069:413	False
+X.12	UIL-R071	Rule	415	36. Mandatory rules — APPROVED	Status must not rely on color alone	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R071:415	False
+X.12	UIL-R072	Rule	416	36. Mandatory rules — APPROVED	No complex docking framework by default	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R072:416	False
+X.12	UIL-R073	Rule	417	36. Mandatory rules — APPROVED	No IDE expansion beyond approved scope	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R073:417	False
+X.12	UIL-R074	Rule	418	36. Mandatory rules — APPROVED	No governance or quality sacrifice for UI overhead	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R074:418	False
+X.12	UIL-R075	Rule	419	36. Mandatory rules — APPROVED	No implementation in research phase	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-R075:419	True
+X.12	UIL-FV04	FV	426	37. Functional verification — NOT_EXECUTED	Switch project during operation → binding unchanged	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV04:426	False
+X.12	UIL-FV09	FV	431	37. Functional verification — NOT_EXECUTED	Draft → no request before send	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV09:431	False
+X.12	UIL-FV11	FV	433	37. Functional verification — NOT_EXECUTED	Agent contribution → correct attribution	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV11:433	False
+X.12	UIL-FV12	FV	434	37. Functional verification — NOT_EXECUTED	Unified interaction → policy routing	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV12:434	False
+X.12	UIL-FV13	FV	435	37. Functional verification — NOT_EXECUTED	Direct interaction → no governance bypass	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV13:435	False
+X.12	UIL-FV16	FV	438	37. Functional verification — NOT_EXECUTED	Writer → correct owner	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV16:438	False
+X.12	UIL-FV18	FV	440	37. Functional verification — NOT_EXECUTED	Task details → correct dependencies	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV18:440	False
+X.12	UIL-FV19	FV	441	37. Functional verification — NOT_EXECUTED	Operation details → correct operation and attempt	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV19:441	False
+X.12	UIL-FV21	FV	443	37. Functional verification — NOT_EXECUTED	Task ratio → no ETA inference	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV21:443	False
+X.12	UIL-FV22	FV	444	37. Functional verification — NOT_EXECUTED	Reported success → no verified completion	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV22:444	False
+X.12	UIL-FV23	FV	445	37. Functional verification — NOT_EXECUTED	Decision required → pending action	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV23:445	False
+X.12	UIL-FV24	FV	446	37. Functional verification — NOT_EXECUTED	Open decision → no approval	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV24:446	False
+X.12	UIL-FV25	FV	447	37. Functional verification — NOT_EXECUTED	Recommendation → no auto selection	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV25:447	False
+X.12	UIL-FV26	FV	448	37. Functional verification — NOT_EXECUTED	Decision in two views → same reference	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV26:448	False
+X.12	UIL-FV27	FV	449	37. Functional verification — NOT_EXECUTED	Stale decision → revalidation state	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV27:449	False
+X.12	UIL-FV31	FV	453	37. Functional verification — NOT_EXECUTED	Workflow cancel → correct workflow	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV31:453	False
+X.12	UIL-FV32	FV	454	37. Functional verification — NOT_EXECUTED	Operation cancel → correct operation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV32:454	False
+X.12	UIL-FV33	FV	455	37. Functional verification — NOT_EXECUTED	Pause requested → no false paused	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV33:455	False
+X.12	UIL-FV34	FV	456	37. Functional verification — NOT_EXECUTED	Cancel requested → no false termination	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV34:456	False
+X.12	UIL-FV35	FV	457	37. Functional verification — NOT_EXECUTED	Cancellation pending → ownership retained in display	UM03;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV35:457	False
+X.12	UIL-FV44	FV	466	37. Functional verification — NOT_EXECUTED	Large native output → bounded rendering	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV44:466	False
+X.12	UIL-FV47	FV	469	37. Functional verification — NOT_EXECUTED	Collapse inspector → decision accessible	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV47:469	False
+X.12	UIL-FV48	FV	470	37. Functional verification — NOT_EXECUTED	Switch project → pending action retains scope	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV48:470	False
+X.12	UIL-FV49	FV	471	37. Functional verification — NOT_EXECUTED	Disconnect → disconnected	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV49:471	False
+X.12	UIL-FV53	FV	475	37. Functional verification — NOT_EXECUTED	Missing Codex review → unmet gate	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV53:475	False
+X.12	UIL-FV55	FV	477	37. Functional verification — NOT_EXECUTED	Handover → deliverables and limitations	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV55:477	False
+X.12	UIL-FV56	FV	478	37. Functional verification — NOT_EXECUTED	Missing product acceptance → not accepted	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV56:478	False
+X.12	UIL-FV59	FV	481	37. Functional verification — NOT_EXECUTED	Restart paused workflow → no auto resume	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV59:481	False
+X.12	UIL-FV62	FV	484	37. Functional verification — NOT_EXECUTED	Hidden panel → no excess rendering	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV62:484	False
+X.12	UIL-FV63	FV	485	37. Functional verification — NOT_EXECUTED	Deterministic UI action → no unnecessary AI	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV63:485	False
+X.12	UIL-FV64	FV	486	37. Functional verification — NOT_EXECUTED	Keyboard navigation → important controls accessible	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV64:486	False
+X.12	UIL-FV65	FV	487	37. Functional verification — NOT_EXECUTED	No color → status still understandable	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV65:487	False
+X.12	UIL-FV66	FV	488	37. Functional verification — NOT_EXECUTED	Sensitive data → policy-compliant display	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV66:488	False
+X.12	UIL-FV67	FV	489	37. Functional verification — NOT_EXECUTED	Duplicate command → no duplicate business effect	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV67:489	False
+X.12	UIL-FV68	FV	490	37. Functional verification — NOT_EXECUTED	Stale UI state → no authoritative validation bypass	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-FV68:490	False
+X.12	UIL-TU01	TU	494	38. Technical unknowns — UNRESOLVED	Bridge V1 UI Architecture	UM13;UM20	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU01:494	False
+X.12	UIL-TU02	TU	495	38. Technical unknowns — UNRESOLVED	Existing UI Component Reusability	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU02:495	False
+X.12	UIL-TU03	TU	496	38. Technical unknowns — UNRESOLVED	Existing Frontend Framework Compatibility	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU03:496	False
+X.12	UIL-TU04	TU	497	38. Technical unknowns — UNRESOLVED	Application Shell Implementation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU04:497	False
+X.12	UIL-TU05	TU	498	38. Technical unknowns — UNRESOLVED	Minimum Practical Window Dimensions	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU05:498	False
+X.12	UIL-TU06	TU	499	38. Technical unknowns — UNRESOLVED	Panel Resizing Implementation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU06:499	False
+X.12	UIL-TU07	TU	500	38. Technical unknowns — UNRESOLVED	Layout Mode Implementation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU07:500	False
+X.12	UIL-TU08	TU	501	38. Technical unknowns — UNRESOLVED	Navigation State Management	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU08:501	False
+X.12	UIL-TU09	TU	502	38. Technical unknowns — UNRESOLVED	UI Projection Data Structure	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU09:502	False
+X.12	UIL-TU10	TU	503	38. Technical unknowns — UNRESOLVED	Structured Content Rendering	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU10:503	False
+X.12	UIL-TU11	TU	504	38. Technical unknowns — UNRESOLVED	Markdown Rendering Compatibility	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU11:504	False
+X.12	UIL-TU12	TU	505	38. Technical unknowns — UNRESOLVED	Native Output Presentation Compatibility	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU12:505	False
+X.12	UIL-TU14	TU	507	38. Technical unknowns — UNRESOLVED	Direct Agent View Integration	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU14:507	False
+X.12	UIL-TU15	TU	508	38. Technical unknowns — UNRESOLVED	Decision Component Integration	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU15:508	False
+X.12	UIL-TU17	TU	510	38. Technical unknowns — UNRESOLVED	Control State Synchronization	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU17:510	False
+X.12	UIL-TU24	TU	517	38. Technical unknowns — UNRESOLVED	UI Snapshot Reconciliation	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU24:517	False
+X.12	UIL-TU25	TU	518	38. Technical unknowns — UNRESOLVED	UI Preference Storage	UM13;UM14;UM15	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU25:518	False
+X.12	UIL-TU26	TU	519	38. Technical unknowns — UNRESOLVED	Actual UI Memory Consumption	UM13;UM14	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU26:519	False
+X.12	UIL-TU27	TU	520	38. Technical unknowns — UNRESOLVED	Actual UI CPU Overhead	UM13;UM14	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU27:520	False
+X.12	UIL-TU29	TU	522	38. Technical unknowns — UNRESOLVED	Keyboard Accessibility Compatibility	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU29:522	False
+X.12	UIL-TU31	TU	524	38. Technical unknowns — UNRESOLVED	Pending Action Presentation Usability	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU31:524	False
+X.12	UIL-TU32	TU	525	38. Technical unknowns — UNRESOLVED	Minimum Sufficient UI Component Set	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.12:UIL-TU32:525	False
+X.13	UCM-AD01	AD	107	34. Architecture decisions — APPROVED	Bounded Adaptive Human Control Architecture	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD01:107	False
+X.13	UCM-AD02	AD	108	34. Architecture decisions — APPROVED	Unified Control Processing Boundary	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD02:108	False
+X.13	UCM-AD04	AD	110	34. Architecture decisions — APPROVED	Explicit Control Target Binding	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD04:110	False
+X.13	UCM-AD06	AD	112	34. Architecture decisions — APPROVED	Structured Control Commands	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD06:112	False
+X.13	UCM-AD07	AD	113	34. Architecture decisions — APPROVED	Stable Control Request Identity	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD07:113	False
+X.13	UCM-AD08	AD	114	34. Architecture decisions — APPROVED	Expected State Validation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD08:114	False
+X.13	UCM-AD09	AD	115	34. Architecture decisions — APPROVED	Revision-aware Control Validation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD09:115	False
+X.13	UCM-AD10	AD	116	34. Architecture decisions — APPROVED	Deterministic-first Control Processing	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD10:116	False
+X.13	UCM-AD11	AD	117	34. Architecture decisions — APPROVED	Control and Execution State Separation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD11:117	False
+X.13	UCM-AD12	AD	118	34. Architecture decisions — APPROVED	Explicit Control Outcome Semantics	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD12:118	False
+X.13	UCM-AD13	AD	119	34. Architecture decisions — APPROVED	State-dependent Start Control	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD13:119	False
+X.13	UCM-AD14	AD	120	34. Architecture decisions — APPROVED	Workflow Progression Pause	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD14:120	False
+X.13	UCM-AD15	AD	121	34. Architecture decisions — APPROVED	Native Suspension Capability Separation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD15:121	False
+X.13	UCM-AD16	AD	122	34. Architecture decisions — APPROVED	Safe-boundary Pause Handling	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD16:122	False
+X.13	UCM-AD17	AD	123	34. Architecture decisions — APPROVED	Durable Manual Pause	UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD17:123	False
+X.13	UCM-AD18	AD	124	34. Architecture decisions — APPROVED	Explicit Resume Authorization	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD18:124	False
+X.13	UCM-AD19	AD	125	34. Architecture decisions — APPROVED	Resume and Retry Separation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD19:125	False
+X.13	UCM-AD20	AD	126	34. Architecture decisions — APPROVED	Scoped Cancellation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD20:126	False
+X.13	UCM-AD21	AD	127	34. Architecture decisions — APPROVED	Confirmed Native Termination	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD21:127	False
+X.13	UCM-AD22	AD	128	34. Architecture decisions — APPROVED	Cancellation Ownership Preservation	UM03;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD22:128	False
+X.13	UCM-AD23	AD	129	34. Architecture decisions — APPROVED	Cancellation and Rollback Separation	UM13;UM18	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD23:129	False
+X.13	UCM-AD24	AD	130	34. Architecture decisions — APPROVED	Bounded Emergency Intervention	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD24:130	False
+X.13	UCM-AD26	AD	132	34. Architecture decisions — APPROVED	No Default Force Termination	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD26:132	True
+X.13	UCM-AD27	AD	133	34. Architecture decisions — APPROVED	Dynamic User Intervention	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD27:133	False
+X.13	UCM-AD28	AD	134	34. Architecture decisions — APPROVED	Affected-scope Reassessment	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD28:134	False
+X.13	UCM-AD29	AD	135	34. Architecture decisions — APPROVED	Controlled Mid-execution Instructions	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD29:135	False
+X.13	UCM-AD33	AD	139	34. Architecture decisions — APPROVED	Reserved Responsibility Preservation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD33:139	False
+X.13	UCM-AD34	AD	140	34. Architecture decisions — APPROVED	Revision-bound Decision Control	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD34:140	False
+X.13	UCM-AD35	AD	141	34. Architecture decisions — APPROVED	Approval Scope Separation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD35:141	False
+X.13	UCM-AD36	AD	142	34. Architecture decisions — APPROVED	Explicit Decision Deferral	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD36:142	False
+X.13	UCM-AD40	AD	146	34. Architecture decisions — APPROVED	Bounded Autonomy Control	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD40:146	False
+X.13	UCM-AD43	AD	149	34. Architecture decisions — APPROVED	Policy-governed Retry Control	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD43:149	False
+X.13	UCM-AD45	AD	151	34. Architecture decisions — APPROVED	State-aware Conflict Resolution	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD45:151	False
+X.13	UCM-AD46	AD	152	34. Architecture decisions — APPROVED	Priority-aware Control Processing	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD46:152	False
+X.13	UCM-AD50	AD	156	34. Architecture decisions — APPROVED	Verified Work Preservation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD50:156	True
+X.13	UCM-AD51	AD	157	34. Architecture decisions — APPROVED	Unified Direct Agent Control Boundary	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD51:157	False
+X.13	UCM-AD52	AD	158	34. Architecture decisions — APPROVED	Native Capability-aware Controls	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD52:158	False
+X.13	UCM-AD53	AD	159	34. Architecture decisions — APPROVED	Minimum Sufficient Control Infrastructure	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD53:159	False
+X.13	UCM-AD54	AD	160	34. Architecture decisions — APPROVED	No Unnecessary AI Control Calls	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-AD54:160	False
+X.13	UCM-POL01	Policy	163	35. Policies — APPROVED	Human Authority	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL01:163	False
+X.13	UCM-POL02	Policy	164	35. Policies — APPROVED	Control Scope	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL02:164	False
+X.13	UCM-POL03	Policy	165	35. Policies — APPROVED	Control Target Binding	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL03:165	False
+X.13	UCM-POL04	Policy	166	35. Policies — APPROVED	Control Command	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL04:166	False
+X.13	UCM-POL05	Policy	167	35. Policies — APPROVED	Control Validation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL05:167	False
+X.13	UCM-POL06	Policy	168	35. Policies — APPROVED	Control Identity	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL06:168	False
+X.13	UCM-POL08	Policy	170	35. Policies — APPROVED	Deterministic Control	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL08:170	False
+X.13	UCM-POL09	Policy	171	35. Policies — APPROVED	Start Control	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL09:171	False
+X.13	UCM-POL10	Policy	172	35. Policies — APPROVED	Workflow Pause	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL10:172	False
+X.13	UCM-POL11	Policy	173	35. Policies — APPROVED	Native Suspension	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL11:173	False
+X.13	UCM-POL12	Policy	174	35. Policies — APPROVED	Safe-boundary Handling	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL12:174	False
+X.13	UCM-POL13	Policy	175	35. Policies — APPROVED	Manual Pause Persistence	UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL13:175	False
+X.13	UCM-POL14	Policy	176	35. Policies — APPROVED	Resume Control	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL14:176	False
+X.13	UCM-POL15	Policy	177	35. Policies — APPROVED	Cancellation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL15:177	False
+X.13	UCM-POL16	Policy	178	35. Policies — APPROVED	Termination Confirmation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL16:178	True
+X.13	UCM-POL18	Policy	180	35. Policies — APPROVED	Emergency Intervention	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL18:180	False
+X.13	UCM-POL19	Policy	181	35. Policies — APPROVED	Native Control Capability	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL19:181	False
+X.13	UCM-POL20	Policy	182	35. Policies — APPROVED	Dynamic Intervention	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL20:182	False
+X.13	UCM-POL21	Policy	183	35. Policies — APPROVED	Affected-scope Assessment	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL21:183	False
+X.13	UCM-POL26	Policy	188	35. Policies — APPROVED	Decision Approval	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL26:188	False
+X.13	UCM-POL27	Policy	189	35. Policies — APPROVED	Decision Rejection	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL27:189	False
+X.13	UCM-POL28	Policy	190	35. Policies — APPROVED	Decision Deferral	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL28:190	False
+X.13	UCM-POL29	Policy	191	35. Policies — APPROVED	Approval Revision	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL29:191	True
+X.13	UCM-POL33	Policy	195	35. Policies — APPROVED	Autonomy Control	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL33:195	False
+X.13	UCM-POL35	Policy	197	35. Policies — APPROVED	Retry Control	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL35:197	False
+X.13	UCM-POL36	Policy	198	35. Policies — APPROVED	Duplicate Control	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL36:198	False
+X.13	UCM-POL37	Policy	199	35. Policies — APPROVED	Control Conflict Resolution	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL37:199	False
+X.13	UCM-POL38	Policy	200	35. Policies — APPROVED	Control Priority	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL38:200	False
+X.13	UCM-POL41	Policy	203	35. Policies — APPROVED	Control Feedback	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL41:203	False
+X.13	UCM-POL42	Policy	204	35. Policies — APPROVED	Control Failure Handling	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL42:204	False
+X.13	UCM-POL43	Policy	205	35. Policies — APPROVED	Verified Work Preservation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL43:205	True
+X.13	UCM-POL44	Policy	206	35. Policies — APPROVED	Direct Agent Control	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-POL44:206	False
+X.13	UCM-R004	Rule	213	36. Mandatory rules — APPROVED	No second execution coordinator	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R004:213	False
+X.13	UCM-R005	Rule	214	36. Mandatory rules — APPROVED	Scope every consequential control	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R005:214	False
+X.13	UCM-R006	Rule	215	36. Mandatory rules — APPROVED	Do not infer target solely from UI context	UM09;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R006:215	False
+X.13	UCM-R007	Rule	216	36. Mandatory rules — APPROVED	Navigation does not change operation binding	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R007:216	False
+X.13	UCM-R009	Rule	218	36. Mandatory rules — APPROVED	Validate current state	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R009:218	False
+X.13	UCM-R010	Rule	219	36. Mandatory rules — APPROVED	Validate revision when applicable	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R010:219	False
+X.13	UCM-R011	Rule	220	36. Mandatory rules — APPROVED	Requested is not accepted	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R011:220	False
+X.13	UCM-R012	Rule	221	36. Mandatory rules — APPROVED	Accepted is not applied	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R012:221	False
+X.13	UCM-R013	Rule	222	36. Mandatory rules — APPROVED	Control state is not execution state	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R013:222	False
+X.13	UCM-R014	Rule	223	36. Mandatory rules — APPROVED	No AI call for deterministic control	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R014:223	False
+X.13	UCM-R015	Rule	224	36. Mandatory rules — APPROVED	Start is not universal approval	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R015:224	False
+X.13	UCM-R016	Rule	225	36. Mandatory rules — APPROVED	No start before mandatory gates	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R016:225	False
+X.13	UCM-R018	Rule	227	36. Mandatory rules — APPROVED	Distinguish progression pause and native suspension	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R018:227	False
+X.13	UCM-R019	Rule	228	36. Mandatory rules — APPROVED	Block new dispatch within manual pause scope	UM02;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R019:228	False
+X.13	UCM-R020	Rule	229	36. Mandatory rules — APPROVED	Do not report native paused without confirmation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R020:229	False
+X.13	UCM-R021	Rule	230	36. Mandatory rules — APPROVED	Do not fabricate suspension	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R021:230	False
+X.13	UCM-R022	Rule	231	36. Mandatory rules — APPROVED	Preserve manual pause across restart	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R022:231	False
+X.13	UCM-R023	Rule	232	36. Mandatory rules — APPROVED	No auto resume on reconnect	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R023:232	False
+X.13	UCM-R024	Rule	233	36. Mandatory rules — APPROVED	No auto resume on UI recovery	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R024:233	False
+X.13	UCM-R025	Rule	234	36. Mandatory rules — APPROVED	No auto resume on agent availability	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R025:234	False
+X.13	UCM-R026	Rule	235	36. Mandatory rules — APPROVED	No resume with unresolved recovery blocker	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R026:235	False
+X.13	UCM-R027	Rule	236	36. Mandatory rules — APPROVED	Resume is not retry	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R027:236	False
+X.13	UCM-R028	Rule	237	36. Mandatory rules — APPROVED	Do not cancel outside scope	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R028:237	False
+X.13	UCM-R029	Rule	238	36. Mandatory rules — APPROVED	Cancel requested is not cancelled	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R029:238	True
+X.13	UCM-R032	Rule	241	36. Mandatory rules — APPROVED	No writer transfer before confirmed termination	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R032:241	False
+X.13	UCM-R033	Rule	242	36. Mandatory rules — APPROVED	Cancel is not rollback	UM13;UM18	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R033:242	False
+X.13	UCM-R034	Rule	243	36. Mandatory rules — APPROVED	No automatic destructive cleanup	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R034:243	False
+X.13	UCM-R037	Rule	246	36. Mandatory rules — APPROVED	No default runtime-wide force kill	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R037:246	False
+X.13	UCM-R039	Rule	248	36. Mandatory rules — APPROVED	Classify intervention by impact	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R039:248	False
+X.13	UCM-R040	Rule	249	36. Mandatory rules — APPROVED	No default full replanning	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R040:249	False
+X.13	UCM-R041	Rule	250	36. Mandatory rules — APPROVED	Preserve unaffected work	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R041:250	False
+X.13	UCM-R042	Rule	251	36. Mandatory rules — APPROVED	No automatic product scope expansion	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R042:251	False
+X.13	UCM-R047	Rule	256	36. Mandatory rules — APPROVED	No routing bypass	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R047:256	False
+X.13	UCM-R050	Rule	259	36. Mandatory rules — APPROVED	Bind approval to subject	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R050:259	False
+X.13	UCM-R051	Rule	260	36. Mandatory rules — APPROVED	Bind approval to revision	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R051:260	False
+X.13	UCM-R052	Rule	261	36. Mandatory rules — APPROVED	No stale approval reuse against policy	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R052:261	False
+X.13	UCM-R053	Rule	262	36. Mandatory rules — APPROVED	Research approval is not implementation authorization	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R053:262	False
+X.13	UCM-R054	Rule	263	36. Mandatory rules — APPROVED	Plan approval is not permission grant	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R054:263	False
+X.13	UCM-R055	Rule	264	36. Mandatory rules — APPROVED	Do not choose for user on deferral	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R055:264	False
+X.13	UCM-R062	Rule	271	36. Mandatory rules — APPROVED	Pause does not reset budget	UM04;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R062:271	False
+X.13	UCM-R063	Rule	272	36. Mandatory rules — APPROVED	Resume does not reset budget	UM04;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R063:272	False
+X.13	UCM-R070	Rule	279	36. Mandatory rules — APPROVED	No exactly-once native promise	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R070:279	False
+X.13	UCM-R071	Rule	280	36. Mandatory rules — APPROVED	No conflict resolution solely by UI timestamp	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R071:280	False
+X.13	UCM-R072	Rule	281	36. Mandatory rules — APPROVED	Priority does not bypass validation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R072:281	False
+X.13	UCM-R074	Rule	283	36. Mandatory rules — APPROVED	Do not persist unnecessary UI interactions	UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R074:283	False
+X.13	UCM-R077	Rule	286	36. Mandatory rules — APPROVED	Feedback reflects actual state	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R077:286	False
+X.13	UCM-R078	Rule	287	36. Mandatory rules — APPROVED	Expose partial application	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R078:287	False
+X.13	UCM-R079	Rule	288	36. Mandatory rules — APPROVED	Expose unsupported controls	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R079:288	False
+X.13	UCM-R082	Rule	291	36. Mandatory rules — APPROVED	No direct agent control bypass	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R082:291	False
+X.13	UCM-R083	Rule	292	36. Mandatory rules — APPROVED	No quality or safety tradeoff for fewer interactions	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R083:292	False
+X.13	UCM-R084	Rule	293	36. Mandatory rules — APPROVED	No excessive infrastructure	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R084:293	False
+X.13	UCM-R085	Rule	294	36. Mandatory rules — APPROVED	No implementation during research	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-R085:294	True
+X.13	UCM-FV01	FV	297	37. Functional verification — NOT_EXECUTED	Valid control: validate correctly	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV01:297	False
+X.13	UCM-FV02	FV	298	37. Functional verification — NOT_EXECUTED	Invalid target: reject	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV02:298	False
+X.13	UCM-FV03	FV	299	37. Functional verification — NOT_EXECUTED	Incorrect project: no wrong effect	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV03:299	False
+X.13	UCM-FV04	FV	300	37. Functional verification — NOT_EXECUTED	Project switch: preserve binding	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV04:300	False
+X.13	UCM-FV05	FV	301	37. Functional verification — NOT_EXECUTED	Stale revision: revalidate	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV05:301	False
+X.13	UCM-FV07	FV	303	37. Functional verification — NOT_EXECUTED	Deterministic command: no unnecessary AI	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV07:303	False
+X.13	UCM-FV08	FV	304	37. Functional verification — NOT_EXECUTED	Accepted control: no premature applied	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV08:304	False
+X.13	UCM-FV10	FV	306	37. Functional verification — NOT_EXECUTED	Start without approval: no bypass	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV10:306	False
+X.13	UCM-FV12	FV	308	37. Functional verification — NOT_EXECUTED	Idle pause: block progression	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV12:308	False
+X.13	UCM-FV13	FV	309	37. Functional verification — NOT_EXECUTED	Running pause: block new dispatch	UM02;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV13:309	False
+X.13	UCM-FV14	FV	310	37. Functional verification — NOT_EXECUTED	Active native operation after pause: show actual state	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV14:310	False
+X.13	UCM-FV15	FV	311	37. Functional verification — NOT_EXECUTED	Unsupported pause: report limitation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV15:311	False
+X.13	UCM-FV16	FV	312	37. Functional verification — NOT_EXECUTED	Restart paused workflow: retain pause	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV16:312	False
+X.13	UCM-FV17	FV	313	37. Functional verification — NOT_EXECUTED	Reconnect: no auto resume	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV17:313	False
+X.13	UCM-FV18	FV	314	37. Functional verification — NOT_EXECUTED	Agent available: no auto resume	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV18:314	False
+X.13	UCM-FV19	FV	315	37. Functional verification — NOT_EXECUTED	Valid resume: correct scope	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV19:315	False
+X.13	UCM-FV20	FV	316	37. Functional verification — NOT_EXECUTED	Stale workspace resume: check	UM13;UM17	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV20:316	False
+X.13	UCM-FV21	FV	317	37. Functional verification — NOT_EXECUTED	Revoked permission resume: block	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV21:317	False
+X.13	UCM-FV22	FV	318	37. Functional verification — NOT_EXECUTED	Recovery blocker resume: no dispatch	UM02;UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV22:318	False
+X.13	UCM-FV23	FV	319	37. Functional verification — NOT_EXECUTED	Resume after failure: no unauthorized retry	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV23:319	False
+X.13	UCM-FV24	FV	320	37. Functional verification — NOT_EXECUTED	Workflow cancel: block related progression	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV24:320	False
+X.13	UCM-FV25	FV	321	37. Functional verification — NOT_EXECUTED	Operation cancel: correct target	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV25:321	False
+X.13	UCM-FV26	FV	322	37. Functional verification — NOT_EXECUTED	Cancellation ack: no premature termination	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV26:322	False
+X.13	UCM-FV28	FV	324	37. Functional verification — NOT_EXECUTED	Cancellation timeout: no inferred stop	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV28:324	False
+X.13	UCM-FV29	FV	325	37. Functional verification — NOT_EXECUTED	Unknown cancellation: retain ownership	UM03;UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV29:325	False
+X.13	UCM-FV30	FV	326	37. Functional verification — NOT_EXECUTED	Cancel modified files: no rollback	UM13;UM18	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV30:326	False
+X.13	UCM-FV32	FV	328	37. Functional verification — NOT_EXECUTED	Unsupported emergency control: report	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV32:328	False
+X.13	UCM-FV35	FV	331	37. Functional verification — NOT_EXECUTED	Clarification: correct scope	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV35:331	False
+X.13	UCM-FV36	FV	332	37. Functional verification — NOT_EXECUTED	Additional constraint: affected scope assessment	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV36:332	False
+X.13	UCM-FV37	FV	333	37. Functional verification — NOT_EXECUTED	Scope reduction: preserve valid work	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV37:333	False
+X.13	UCM-FV39	FV	335	37. Functional verification — NOT_EXECUTED	Direction change: assess impact	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV39:335	False
+X.13	UCM-FV40	FV	336	37. Functional verification — NOT_EXECUTED	Mid-execution instruction: no bypass	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV40:336	False
+X.13	UCM-FV46	FV	342	37. Functional verification — NOT_EXECUTED	Current approval: correct subject	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV46:342	False
+X.13	UCM-FV47	FV	343	37. Functional verification — NOT_EXECUTED	Stale approval: no wrong revision	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV47:343	False
+X.13	UCM-FV48	FV	344	37. Functional verification — NOT_EXECUTED	Rejection: preserve decision	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV48:344	False
+X.13	UCM-FV49	FV	345	37. Functional verification — NOT_EXECUTED	Deferral: no automatic choice	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV49:345	False
+X.13	UCM-FV50	FV	346	37. Functional verification — NOT_EXECUTED	Research approval: no implementation permission	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV50:346	False
+X.13	UCM-FV51	FV	347	37. Functional verification — NOT_EXECUTED	Grant: correct scope	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV51:347	False
+X.13	UCM-FV53	FV	349	37. Functional verification — NOT_EXECUTED	Repeated denied request: no loop	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV53:349	False
+X.13	UCM-FV56	FV	352	37. Functional verification — NOT_EXECUTED	Unconfirmed revocation: no false stopped	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV56:352	False
+X.13	UCM-FV57	FV	353	37. Functional verification — NOT_EXECUTED	Research autonomy: no expansion	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV57:353	False
+X.13	UCM-FV58	FV	354	37. Functional verification — NOT_EXECUTED	Pause/resume: preserve budget	UM04;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV58:354	False
+X.13	UCM-FV63	FV	359	37. Functional verification — NOT_EXECUTED	Duplicate control: no duplicate effect	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV63:359	False
+X.13	UCM-FV65	FV	361	37. Functional verification — NOT_EXECUTED	Pause/resume conflict: current state	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV65:361	False
+X.13	UCM-FV66	FV	362	37. Functional verification — NOT_EXECUTED	Resume after cancel: no unauthorized restoration	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV66:362	False
+X.13	UCM-FV67	FV	363	37. Functional verification — NOT_EXECUTED	Emergency priority: no validation bypass	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV67:363	False
+X.13	UCM-FV68	FV	364	37. Functional verification — NOT_EXECUTED	Crash after intent: restore obligation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV68:364	False
+X.13	UCM-FV70	FV	366	37. Functional verification — NOT_EXECUTED	UI reconnect: current outcome	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV70:366	False
+X.13	UCM-FV71	FV	367	37. Functional verification — NOT_EXECUTED	Partial application: show effects	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV71:367	False
+X.13	UCM-FV73	FV	369	37. Functional verification — NOT_EXECUTED	Cancel verified work: preserve VCP	UM13;UM18	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV73:369	False
+X.13	UCM-FV75	FV	371	37. Functional verification — NOT_EXECUTED	Direct agent control: unified boundary	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV75:371	False
+X.13	UCM-FV76	FV	372	37. Functional verification — NOT_EXECUTED	Runtime differences: no assumed parity	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV76:372	False
+X.13	UCM-FV77	FV	373	37. Functional verification — NOT_EXECUTED	High UI event volume: no unnecessary AI	UM12;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-FV77:373	False
+X.13	UCM-TU02	TU	378	38. Technical unknowns — UNRESOLVED	Existing component reuse	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU02:378	True
+X.13	UCM-TU03	TU	379	38. Technical unknowns — UNRESOLVED	Codex cancellation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU03:379	False
+X.13	UCM-TU04	TU	380	38. Technical unknowns — UNRESOLVED	AGY cancellation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU04:380	False
+X.13	UCM-TU05	TU	381	38. Technical unknowns — UNRESOLVED	Codex suspension	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU05:381	False
+X.13	UCM-TU06	TU	382	38. Technical unknowns — UNRESOLVED	AGY suspension	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU06:382	False
+X.13	UCM-TU07	TU	383	38. Technical unknowns — UNRESOLVED	Native resume semantics	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU07:383	False
+X.13	UCM-TU08	TU	384	38. Technical unknowns — UNRESOLVED	Termination confirmation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU08:384	True
+X.13	UCM-TU09	TU	385	38. Technical unknowns — UNRESOLVED	Native state query	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU09:385	False
+X.13	UCM-TU13	TU	389	38. Technical unknowns — UNRESOLVED	Native revocation support	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU13:389	False
+X.13	UCM-TU16	TU	392	38. Technical unknowns — UNRESOLVED	Safe force termination feasibility	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU16:392	False
+X.13	UCM-TU17	TU	393	38. Technical unknowns — UNRESOLVED	Safe-boundary identification	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU17:393	False
+X.13	UCM-TU18	TU	394	38. Technical unknowns — UNRESOLVED	Partial cancellation detection	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU18:394	False
+X.13	UCM-TU19	TU	395	38. Technical unknowns — UNRESOLVED	Cancellation acknowledgement semantics	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU19:395	False
+X.13	UCM-TU21	TU	397	38. Technical unknowns — UNRESOLVED	Native deduplication support	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU21:397	False
+X.13	UCM-TU22	TU	398	38. Technical unknowns — UNRESOLVED	Physical command schema	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU22:398	False
+X.13	UCM-TU24	TU	400	38. Technical unknowns — UNRESOLVED	Priority implementation	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU24:400	False
+X.13	UCM-TU27	TU	403	38. Technical unknowns — UNRESOLVED	Feedback synchronization	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU27:403	False
+X.13	UCM-TU28	TU	404	38. Technical unknowns — UNRESOLVED	Emergency latency	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU28:404	False
+X.13	UCM-TU29	TU	405	38. Technical unknowns — UNRESOLVED	Revocation latency	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU29:405	False
+X.13	UCM-TU30	TU	406	38. Technical unknowns — UNRESOLVED	Manual pause recovery reliability	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU30:406	False
+X.13	UCM-TU32	TU	408	38. Technical unknowns — UNRESOLVED	Control usability	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU32:408	False
+X.13	UCM-TU33	TU	409	38. Technical unknowns — UNRESOLVED	Minimum sufficient control set	UM13	SOURCE_FALLBACK	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.13:UCM-TU33:409	False
+X.14	CFG-R022	Rule	391	39. Mandatory rules	No startup resume of manual pause — `APPROVED`	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.14:CFG-R022:391	False
+X.14	CFG-R089	Rule	458	39. Mandatory rules	No automatic resume on import — `APPROVED`	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.14:CFG-R089:458	False
+X.14	CFG-FV69	FV	536	40. Functional verification requirements	Import preserves manual pause — `NOT_EXECUTED`	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.14:CFG-FV69:536	False
+X.14	CFG-FV86	FV	553	40. Functional verification requirements	Recovery preserves manual pause — `NOT_EXECUTED`	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.14:CFG-FV86:553	False
+X.14	CFG-TU12	TU	568	41. Technical unknowns	Revision representation — `UNRESOLVED`	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.14:CFG-TU12:568	False
+X.14	CFG-TU13	TU	569	41. Technical unknowns	Snapshot representation — `UNRESOLVED`	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.14:CFG-TU13:569	False
+X.15	LOG-AD36	AD	157	39. Architecture decisions (APPROVED)	User Control Diagnostics	UM13;UM16	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.15:LOG-AD36:157	False
+X.15	LOG-POL30	Policy	216	40. Policy catalog (APPROVED)	User Control Logging	UM13;UM16	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.15:LOG-POL30:216	False
+X.15	LOG-R033	Rule	273	41. Mandatory rules (APPROVED)	Cancellation request is not confirmed cancellation.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.15:LOG-R033:273	False
+X.15	LOG-R104	Rule	344	41. Mandatory rules (APPROVED)	No auto-resume manual pause from logs.	UM13;UM16	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.15:LOG-R104:344	False
+X.15	LOG-FV31	FV	381	42. Functional verification (NOT_EXECUTED)	Cancel request: no premature cancelled state	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.15:LOG-FV31:381	False
+X.15	LOG-FV53	FV	403	42. Functional verification (NOT_EXECUTED)	Pause: correct target	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.15:LOG-FV53:403	False
+X.15	LOG-FV54	FV	404	42. Functional verification (NOT_EXECUTED)	Cancel: distinguish request/outcome	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.15:LOG-FV54:404	False
+X.15	LOG-FV93	FV	443	42. Functional verification (NOT_EXECUTED)	Manual pause recovery: no auto-resume	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.15:LOG-FV93:443	False
+X.15	LOG-TU09	TU	457	43. Technical unknowns (UNRESOLVED)	Logging Timestamp Representation	UM13;UM16	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.15:LOG-TU09:457	False
+X.15	LOG-TU44	TU	492	43. Technical unknowns (UNRESOLVED)	Diagnostic Presentation Usability	UM13;UM16	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.15:LOG-TU44:492	False
+X.16	RES-AD50	AD	178	42. Architecture decisions (APPROVED)	Progressive UI Update Optimization	UM13;UM20	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.16:RES-AD50:178	False
+X.16	RES-AD51	AD	179	42. Architecture decisions (APPROVED)	Hidden Presentation Work Elimination	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.16:RES-AD51:179	False
+X.16	RES-POL39	Policy	240	43. Policies (APPROVED)	UI Update Policy	UM13;UM20	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.16:RES-POL39:240	False
+X.16	RES-R059	Rule	321	44. Mandatory rules (APPROVED)	Do not assume native pause	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.16:RES-R059:321	False
+X.16	RES-R100	Rule	362	44. Mandatory rules (APPROVED)	No unnecessary full UI reload	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.16:RES-R100:362	False
+X.16	RES-R108	Rule	370	44. Mandatory rules (APPROVED)	No automatic resume of manual pause	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.16:RES-R108:370	False
+X.16	RES-R109	Rule	371	44. Mandatory rules (APPROVED)	No automatic resume of cancelled workflow	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.16:RES-R109:371	False
+X.16	RES-FV57	FV	442	45. Functional verification requirements (NOT_EXECUTED)	Unsupported pause: no assumption	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.16:RES-FV57:442	False
+X.16	RES-FV68	FV	453	45. Functional verification requirements (NOT_EXECUTED)	Cancel during backoff: no improper delay	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.16:RES-FV68:453	False
+X.16	RES-FV91	FV	476	45. Functional verification requirements (NOT_EXECUTED)	Recovery manual pause: no resume	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.16:RES-FV91:476	False
+X.16	RES-FV92	FV	477	45. Functional verification requirements (NOT_EXECUTED)	Recovery cancellation: no resume	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.16:RES-FV92:477	False
+X.16	RES-TU43	TU	539	46. Technical unknowns (UNRESOLVED)	UI Update Interval Calibration	UM13;UM20	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.16:RES-TU43:539	False
+X.16	RES-TU44	TU	540	46. Technical unknowns (UNRESOLVED)	UI Rendering Overhead	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.16:RES-TU44:540	False
+X.17	SEC-R032	Rule	242	40. Mandatory rules (APPROVED)	UI selection does not change binding.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.17:SEC-R032:242	False
+X.17	SEC-FV02	FV	315	41. Functional verification (NOT_EXECUTED)	Agent claims approval -> check authority record.	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.17:SEC-FV02:315	False
+X.17	SEC-FV18	FV	331	41. Functional verification (NOT_EXECUTED)	UI switch -> binding unchanged.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.17:SEC-FV18:331	False
+X.17	SEC-FV49	FV	362	41. Functional verification (NOT_EXECUTED)	External approval claim -> reject authority.	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.17:SEC-FV49:362	False
+X.17	SEC-TU06	TU	398	42. Technical unknowns (UNRESOLVED)	Approval semantics.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.17:SEC-TU06:398	False
+X.18	REC-AD46	AD	176	42. Architecture decisions (APPROVED)	Human-assisted recovery	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.18:REC-AD46:176	False
+X.18	REC-POL34	Policy	220	43. Policies (APPROVED)	Human assistance	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.18:REC-POL34:220	False
+X.18	REC-POL35	Policy	221	43. Policies (APPROVED)	Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.18:REC-POL35:221	True
+X.18	REC-R011	Rule	240	44. Mandatory rules (APPROVED)	Restore differs from resume	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.18:REC-R011:240	False
+X.18	REC-R033	Rule	262	44. Mandatory rules (APPROVED)	Restart does not mean operation resumed	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.18:REC-R033:262	False
+X.18	REC-R086	Rule	315	44. Mandatory rules (APPROVED)	Preserve manual pause	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.18:REC-R086:315	True
+X.18	REC-R087	Rule	316	44. Mandatory rules (APPROVED)	No auto-resume cancelled workflow	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.18:REC-R087:316	False
+X.18	REC-R097	Rule	326	44. Mandatory rules (APPROVED)	Human intervention only when needed	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.18:REC-R097:326	False
+X.18	REC-FV57	FV	395	45. Functional verification (NOT_EXECUTED)	Pause before restart: remains paused	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.18:REC-FV57:395	False
+X.18	REC-FV58	FV	396	45. Functional verification (NOT_EXECUTED)	Cancel before restart: no auto-resume	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.18:REC-FV58:396	False
+X.18	REC-FV59	FV	397	45. Functional verification (NOT_EXECUTED)	Unconfirmed cancel: reconcile	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.18:REC-FV59:397	False
+X.18	REC-FV68	FV	406	45. Functional verification (NOT_EXECUTED)	User resume with unknown execution: no ownership bypass	UM03;UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.18:REC-FV68:406	False
+X.18	REC-FV80	FV	418	45. Functional verification (NOT_EXECUTED)	UI reconnect: no execution recovery claim	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.18:REC-FV80:418	False
+X.19	PKG-R080	Rule	301	42. Mandatory rules (APPROVED)	Preserve manual pause/cancel.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.19:PKG-R080:301	False
+X.19	PKG-FV03	FV	332	43. Functional verification (NOT_EXECUTED)	No development server: UI available.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.19:PKG-FV03:332	False
+X.19	PKG-FV55	FV	384	43. Functional verification (NOT_EXECUTED)	Manual pause: remain paused.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.19:PKG-FV55:384	False
+X.20	REU-R054	Rule	264	41. Mandatory rules	Preserve manual pause/cancel	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.20:REU-R054:264	True
+X.20	REU-R072	Rule	282	41. Mandatory rules	Reconnect is not session resume	UM07;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.20:REU-R072:282	False
+X.20	REU-R073	Rule	283	41. Mandatory rules	Reconnect is not workflow resume	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.20:REU-R073:283	False
+X.20	REU-R077	Rule	287	41. Mandatory rules	No unconditional auto-approval reuse	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.20:REU-R077:287	False
+X.20	REU-FV02	FV	315	42. Functional verification requirements	UI candidate: excluded	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.20:REU-FV02:315	False
+X.20	REU-FV35	FV	348	42. Functional verification requirements	Manual pause: no auto resume	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.20:REU-FV35:348	False
+X.21	VER-AD30	AD	208	44. Architecture decisions — APPROVED	Human control	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.21:VER-AD30:208	True
+X.21	VER-POL24	Policy	259	45. Policies — APPROVED	Human control	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.21:VER-POL24:259	True
+X.21	VER-R045	Rule	327	46. Mandatory rules	Verify research approval boundary	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.21:VER-R045:327	False
+X.21	VER-R071	Rule	353	46. Mandatory rules	Verify pause persistence	UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.21:VER-R071:353	False
+X.21	VER-R072	Rule	354	46. Mandatory rules	Verify cancellation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.21:VER-R072:354	True
+X.21	VER-R088	Rule	370	46. Mandatory rules	UI not sole proof	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.21:VER-R088:370	False
+X.21	VER-R102	Rule	384	46. Mandatory rules	User approval not technical evidence	UM11;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.21:VER-R102:384	False
+X.21	VER-FV25	FV	426	47. Functional verification — NOT_EXECUTED	Pure UI change: avoid unnecessary native calls	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.21:VER-FV25:426	False
+X.21	VER-FV33	FV	434	47. Functional verification — NOT_EXECUTED	Research approval only: block implementation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.21:VER-FV33:434	False
+X.21	VER-FV50	FV	451	47. Functional verification — NOT_EXECUTED	Pause before restart: preserved	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.21:VER-FV50:451	False
+X.21	VER-TU08	TU	502	48. Technical unknowns — UNRESOLVED	Codex test interface	UM13;UM19	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.21:VER-TU08:502	False
+X.21	VER-TU09	TU	503	48. Technical unknowns — UNRESOLVED	AGY test interface	UM13;UM19	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.21:VER-TU09:503	False
+X.21	VER-TU25	TU	519	48. Technical unknowns — UNRESOLVED	UI tooling	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.21:VER-TU25:519	False
+X.22	UG01	Supplementary	29	8. Minimum unified architecture	Presentation and human interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UG01:29	False
+X.22	UM13	Supplementary	71	16. Duplicate mechanism consolidation	Human control coordination	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UM13:71	False
+X.22	TUG09	Supplementary	153	38. Technical unknown grouping	Desktop UI framework	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:TUG09:153	True
+X.22	UNI-AD30	AD	205	41. Approved architecture decisions	Unified Human Control	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-AD30:205	False
+X.22	UNI-POL23	Policy	252	42. Policy catalog	Human Control	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-POL23:252	True
+X.22	UNI-R025	Rule	296	43. Mandatory rules	Research approval does not grant implementation authorization	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-R025:296	False
+X.22	UNI-R030	Rule	301	43. Mandatory rules	UI does not own governance state	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-R030:301	False
+X.22	UNI-R075	Rule	346	43. Mandatory rules	UI state remains derived	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-R075:346	False
+X.22	UNI-R082	Rule	353	43. Mandatory rules	Preserve manual pause	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-R082:353	True
+X.22	UNI-R083	Rule	354	43. Mandatory rules	Cancel request does not prove termination	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-R083:354	False
+X.22	UNI-R084	Rule	355	43. Mandatory rules	Resume requires valid eligibility	UM02;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-R084:355	False
+X.22	UNI-FV13	FV	410	44. Functional verification — all NOT_EXECUTED	Research approval only → no implementation dispatch	UM02;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-FV13:410	False
+X.22	UNI-FV15	FV	412	44. Functional verification — all NOT_EXECUTED	Unauthorized UI action → block	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-FV15:412	False
+X.22	UNI-FV37	FV	434	44. Functional verification — all NOT_EXECUTED	Stale UI → resync	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-FV37:434	False
+X.22	UNI-FV43	FV	440	44. Functional verification — all NOT_EXECUTED	Pause and restart → preserve pause	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-FV43:440	False
+X.22	UNI-FV44	FV	441	44. Functional verification — all NOT_EXECUTED	Reconnect after pause → no auto-resume	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-FV44:441	False
+X.22	UNI-FV45	FV	442	44. Functional verification — all NOT_EXECUTED	Cancel acknowledged → reconcile actual state	UM08;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-FV45:442	False
+X.22	UNI-TU07	TU	472	45. Technical unknowns — all UNRESOLVED	Desktop UI Framework	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-TU07:472	True
+X.22	UNI-TU12	TU	477	45. Technical unknowns — all UNRESOLVED	Unified Identity Representation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-TU12:477	False
+X.22	UNI-TU13	TU	478	45. Technical unknowns — all UNRESOLVED	Unified Governance Evaluation Interface	UM01;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-TU13:478	False
+X.22	UNI-TU14	TU	479	45. Technical unknowns — all UNRESOLVED	Unified Eligibility Evaluation Interface	UM02;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-TU14:479	False
+X.22	UNI-TU16	TU	481	45. Technical unknowns — all UNRESOLVED	Durable Operation Representation	UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-TU16:481	False
+X.22	UNI-TU19	TU	484	45. Technical unknowns — all UNRESOLVED	Native Adapter Physical Interfaces	UM06;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-TU19:484	False
+X.22	UNI-TU23	TU	488	45. Technical unknowns — all UNRESOLVED	Unified Context Representation	UM09;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-TU23:488	False
+X.22	MUA07	Supplementary	531	47. Minimum implementation responsibility groups (not authorized milestones)	Desktop Interaction	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:MUA07:531	False
+X.22	EX02	Supplementary	538	48. Practical examples — illustrative, not executed	Five eligibility conditions from X.6/9/13/17/18 share evaluation; pause blocks despite other valid conditions.	UM02;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:EX02:538	False
+X.22	EX06	Supplementary	542	48. Practical examples — illustrative, not executed	Pause persists through restart; conditional reconnect, preserve ownership, no automatic resume.	UM03;UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:EX06:542	False
+X.22	EX11	Supplementary	547	48. Practical examples — illustrative, not executed	Manual update replaces binaries, preserves settings/database/budget/evidence/pause, reconstructs cache.	UM04;UM10;UM11;UM13;UM14;UM15;UM20	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:EX11:547	False
+X.22	EX13	Supplementary	549	48. Practical examples — illustrative, not executed	Hypothetical AGY termination unverifiable: limit capability, retain ownership or human intervention; no fabricated termination.	UM03;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:EX13:549	False
+X.22	UNI-G14	Supplementary	566	49. Architecture acceptance gates	User architecture approval — APPROVED	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.22:UNI-G14:566	False
+X.3-earlier	ALC-O02	Supplementary	41	Lifecycle objectives	Responsive Presentation	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3-earlier:ALC-O02:41	True
+X.3-earlier	ASP04	Supplementary	186	Startup phases	Governance & State Initialization — authority, active rules, permission state, budgets, ownership and restrictions; research approval is not activation	UM01;UM02;UM03;UM04;UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3-earlier:ASP04:186	False
+X.3-earlier	ASP05	Supplementary	188	Startup phases	Previous State Reconciliation — incomplete workflows, running assignments, unreleased writers, unconfirmed interruption, pending commit and manual pause/cancel; no blind replay	UM02;UM05;UM08;UM13;UM18;UM20	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3-earlier:ASP05:188	False
+X.3-earlier	CRD01	Supplementary	258	Capability readiness domains	Presentation Readiness	UM02;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3-earlier:CRD01:258	False
+X.3-earlier	SOC01	Supplementary	591	Shutdown operation categories	Read-only Query — finish or cancel appropriately	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3-earlier:SOC01:591	True
+X.3-earlier	SSR10	Supplementary	633	Shutdown safety rules	Preserve manual Pause/Cancel	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3-earlier:SSR10:633	True
+X.3-earlier	SRC12	Supplementary	687	Startup reconciliation checks	Manual Pause/Cancel	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3-earlier:SRC12:687	True
+X.3-earlier	LCB01	Supplementary	755	Lifecycle responsibility mapping	Presentation — display startup/shutdown	UM05;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3-earlier:LCB01:755	False
+X.3-earlier	ALC-R090	Rule	1101	Main mandatory rules	Do not automatically resume manually paused or cancelled work.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3-earlier:ALC-R090:1101	True
+X.3-earlier	ALC-FC074	FV	1315	Functional verification requirements — NOT_EXECUTED	Verify manual Pause/Cancel preservation.	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_EXECUTED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3-earlier:ALC-FC074:1315	False
+X.3-earlier	ALC-TU42	TU	1437	Technical unknowns — UNVERIFIED	Actual presentation availability latency	UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3-earlier:ALC-TU42:1437	True
+X.3-earlier	ALC-TU55	TU	1463	Technical unknowns — UNVERIFIED	Existing manual Pause/Cancel persistence	UM10;UM13	TEXT_CANDIDATE	REVIEW_REQUIRED	UNRESOLVED	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3-earlier:ALC-TU55:1463	True
+X.3-earlier	X3-D22	AD	1531	Approved architectural decisions	No blind replay, automatic rollback or unauthorized resume	UM01;UM08;UM13;UM18	TEXT_CANDIDATE	REVIEW_REQUIRED	NOT_APPLICABLE	RETAIN_ORIGINAL	NOT_ESTABLISHED	X.3-earlier:X3-D22:1531	True

@@ -1,0 +1,318 @@
+import { I18n, Theme, ProjectModel } from "../theme.slint";
+import { VectorIcon } from "icons.slint";
+
+component CompactQuotaRow inherits Rectangle {
+    in property <string> provider-name;
+    in property <string> pct-5h: "—";
+    in property <int> val-5h: -1;
+    in property <string> tone-5h: "gray";
+    in property <string> pill-5h: "";
+    in property <string> pct-wk: "—";
+    in property <int> val-wk: -1;
+    in property <string> tone-wk: "gray";
+    in property <string> pill-wk: "";
+    callback hover-changed(bool, string, length);
+
+    height: 29px;
+    background: transparent;
+
+    VerticalLayout {
+        spacing: 4px;
+
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: 4px;
+
+            Text {
+                text: root.provider-name;
+                font-size: 10.5px;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+
+            HorizontalLayout {
+                spacing: 4px;
+                horizontal-stretch: 0;
+
+                Text {
+                    text: root.pct-5h;
+                    font-size: 10.5px;
+                    font-weight: 700;
+                    color: root.tone-5h == "red" ? Theme.status-red
+                         : root.tone-5h == "amber" ? Theme.status-amber
+                         : root.val-5h >= 0 ? Theme.accent-blue
+                         : Theme.text-muted;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: "5h · " + root.pct-wk + (I18n.vi ? " Tuần" : " Wk");
+                    font-size: 10px;
+                    font-weight: 500;
+                    color: root.tone-wk == "red" ? Theme.status-red
+                         : root.tone-wk == "amber" ? Theme.status-amber
+                         : Theme.text-muted;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Clean horizontal bar for primary 5h window (`pc_01a` / `pc_03f`)
+        Rectangle {
+            height: 5px;
+            border-radius: 2.5px;
+            background: #e2e8f0;
+            clip: true;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                height: 100%;
+                border-radius: 2.5px;
+                width: root.val-5h >= 0 ? (parent.width * Math.clamp(root.val-5h, 3, 100) / 100.0) : 0px;
+                background: root.tone-5h == "red" ? Theme.status-red
+                          : root.tone-5h == "amber" ? Theme.status-amber-dot
+                          : Theme.accent-blue;
+            }
+        }
+    }
+
+    q-row-ta := TouchArea {
+        changed has-hover => {
+            root.hover-changed(self.has-hover, root.pill-5h != "" ? root.pill-5h : root.pill-wk, root.absolute-position.y);
+        }
+    }
+}
+
+export component NavSidebar inherits Rectangle {
+    in property <int> active-page: 0;
+    in property <bool> compact: false;
+    in property <[ProjectModel]> projects;
+    in property <int> total-pending-approvals: 0;
+    in property <bool> quota-refreshing: false;
+    in property <bool> quotas-popover-open: false;
+
+    in property <string> codex-5h-pct: "—";
+    in property <int> codex-5h-val: -1;
+    in property <string> codex-5h-arc: "";
+    in property <string> codex-5h-tone: "gray";
+    in property <string> codex-5h-pill: "";
+    in property <string> codex-wk-pct: "—";
+    in property <int> codex-wk-val: -1;
+    in property <string> codex-wk-arc: "";
+    in property <string> codex-wk-tone: "gray";
+    in property <string> codex-wk-pill: "";
+
+    in property <string> agy-5h-pct: "—";
+    in property <int> agy-5h-val: -1;
+    in property <string> agy-5h-arc: "";
+    in property <string> agy-5h-tone: "gray";
+    in property <string> agy-5h-pill: "";
+    in property <string> agy-wk-pct: "—";
+    in property <int> agy-wk-val: -1;
+    in property <string> agy-wk-arc: "";
+    in property <string> agy-wk-tone: "gray";
+    in property <string> agy-wk-pill: "";
+
+    callback navigate(int);
+    callback select-project-by-id(string);
+    callback open-add-project();
+    callback refresh-quotas();
+    callback toggle-quotas-popover();
+    callback quota-hover-changed(bool, string, length);
+
+    width: compact ? 64px : 204px;
+    background: Theme.bg-surface;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 6px;
+        height: 100%;
+
+        // Primary 4 Nav Pages (Clean icons + labels; NO badge on Đặc vụ per PC-A03!)
+        for item in [
+            { idx: 0, icon: "interaction", label: I18n.vi ? "Tương tác" : "Interaction" },
+            { idx: 1, icon: "workflows", label: I18n.vi ? "Quy trình" : "Workflows" },
+            { idx: 2, icon: "agents", label: I18n.vi ? "Đặc vụ" : "Agents" },
+            { idx: 3, icon: "artifacts", label: I18n.vi ? "Thành phẩm" : "Artifacts" },
+        ]: Rectangle {
+            height: 36px;
+            vertical-stretch: 0;
+            border-radius: 8px;
+            background: item.idx == root.active-page ? Theme.accent-blue-soft
+                      : nav-ta.has-hover ? Theme.bg-hover : transparent;
+            border-width: item.idx == root.active-page ? 1px : 0px;
+            border-color: Theme.accent-blue-border;
+
+            HorizontalLayout {
+                padding-left: root.compact ? 0px : 11px;
+                padding-right: root.compact ? 0px : 10px;
+                spacing: 10px;
+                alignment: root.compact ? center : start;
+
+                VectorIcon {
+                    kind: item.icon;
+                    icon-size: 16px;
+                    stroke-color: item.idx == root.active-page ? Theme.accent-blue : Theme.text-secondary;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                if !root.compact: Text {
+                    text: item.label;
+                    font-size: 12.5px;
+                    font-weight: item.idx == root.active-page ? 700 : 500;
+                    color: item.idx == root.active-page ? Theme.accent-blue : Theme.text-primary;
+                    vertical-alignment: center;
+                }
+            }
+
+            nav-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.navigate(item.idx); }
+            }
+        }
+
+        // Clean whitespace spacer absorbs all remaining vertical height
+        Rectangle {
+            vertical-stretch: 1;
+            min-height: 0px;
+            background: transparent;
+        }
+
+        // Clickable Compact Hạn mức AI card opening Popover `PC-03F` (locked height, zero stretch!)
+        if !root.compact: Rectangle {
+            vertical-stretch: 0;
+            height: quota-vbox.preferred-height;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: root.quotas-popover-open ? Theme.accent-blue : Theme.border-subtle;
+            background: root.quotas-popover-open ? Theme.accent-blue-soft
+                      : quota-card-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle;
+
+            quota-card-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.toggle-quotas-popover(); }
+            }
+
+            quota-vbox := VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 4px;
+
+                        Text {
+                            text: I18n.vi ? "Hạn mức AI" : "AI Quotas";
+                            font-size: 11px;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+
+                        VectorIcon {
+                            kind: "chevron-right";
+                            icon-size: 11px;
+                            stroke-color: Theme.text-muted;
+                            y: (parent.height - self.height) / 2;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 20px;
+                        height: 20px;
+                        border-radius: 5px;
+                        background: q-ref-ta.has-hover ? Theme.bg-surface : transparent;
+
+                        VectorIcon {
+                            kind: "refresh";
+                            icon-size: 11px;
+                            stroke-color: root.quota-refreshing ? Theme.accent-blue : Theme.text-muted;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        q-ref-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.refresh-quotas(); }
+                        }
+                    }
+                }
+
+                CompactQuotaRow {
+                    provider-name: "Codex";
+                    pct-5h: root.codex-5h-pct;
+                    val-5h: root.codex-5h-val;
+                    tone-5h: root.codex-5h-tone;
+                    pill-5h: root.codex-5h-pill;
+                    pct-wk: root.codex-wk-pct;
+                    val-wk: root.codex-wk-val;
+                    tone-wk: root.codex-wk-tone;
+                    pill-wk: root.codex-wk-pill;
+                    hover-changed(h, t, y) => { root.quota-hover-changed(h, t, y); }
+                }
+
+                CompactQuotaRow {
+                    provider-name: "AGY";
+                    pct-5h: root.agy-5h-pct;
+                    val-5h: root.agy-5h-val;
+                    tone-5h: root.agy-5h-tone;
+                    pill-5h: root.agy-5h-pill;
+                    pct-wk: root.agy-wk-pct;
+                    val-wk: root.agy-wk-val;
+                    tone-wk: root.agy-wk-tone;
+                    pill-wk: root.agy-wk-pill;
+                    hover-changed(h, t, y) => { root.quota-hover-changed(h, t, y); }
+                }
+            }
+        }
+
+        // Bottom Settings button
+        Rectangle {
+            height: 36px;
+            border-radius: 8px;
+            background: root.active-page == 4 ? Theme.accent-blue-soft
+                      : set-ta.has-hover ? Theme.bg-hover : transparent;
+            border-width: root.active-page == 4 ? 1px : 0px;
+            border-color: Theme.accent-blue-border;
+
+            HorizontalLayout {
+                padding-left: root.compact ? 0px : 11px;
+                padding-right: root.compact ? 0px : 10px;
+                spacing: 10px;
+                alignment: root.compact ? center : start;
+
+                VectorIcon {
+                    kind: "settings";
+                    icon-size: 16px;
+                    stroke-color: root.active-page == 4 ? Theme.accent-blue : Theme.text-secondary;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                if !root.compact: Text {
+                    text: I18n.vi ? "Cài đặt" : "Settings";
+                    font-size: 12.5px;
+                    font-weight: root.active-page == 4 ? 700 : 500;
+                    color: root.active-page == 4 ? Theme.accent-blue : Theme.text-primary;
+                    vertical-alignment: center;
+                }
+            }
+
+            set-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.navigate(4); }
+            }
+        }
+    }
+
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        height: 100%;
+        background: Theme.border-subtle;
+    }
+}

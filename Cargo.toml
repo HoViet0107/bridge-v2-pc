@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "bridge-v2"
+version = "0.1.0"
+edition = "2021"
+description = "Bridge V2 — Native Rust & Slint Codex/Antigravity Coordinator"
+
+[dependencies]
+arboard = { version = "3.7", default-features = false }
+chrono = { version = "0.4", features = ["serde"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+slint = "1.19.1"
+tokio = { version = "1.43", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "macros"] }
+uuid = { version = "1.12", features = ["v4"] }
+
+[build-dependencies]
+slint-build = "1.19.1"

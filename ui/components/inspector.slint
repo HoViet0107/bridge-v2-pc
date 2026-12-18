@@ -1,0 +1,2210 @@
+import { ScrollView } from "std-widgets.slint";
+import {
+    I18n,
+    Theme,
+    AgentSlotModel,
+    ArtifactModel,
+    MdBlockModel,
+    BudgetModel,
+    PendingActionModel,
+    ScopeExpansionUiModel,
+    ScopePathItemModel,
+    WorkflowNodeModel,
+} from "../theme.slint";
+import { VectorIcon } from "icons.slint";
+import { KvRow, LightActionButton, PillBadge } from "common.slint";
+import { MarkdownMessageView } from "markdown_view.slint";
+
+/// Unified Light-Theme Right Inspector (`01 - interaction.png`, `02 - workflows.png`, `04-artifacts.png`):
+/// - Page 0 (`Interaction`): 1. Workflow Progress, 2. Agents (5 Slots) with Write Ownership badge, 3. Shared Budgets, 4. Pending Actions (with Approve / Review!).
+/// - Page 1 (`Workflows`):
+///     - When no node is selected (`!has-selected-node`): centered `"Select a node"` prompt (`02 - workflows.png`) + Shared Budgets summary.
+///     - When a node is selected (`has-selected-node`): full step details (Assigned Agent, Target Files, Readiness, Objective/Logs, Task Acceptance, Shared Budgets).
+/// - Page 3 (`Artifacts`): Selected Artifact metadata (`Author`, `Task`, `Validity`, `Location`), actions (`Open in Interaction`, `Copy Content`), and scrollable preview (`04-artifacts.png`).
+export component InspectorPanel inherits Rectangle {
+    in property <bool> collapsed: false;
+    in property <bool> compact: false;
+    in property <int> active-page: 0;
+
+    in property <[AgentSlotModel]> agent-slots;
+    in property <[BudgetModel]> shared-budgets;
+
+    // Workflow Progress + Selected Step + Acceptance Checklist
+    in property <bool> has-active-task: false;
+    in property <string> active-workflow-title: "No Active Workflow";
+    in property <int> workflow-completed-steps: 0;
+    in property <int> workflow-total-steps: 4;
+    in property <bool> has-selected-node: false;
+    in property <WorkflowNodeModel> selected-node;
+    in property <string> selected-step-heading: "Selected Step";
+    in property <string> selected-step-agent: "None";
+    in property <string> selected-step-targets: "—";
+    in property <string> readiness-summary: "Ready to check";
+    in property <string> readiness-tone: "gray";
+    in property <string> readiness-blocker: "";
+    in property <bool> can-retry-selected-step: false;
+    in property <bool> codex-connected-for-mediation: false;
+    in property <bool> can-accept-existing-targets: false;
+    in property <bool> can-fast-accept-verified: false;
+    in property <bool> fast-accept-has-unpassed-cases: false;
+    in property <string> fast-accept-warning-note: "";
+    in property <bool> needs-reassessment: false;
+    in property <string> reassessment-budget-label: "0/2";
+    in property <bool> task-tech-accepted: false;
+    in property <bool> task-user-accepted: false;
+    in property <bool> can-vcp-local-commit: false;
+    in property <string> vcp-commit-summary: "";
+    in property <bool> action-busy: false;
+    in property <ScopeExpansionUiModel> scope-expansion;
+    in property <[ScopePathItemModel]> scope-current-items;
+    in property <string> scope-flowcard-error: "";
+    in property <bool> can-request-manual-scope: false;
+
+    // Interaction Runtime Orchestration & Pending Actions (`01 - interaction.png`)
+    in property <string> orch-control-label: "READY";
+    in property <string> orch-control-tone: "green";
+    in property <string> write-holder-slot-id: "";
+    in property <[PendingActionModel]> pending-actions;
+
+    // Artifacts Right Inspector (`PC-03D/E` 440px Split-Pane Reader)
+    in property <bool> has-selected-artifact: false;
+    in property <ArtifactModel> selected-artifact;
+    in property <[MdBlockModel]> selected-artifact-blocks;
+    in property <string> copied-feedback: "";
+
+    callback toggle-collapse();
+    callback select-agent-slot(int);
+    callback act-on-pending-action(string, string);
+    callback preserve-verified-code-vcp();
+    callback open-artifact-in-interaction(int);
+    callback copy-artifact-content(string);
+    callback request-translate(string, string);
+    callback retry-selected-step();
+    callback resolve-selected-via-codex();
+    callback user-grant-and-rerun-selected();
+    callback accept-existing-and-verify-selected();
+    callback fast-accept-verified();
+    callback reassess-active-task();
+    callback open-scope-expansion-modal();
+    callback run-repair-after-scope();
+    callback open-manual-scope-modal();
+
+    property <bool> show-step-prompt: false;
+    property <bool> show-full-report: false;
+    property <bool> show-fix-proposal: false;
+    property <bool> show-tech-details: false;
+    property <bool> show-all-scope-files: false;
+
+    width: collapsed ? 40px : (active-page == 3 ? 440px : (compact ? 268px : 300px));
+    horizontal-stretch: 0;
+    vertical-stretch: 1;
+    background: Theme.bg-surface;
+
+    HorizontalLayout {
+        width: 100%;
+        height: 100%;
+
+        Rectangle { width: 1px; background: Theme.border-subtle; }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+
+            // Header bar (`01 - interaction.png`, `02 - workflows.png`, `04-artifacts.png`)
+            Rectangle {
+                height: 44px;
+                background: Theme.bg-surface;
+
+                HorizontalLayout {
+                    padding-left: collapsed ? 6px : 14px;
+                    padding-right: collapsed ? 6px : 10px;
+                    alignment: collapsed ? center : space-between;
+
+                    if !collapsed: HorizontalLayout {
+                        spacing: 7px;
+                        VectorIcon {
+                            kind: "info";
+                            icon-size: 14px;
+                            stroke-color: Theme.text-secondary;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Text {
+                            text: I18n.vi ? "Bảng thông tin" : "Inspector";
+                            font-size: 13.5px;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: tog-ta.has-hover ? Theme.border-subtle : transparent;
+                        background: tog-ta.has-hover ? Theme.bg-hover : transparent;
+
+                        VectorIcon {
+                            kind: collapsed ? "chevrons-left" : "chevrons-right";
+                            icon-size: 14px;
+                            stroke-color: Theme.text-secondary;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        tog-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.toggle-collapse(); }
+                        }
+                    }
+                }
+
+                if !collapsed: Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.border-subtle; }
+            }
+
+            if collapsed: Rectangle { vertical-stretch: 1; }
+
+            if !collapsed: sv := ScrollView {
+                vertical-stretch: 1;
+                min-height: 0px;
+                preferred-height: 0px;
+                content-width: sv.visible-width;
+
+                VerticalLayout {
+                    width: sv.visible-width - 8px;
+                    padding: 14px;
+                    spacing: 15px;
+                    alignment: start;
+
+                    // =====================================================
+                    // PAGE 0: INTERACTION INSPECTOR (`01 - interaction.png`)
+                    // =====================================================
+                    if root.active-page == 0: VerticalLayout {
+                        spacing: 14px;
+                        alignment: start;
+
+                        // 1. Workflow Progress (`01 - interaction.png`)
+                        VerticalLayout {
+                            spacing: 7px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    VectorIcon {
+                                        kind: "workflows";
+                                        icon-size: 14px;
+                                        stroke-color: Theme.text-primary;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                    Text {
+                                        text: I18n.vi ? "Tiến độ quy trình" : "Workflow Progress";
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                PillBadge {
+                                    text: root.orch-control-label;
+                                    tone: root.orch-control-tone;
+                                    show-dot: true;
+                                }
+                            }
+
+                            Text {
+                                text: root.has-active-task
+                                    ? root.active-workflow-title
+                                    : (I18n.vi ? "Chưa có quy trình — hãy trao đổi với Codex để lập kế hoạch" : "No active workflow — chat with Codex to plan work");
+                                font-size: 12px;
+                                font-weight: root.has-active-task ? 600 : 400;
+                                color: root.has-active-task ? Theme.text-primary : Theme.text-muted;
+                                wrap: word-wrap;
+                            }
+
+                            if root.has-active-task: HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 6px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 3px;
+                                    background: Theme.bg-muted;
+                                    Rectangle {
+                                        x: 0px; y: 0px; height: 100%;
+                                        width: parent.width * (root.workflow-total-steps > 0 ? Math.min(1.0, root.workflow-completed-steps / root.workflow-total-steps) : 0);
+                                        border-radius: 3px;
+                                        background: (root.task-user-accepted && root.workflow-completed-steps >= root.workflow-total-steps && root.workflow-total-steps > 0)
+                                            ? Theme.status-green
+                                            : Theme.accent-blue;
+                                    }
+                                }
+                                Text {
+                                    text: root.workflow-completed-steps + " / " + root.workflow-total-steps + (I18n.vi ? " bước" : " steps");
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: Theme.text-secondary;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                        // 2. Agents (6 Slots) (`01 - interaction.png`)
+                        VerticalLayout {
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                VectorIcon { kind: "agents"; icon-size: 14px; stroke-color: Theme.text-primary; y: (parent.height - self.height) / 2; }
+                                Text { text: I18n.vi ? "Đặc vụ (6 Slot)" : "Agents (6 Slots)"; font-size: 13px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
+                            }
+
+                            for s[idx] in root.agent-slots: Rectangle {
+                                property <bool> holds-write: root.write-holder-slot-id != "" && root.write-holder-slot-id == s.id;
+                                border-radius: 9px;
+                                border-width: 1px;
+                                border-color: holds-write ? Theme.accent-blue-border : Theme.border-subtle;
+                                background: holds-write ? Theme.accent-blue-soft : (sl-ta.has-hover ? Theme.bg-hover : Theme.bg-surface);
+
+                                HorizontalLayout {
+                                    padding-left: 9px;
+                                    padding-right: 9px;
+                                    padding-top: 7px;
+                                    padding-bottom: 7px;
+                                    spacing: 8px;
+
+                                    Rectangle {
+                                        width: 26px;
+                                        height: 26px;
+                                        y: 2px;
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+                                        background: Theme.bg-subtle;
+                                        VectorIcon {
+                                            kind: s.id;
+                                            icon-size: 13px;
+                                            stroke-color: s.id == "codex" ? Theme.text-primary : Theme.accent-blue;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 2px;
+
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            spacing: 6px;
+
+                                            Text {
+                                                text: s.name;
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                color: Theme.text-primary;
+                                                overflow: elide;
+                                            }
+
+                                            HorizontalLayout {
+                                                spacing: 4px;
+                                                Rectangle {
+                                                    width: 7px; height: 7px; border-radius: 3.5px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    background: s.is-busy ? Theme.accent-blue
+                                                              : s.connection-tone == "green" ? Theme.status-green-dot
+                                                              : s.connection-tone == "amber" ? Theme.status-amber-dot
+                                                              : s.connection-tone == "red" ? Theme.status-red
+                                                              : Theme.status-gray-dot;
+                                                }
+                                                Text {
+                                                    text: s.is-busy ? (I18n.vi ? "Đang chạy" : "Working")
+                                                        : s.is-connected ? (I18n.vi ? "Trực tuyến" : "Online")
+                                                        : s.quota-exhausted ? "Quota"
+                                                        : (I18n.vi ? "Nhàn rỗi" : "Idle");
+                                                    font-size: 10.5px;
+                                                    font-weight: 600;
+                                                    color: s.is-busy ? Theme.accent-blue
+                                                         : s.is-connected ? Theme.status-green
+                                                         : s.quota-exhausted ? Theme.status-red
+                                                         : Theme.text-muted;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: s.current-assignment != "" ? s.current-assignment : s.short-role;
+                                            font-size: 10.5px;
+                                            color: Theme.text-secondary;
+                                            overflow: elide;
+                                        }
+
+                                        if holds-write: HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 4px;
+                                            VectorIcon { kind: "lock"; icon-size: 10px; stroke-color: Theme.accent-blue; y: (parent.height - self.height) / 2; }
+                                            Text {
+                                                text: I18n.vi ? "Quyền ghi mã nguồn: Đang giữ" : "Write Ownership: Held";
+                                                font-size: 10.5px;
+                                                font-weight: 600;
+                                                color: Theme.accent-blue;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                sl-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select-agent-slot(idx); }
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                        // 3. Shared Budgets (`5 / 5 / 3 / 3 / 2`)
+                        VerticalLayout {
+                            spacing: 7px;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                VectorIcon { kind: "artifacts"; icon-size: 14px; stroke-color: Theme.text-primary; y: (parent.height - self.height) / 2; }
+                                Text { text: I18n.vi ? "Ngân sách dùng chung" : "Shared Budgets"; font-size: 13px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
+                            }
+
+                            for b in root.shared-budgets: VerticalLayout {
+                                spacing: 3px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: b.label; font-size: 11px; color: Theme.text-secondary; }
+                                    Text { text: b.used + " / " + b.limit; font-size: 11px; font-weight: 600; color: Theme.text-primary; }
+                                }
+                                Rectangle {
+                                    height: 4px;
+                                    border-radius: 2px;
+                                    background: Theme.bg-muted;
+                                    Rectangle {
+                                        x: 0px; y: 0px; height: 100%;
+                                        width: parent.width * (b.limit > 0 ? Math.min(1.0, b.used / b.limit) : 0);
+                                        border-radius: 2px;
+                                        background: b.used >= b.limit ? Theme.status-red : Theme.accent-blue;
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                        // 4. Pending Actions (`01 - interaction.png`)
+                        VerticalLayout {
+                            spacing: 7px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    VectorIcon { kind: "clock"; icon-size: 14px; stroke-color: Theme.text-primary; y: (parent.height - self.height) / 2; }
+                                    Text { text: I18n.vi ? "Chờ xử lý" : "Pending Actions"; font-size: 13px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
+                                }
+                                PillBadge {
+                                    text: root.pending-actions.length;
+                                    tone: root.pending-actions.length > 0 ? "amber" : "gray";
+                                }
+                            }
+
+                            if root.pending-actions.length == 0: Text {
+                                text: I18n.vi ? "Không có yêu cầu xác nhận hay cấp quyền ghi nào." : "No pending confirmations or write approvals.";
+                                font-size: 11.5px;
+                                color: Theme.text-muted;
+                            }
+
+                            for act in root.pending-actions: Rectangle {
+                                border-radius: 9px;
+                                border-width: 1px;
+                                border-color: Theme.status-amber-border;
+                                background: Theme.status-amber-bg;
+
+                                VerticalLayout {
+                                    padding: 9px;
+                                    spacing: 6px;
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        VectorIcon { kind: "alert"; icon-size: 13px; stroke-color: Theme.status-amber; y: 2px; }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 2px;
+                                            Text {
+                                                text: act.title;
+                                                font-size: 11.5px;
+                                                font-weight: 700;
+                                                color: #92400e;
+                                                wrap: word-wrap;
+                                            }
+                                            Text {
+                                                text: act.subtitle;
+                                                font-size: 11px;
+                                                color: Theme.text-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        alignment: end;
+                                        spacing: 6px;
+                                        if act.kind == "approval": LightActionButton {
+                                            text: I18n.vi ? "Phê duyệt" : "Approve";
+                                            primary: true;
+                                            enabled: !root.action-busy;
+                                            clicked => { root.act-on-pending-action(act.kind, act.action-id); }
+                                        }
+                                        LightActionButton {
+                                            text: act.cta-label;
+                                            enabled: !root.action-busy;
+                                            clicked => { root.act-on-pending-action("review-" + act.kind, act.action-id); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // =====================================================
+                    // PAGE 1: WORKFLOWS INSPECTOR (`02 - workflows.png`)
+                    // =====================================================
+                    if root.active-page == 1: VerticalLayout {
+                        spacing: 16px;
+                        alignment: start;
+
+                        // Empty node selection prompt matching `02 - workflows.png`!
+                        if !root.has-selected-node: Rectangle {
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            background: Theme.bg-subtle;
+
+                            VerticalLayout {
+                                padding-top: 28px;
+                                padding-bottom: 28px;
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                spacing: 10px;
+                                alignment: center;
+
+                                Rectangle {
+                                    width: 46px;
+                                    height: 46px;
+                                    x: (parent.width - self.width) / 2;
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border-strong;
+                                    background: Theme.bg-surface;
+                                    VectorIcon {
+                                        kind: "select-node";
+                                        icon-size: 24px;
+                                        stroke-color: Theme.text-muted;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                }
+
+                                Text {
+                                    text: I18n.vi ? "Chọn một bước trên sơ đồ" : "Select a node";
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    horizontal-alignment: center;
+                                }
+
+                                Text {
+                                    text: I18n.vi
+                                        ? "Nhấn vào một ô trên sơ đồ quy trình để xem chi tiết đặc vụ, điều phối thích ứng và nhật ký thực thi."
+                                        : "Click on a node in the workflow to view its details, progress, and execution logs.";
+                                    font-size: 11.5px;
+                                    color: Theme.text-muted;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Selected Step / Turn Details (`Bridge V2_ Quy trình đối chiếu - window.png`)
+                        if root.has-selected-node: VerticalLayout {
+                            spacing: 11px;
+
+                            // 1. Header: Status Pill above Full-Width Wrapped Heading (never crushes heading!)
+                            VerticalLayout {
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    alignment: start;
+                                    Rectangle {
+                                        height: 22px;
+                                        PillBadge {
+                                            text: root.selected-node.status-label;
+                                            tone: root.selected-node.status-tone;
+                                            show-dot: true;
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: root.selected-step-heading;
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            // 1A. Mandatory Reassessment Gate Card (visible above Scope Expansion so never hidden!)
+                            if root.needs-reassessment: Rectangle {
+                                border-radius: 10px;
+                                border-width: 1.5px;
+                                border-color: #f59e0b;
+                                background: #fffbeb;
+                                VerticalLayout {
+                                    padding: 11px;
+                                    spacing: 8px;
+
+                                    HorizontalLayout {
+                                        spacing: 7px;
+                                        VectorIcon {
+                                            kind: "alert";
+                                            icon-size: 14px;
+                                            stroke-color: #b45309;
+                                            y: 2px;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: I18n.vi
+                                                ? ("Cần Tái đánh giá (Hạn mức " + root.reassessment-budget-label + ")")
+                                                : ("Reassessment Required (Budget " + root.reassessment-budget-label + ")");
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: #92400e;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: I18n.vi
+                                            ? "Task đã chạm ngưỡng lặp sửa đổi liên tiếp. Xác nhận Tái đánh giá trước khi bấm Chạy bước sửa."
+                                            : "Task hit consecutive revision threshold. Confirm Reassessment before running the repair step.";
+                                        font-size: 11px;
+                                        color: #78350f;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Rectangle {
+                                        height: max(34px, ins-ra-lay.preferred-height);
+                                        border-radius: 8px;
+                                        background: root.action-busy ? #94a3b8 : (ins-ra-ta.has-hover ? #b45309 : #d97706);
+                                        opacity: root.action-busy ? 0.65 : 1.0;
+                                        ins-ra-lay := HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            padding-top: 6px;
+                                            padding-bottom: 6px;
+                                            spacing: 6px;
+                                            alignment: center;
+                                            VectorIcon { kind: "refresh"; icon-size: 12px; stroke-color: #ffffff; y: (parent.height - self.height) / 2; }
+                                            Text {
+                                                text: root.action-busy
+                                                    ? (I18n.vi ? "Đang tái đánh giá..." : "Reassessing...")
+                                                    : (I18n.vi
+                                                        ? ("Ghi nhận tái đánh giá (" + root.reassessment-budget-label + ")")
+                                                        : ("Record Reassessment (" + root.reassessment-budget-label + ")"));
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                color: #ffffff;
+                                                wrap: word-wrap;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        ins-ra-ta := TouchArea {
+                                            enabled: !root.action-busy;
+                                            mouse-cursor: !root.action-busy ? pointer : default;
+                                            clicked => { root.reassess-active-task(); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 1B. Flowcard Scope Expansion Card (3-State UX: 1. Xem lỗi -> 2. Duyệt tệp có sẵn -> 3. Chạy bước sửa)
+                            if root.scope-expansion.has-value && (root.scope-expansion.status == "pending" || root.scope-expansion.status == "suggested"): Rectangle {
+                                border-radius: 11px;
+                                border-width: 1.5px;
+                                border-color: #fcd34d;
+                                background: #ffffff;
+                                drop-shadow-blur: 10px;
+                                drop-shadow-color: #0f172a10;
+                                drop-shadow-offset-y: 2px;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 9px;
+
+                                    // Status Pill: "⚠ Chờ duyệt thêm 1 tệp" + optional score pill
+                                    Rectangle {
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: #fcd34d;
+                                        background: #fef3c7;
+                                        HorizontalLayout {
+                                            padding-left: 9px;
+                                            padding-right: 9px;
+                                            padding-top: 6px;
+                                            padding-bottom: 6px;
+                                            spacing: 7px;
+                                            alignment: space-between;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                VectorIcon {
+                                                    kind: "alert";
+                                                    icon-size: 14px;
+                                                    stroke-color: #b45309;
+                                                    y: (parent.height - self.height) / 2;
+                                                }
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    text: root.scope-expansion.status-label;
+                                                    font-size: 12px;
+                                                    font-weight: 700;
+                                                    color: #92400e;
+                                                    wrap: word-wrap;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            if root.scope-expansion.score-badge != "": Rectangle {
+                                                height: 20px;
+                                                border-radius: 10px;
+                                                border-width: 1px;
+                                                border-color: #f59e0b;
+                                                background: #ffffff;
+                                                HorizontalLayout {
+                                                    padding-left: 7px;
+                                                    padding-right: 7px;
+                                                    Text {
+                                                        text: root.scope-expansion.score-badge;
+                                                        font-size: 10.5px;
+                                                        font-weight: 700;
+                                                        color: #92400e;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Positive result line (green check icon)
+                                    if root.scope-expansion.passed-summary != "": HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Rectangle {
+                                            width: 18px;
+                                            height: 18px;
+                                            y: 1px;
+                                            border-radius: 9px;
+                                            background: #dcfce7;
+                                            border-width: 1px;
+                                            border-color: #86efac;
+                                            VectorIcon {
+                                                kind: "check";
+                                                icon-size: 10px;
+                                                stroke-color: #15803d;
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                            }
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: root.scope-expansion.passed-summary;
+                                            font-size: 11.5px;
+                                            font-weight: 600;
+                                            color: #166534;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    // Failure cause line (WARNING icon — strictly NOT a green checkmark!)
+                                    if root.scope-expansion.failure-reason != "": HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Rectangle {
+                                            width: 18px;
+                                            height: 18px;
+                                            y: 1px;
+                                            border-radius: 9px;
+                                            background: #fef3c7;
+                                            border-width: 1px;
+                                            border-color: #f59e0b;
+                                            VectorIcon {
+                                                kind: "alert";
+                                                icon-size: 10px;
+                                                stroke-color: #b45309;
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                            }
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: root.scope-expansion.failure-reason;
+                                            font-size: 11.5px;
+                                            font-weight: 600;
+                                            color: #7c2d12;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    // Proposed file + evidence line reference (e.g. src/main/ipc/renderProjectVideo.test.ts · dòng 3433)
+                                    Rectangle {
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: #e2e8f0;
+                                        background: #f8fafc;
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 4px;
+                                            Text {
+                                                text: I18n.vi ? "Tệp đề nghị bổ sung" : "Proposed File(s)";
+                                                font-size: 10px;
+                                                font-weight: 700;
+                                                color: Theme.text-muted;
+                                            }
+                                            Text {
+                                                text: root.scope-expansion.evidence-ref-label != ""
+                                                    ? root.scope-expansion.evidence-ref-label
+                                                    : root.scope-expansion.proposed-paths-text;
+                                                font-size: 11px;
+                                                font-weight: 700;
+                                                color: #0f172a;
+                                                wrap: word-wrap;
+                                            }
+                                            Text {
+                                                text: root.scope-expansion.proposer-label;
+                                                font-size: 10px;
+                                                color: Theme.text-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
+                                    // Save error inline notice on flowcard
+                                    if root.scope-flowcard-error != "": Rectangle {
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: #fda4af;
+                                        background: #fff1f2;
+                                        VerticalLayout {
+                                            padding: 7px;
+                                            Text {
+                                                text: root.scope-flowcard-error;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: #be123c;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        Rectangle {
+                                            height: 34px;
+                                            border-radius: 8px;
+                                            background: review-scope-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue;
+                                            HorizontalLayout {
+                                                alignment: center;
+                                                spacing: 6px;
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                Text {
+                                                    text: root.scope-expansion.selection-mode == "choose_candidates" && root.scope-expansion.proposed-count > 1
+                                                        ? (I18n.vi
+                                                            ? ("Xem và chọn tệp (" + root.scope-expansion.proposed-count + " ứng viên)")
+                                                            : ("Review & Pick Files (" + root.scope-expansion.proposed-count + ")"))
+                                                        : (I18n.vi
+                                                            ? ("Xem và duyệt " + (root.scope-expansion.proposed-count > 0 ? root.scope-expansion.proposed-count : 1) + " tệp")
+                                                            : ("Review & Approve " + (root.scope-expansion.proposed-count > 0 ? root.scope-expansion.proposed-count : 1) + " File(s)"));
+                                                    font-size: 12px;
+                                                    font-weight: 700;
+                                                    color: #ffffff;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            review-scope-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.open-scope-expansion-modal(); }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            height: 28px;
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: Theme.border-strong;
+                                            background: ev-btn-ta.has-hover ? Theme.bg-hover : #ffffff;
+                                            HorizontalLayout {
+                                                alignment: center;
+                                                Text {
+                                                    text: root.show-full-report
+                                                        ? (I18n.vi ? "Ẩn báo cáo Carbon" : "Hide Carbon Report")
+                                                        : (I18n.vi ? "Xem báo cáo Carbon" : "View Carbon Report");
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    color: Theme.text-primary;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            ev-btn-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.show-full-report = !root.show-full-report; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.scope-expansion.has-value && root.scope-expansion.status == "approved": Rectangle {
+                                border-radius: 11px;
+                                border-width: 1.5px;
+                                border-color: #86efac;
+                                background: #ffffff;
+                                drop-shadow-blur: 10px;
+                                drop-shadow-color: #0f172a10;
+                                drop-shadow-offset-y: 2px;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 9px;
+
+                                    // Green pill: "✓ Đã lưu phạm vi · 2 tệp"
+                                    Rectangle {
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: #86efac;
+                                        background: #dcfce7;
+                                        HorizontalLayout {
+                                            padding-left: 9px;
+                                            padding-right: 9px;
+                                            padding-top: 6px;
+                                            padding-bottom: 6px;
+                                            spacing: 6px;
+                                            alignment: space-between;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                VectorIcon {
+                                                    kind: "check";
+                                                    icon-size: 13px;
+                                                    stroke-color: #15803d;
+                                                    y: (parent.height - self.height) / 2;
+                                                }
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    text: root.scope-expansion.status-label;
+                                                    font-size: 12px;
+                                                    font-weight: 700;
+                                                    color: #166534;
+                                                    wrap: word-wrap;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Saved files list: collapse cleanly when > 4 files so "Run Repair Step" stays immediately reachable
+                                    VerticalLayout {
+                                        spacing: 5px;
+                                        for item[sidx] in root.scope-current-items: VerticalLayout {
+                                            if (root.show-all-scope-files
+                                                || root.scope-current-items.length <= 4
+                                                || sidx < 2
+                                                || sidx >= (root.scope-current-items.length - 2)): Rectangle {
+                                                border-radius: 7px;
+                                                border-width: 1px;
+                                                border-color: #cbd5e1;
+                                                background: #f8fafc;
+                                                HorizontalLayout {
+                                                    padding-left: 9px;
+                                                    padding-right: 9px;
+                                                    padding-top: 6px;
+                                                    padding-bottom: 6px;
+                                                    spacing: 6px;
+                                                    VectorIcon {
+                                                        kind: "file";
+                                                        icon-size: 12px;
+                                                        stroke-color: #1d4ed8;
+                                                        y: 2px;
+                                                    }
+                                                    Text {
+                                                        horizontal-stretch: 1;
+                                                        min-width: 0px;
+                                                        text: item.path;
+                                                        font-size: 11px;
+                                                        font-weight: 600;
+                                                        color: Theme.text-primary;
+                                                        wrap: word-wrap;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if root.scope-current-items.length > 4: Rectangle {
+                                            height: 28px;
+                                            border-radius: 6px;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            background: toggle-sc-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
+                                            HorizontalLayout {
+                                                alignment: center;
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                Text {
+                                                    text: root.show-all-scope-files
+                                                        ? (I18n.vi ? "Thu gọn danh sách tệp" : "Collapse File List")
+                                                        : (I18n.vi
+                                                            ? ("Xem tất cả " + root.scope-current-items.length + " tệp (đang hiện 4)")
+                                                            : ("Show all " + root.scope-current-items.length + " files"));
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    color: Theme.accent-blue;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            toggle-sc-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.show-all-scope-files = !root.show-all-scope-files; }
+                                            }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: root.needs-reassessment
+                                            ? (I18n.vi
+                                                ? "Cần bấm 'Ghi nhận tái đánh giá' phía trên trước khi chạy bước sửa."
+                                                : "Confirm Reassessment above before running the repair step.")
+                                            : (I18n.vi
+                                                ? "Sẵn sàng chạy bước sửa (1 lượt: Neon -> Carbon -> Codex)"
+                                                : "Ready to run repair step (1 turn: Neon -> Carbon -> Codex)");
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: root.needs-reassessment ? #b45309 : Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.scope-flowcard-error != "": Rectangle {
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: #fda4af;
+                                        background: #fff1f2;
+                                        VerticalLayout {
+                                            padding: 7px;
+                                            Text {
+                                                text: root.scope-flowcard-error;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: #be123c;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        property <bool> repair-ready: root.scope-expansion.can-run-repair && !root.action-busy;
+                                        height: 35px;
+                                        border-radius: 8px;
+                                        background: !repair-ready ? #94a3b8
+                                                  : (run-rep-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue);
+                                        opacity: repair-ready ? 1.0 : 0.62;
+                                        HorizontalLayout {
+                                            alignment: center;
+                                            spacing: 6px;
+                                            VectorIcon {
+                                                kind: root.action-busy ? "refresh" : "play";
+                                                icon-size: 12px;
+                                                stroke-color: #ffffff;
+                                                y: (parent.height - self.height) / 2;
+                                            }
+                                            Text {
+                                                text: root.action-busy
+                                                    ? (I18n.vi ? "Đang khởi chạy bước sửa..." : "Dispatching repair...")
+                                                    : (I18n.vi ? "Chạy bước sửa" : "Run Repair Step");
+                                                font-size: 12.5px;
+                                                font-weight: 700;
+                                                color: #ffffff;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        run-rep-ta := TouchArea {
+                                            enabled: repair-ready;
+                                            mouse-cursor: repair-ready ? pointer : default;
+                                            clicked => { root.run-repair-after-scope(); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.scope-expansion.has-value && root.scope-expansion.status == "rejected": Rectangle {
+                                border-radius: 9px;
+                                border-width: 1px;
+                                border-color: Theme.status-amber-border;
+                                background: Theme.status-amber-bg;
+                                VerticalLayout {
+                                    padding: 9px;
+                                    spacing: 4px;
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        VectorIcon {
+                                            kind: "x";
+                                            icon-size: 11px;
+                                            stroke-color: #92400e;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                        Text {
+                                            text: root.scope-expansion.status-label;
+                                            font-size: 11.5px;
+                                            font-weight: 700;
+                                            color: #92400e;
+                                        }
+                                    }
+                                    Text {
+                                        text: root.scope-expansion.decision-note != ""
+                                            ? root.scope-expansion.decision-note
+                                            : (I18n.vi ? "Đã giữ nguyên phạm vi cũ. Bước vẫn đang dừng chờ bạn xử lý." : "Original scope preserved. Step remains stopped.");
+                                        font-size: 11px;
+                                        color: #92400e;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            // Workspace File Picker trigger on flowcard (zero manual path typing as primary flow)
+                            if root.can-request-manual-scope && (!root.scope-expansion.has-value || (root.scope-expansion.status != "pending" && root.scope-expansion.status != "suggested")): Rectangle {
+                                height: 29px;
+                                border-radius: 7px;
+                                border-width: 1px;
+                                border-color: Theme.accent-blue-border;
+                                background: man-sc-ta.has-hover ? Theme.accent-blue-soft : Theme.bg-surface;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 5px;
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    Text {
+                                        text: I18n.vi ? "+ Chọn thêm tệp trong workspace (DA3)" : "+ Pick Workspace File to Add (DA3)";
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: Theme.accent-blue;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                man-sc-ta := TouchArea {
+                                    enabled: !root.action-busy;
+                                    mouse-cursor: !root.action-busy ? pointer : default;
+                                    clicked => { root.open-manual-scope-modal(); }
+                                }
+                            }
+
+                            // 2. Kết quả (Result Callout Box)
+                            if root.selected-node.step-objective != "": Rectangle {
+                                border-radius: 9px;
+                                border-width: 1px;
+                                border-color: root.selected-node.status-tone == "red" ? Theme.status-red-border
+                                            : root.selected-node.status-tone == "amber" ? Theme.status-amber-border
+                                            : root.selected-node.status-tone == "green" ? Theme.status-green-border
+                                            : Theme.accent-blue-border;
+                                background: root.selected-node.status-tone == "red" ? Theme.status-red-bg
+                                          : root.selected-node.status-tone == "amber" ? Theme.status-amber-bg
+                                          : root.selected-node.status-tone == "green" ? Theme.status-green-bg
+                                          : Theme.accent-blue-soft;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 4px;
+                                    Text {
+                                        text: I18n.vi ? "Kết quả:" : "Result:";
+                                        font-size: 10.5px;
+                                        font-weight: 700;
+                                        color: root.selected-node.status-tone == "red" ? Theme.status-red
+                                             : root.selected-node.status-tone == "amber" ? #b45309
+                                             : root.selected-node.status-tone == "green" ? #166534
+                                             : Theme.accent-blue;
+                                    }
+                                    Text {
+                                        text: root.selected-node.step-objective;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            // 3. Ảnh hưởng (& Lịch sử nghiệm thu trước khi Cần kiểm tra lại)
+                            if root.readiness-summary != "": VerticalLayout {
+                                spacing: 3px;
+                                Text {
+                                    text: I18n.vi ? "Ảnh hưởng:" : "Impact:";
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: Theme.text-muted;
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+                                    Rectangle {
+                                        width: 8px;
+                                        height: 8px;
+                                        border-radius: 4px;
+                                        y: 5px;
+                                        background: root.readiness-tone == "green" ? Theme.status-green-dot
+                                                  : root.readiness-tone == "amber" ? Theme.status-amber-dot
+                                                  : root.readiness-tone == "red" ? Theme.status-red
+                                                  : Theme.status-gray-dot;
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        text: root.readiness-summary;
+                                        font-size: 11.5px;
+                                        font-weight: 500;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            // 4. Việc cần làm
+                            if root.readiness-blocker != "": Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: root.readiness-tone == "amber" ? Theme.status-amber-border
+                                            : root.readiness-tone == "red" ? Theme.status-red-border
+                                            : root.readiness-tone == "green" ? Theme.status-green-border
+                                            : Theme.border-subtle;
+                                background: root.readiness-tone == "amber" ? Theme.status-amber-bg
+                                          : root.readiness-tone == "red" ? Theme.status-red-bg
+                                          : root.readiness-tone == "green" ? Theme.status-green-bg
+                                          : Theme.bg-subtle;
+                                VerticalLayout {
+                                    padding: 9px;
+                                    spacing: 3px;
+                                    Text {
+                                        text: I18n.vi ? "Việc cần làm:" : "Action Needed:";
+                                        font-size: 10.5px;
+                                        font-weight: 700;
+                                        color: root.readiness-tone == "amber" ? #92400e
+                                             : root.readiness-tone == "red" ? Theme.status-red
+                                             : root.readiness-tone == "green" ? #166534
+                                             : Theme.text-secondary;
+                                    }
+                                    Text {
+                                        text: root.readiness-blocker;
+                                        font-size: 11.5px;
+                                        font-weight: 500;
+                                        color: root.readiness-tone == "amber" ? #92400e
+                                             : root.readiness-tone == "red" ? Theme.status-red
+                                             : root.readiness-tone == "green" ? #166534
+                                             : Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            // 5. "Xem đề nghị sửa" (ONLY rendered when an actual concrete fix proposal exists!
+                            // Viewing is 100% read-only: NEVER grants permissions and NEVER runs a step!)
+                            if root.selected-node.routing-rationale != "": VerticalLayout {
+                                spacing: 6px;
+
+                                Rectangle {
+                                    height: 31px;
+                                    border-radius: 8px;
+                                    background: fp-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue;
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 6px;
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        VectorIcon {
+                                            kind: "link";
+                                            icon-size: 12px;
+                                            stroke-color: #ffffff;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                        Text {
+                                            text: root.show-fix-proposal
+                                                ? (I18n.vi ? "Ẩn đề nghị sửa" : "Hide Fix Proposal")
+                                                : (I18n.vi ? "Xem đề nghị sửa" : "View Fix Proposal");
+                                            font-size: 11.5px;
+                                            font-weight: 600;
+                                            color: #ffffff;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    fp-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.show-fix-proposal = !root.show-fix-proposal; }
+                                    }
+                                }
+
+                                if root.show-fix-proposal: Rectangle {
+                                    height: 158px;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: Theme.accent-blue-border;
+                                    background: Theme.accent-blue-soft;
+                                    clip: true;
+
+                                    fp-sv := ScrollView {
+                                        width: 100%;
+                                        height: 100%;
+                                        content-width: fp-sv.visible-width;
+                                        VerticalLayout {
+                                            width: fp-sv.visible-width - 8px;
+                                            padding: 9px;
+                                            spacing: 4px;
+                                            alignment: start;
+                                            Text {
+                                                text: I18n.vi
+                                                    ? "Đề nghị sửa (Chỉ đọc — xem nội dung này không tự cấp quyền hay chạy bước):"
+                                                    : "Fix Proposal (Read-only — viewing never grants permissions or runs any step):";
+                                                font-size: 10px;
+                                                font-weight: 700;
+                                                color: Theme.accent-blue;
+                                                wrap: word-wrap;
+                                            }
+                                            Text {
+                                                text: root.selected-node.routing-rationale;
+                                                font-size: 11.5px;
+                                                color: Theme.text-primary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 6. Actor · Timestamp + "Mở báo cáo" (`Carbon · Có kết quả lúc 18:48` + `[Mở báo cáo]`)
+                            if root.selected-node.dependencies != "" || root.selected-node.objective != "": VerticalLayout {
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 6px;
+
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        VectorIcon {
+                                            kind: "user";
+                                            icon-size: 12px;
+                                            stroke-color: Theme.text-secondary;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: root.selected-node.dependencies;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: Theme.text-secondary;
+                                            wrap: word-wrap;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    if root.selected-node.objective != "": Rectangle {
+                                        height: 24px;
+                                        border-radius: 6px;
+                                        border-width: 1px;
+                                        border-color: Theme.border-strong;
+                                        background: rep-tog-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
+                                        HorizontalLayout {
+                                            padding-left: 9px;
+                                            padding-right: 9px;
+                                            spacing: 4px;
+                                            VectorIcon {
+                                                kind: "file";
+                                                icon-size: 11px;
+                                                stroke-color: Theme.accent-blue;
+                                                y: (parent.height - self.height) / 2;
+                                            }
+                                            Text {
+                                                text: root.show-full-report
+                                                    ? (I18n.vi ? "Ẩn báo cáo" : "Hide Report")
+                                                    : (I18n.vi ? "Mở báo cáo" : "Open Report");
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: Theme.accent-blue;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        rep-tog-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.show-full-report = !root.show-full-report; }
+                                        }
+                                    }
+                                }
+
+                                if root.show-full-report && root.selected-node.objective != "": VerticalLayout {
+                                    spacing: 5px;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: 6px;
+                                        Text {
+                                            text: root.selected-node.has-outcome
+                                                ? (I18n.vi ? "Báo cáo của lượt đang chọn:" : "Selected Turn Report:")
+                                                : (I18n.vi ? "Tình trạng dữ liệu báo cáo:" : "Report Data Status:");
+                                            font-size: 10.5px;
+                                            font-weight: 700;
+                                            color: Theme.text-muted;
+                                            vertical-alignment: center;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 5px;
+                                            if root.selected-node.has-outcome: Rectangle {
+                                                height: 21px;
+                                                border-radius: 5px;
+                                                border-width: 1px;
+                                                border-color: Theme.border-strong;
+                                                background: cp-ev-ta.has-hover ? Theme.accent-blue-soft : Theme.bg-surface;
+                                                HorizontalLayout {
+                                                    padding-left: 7px;
+                                                    padding-right: 7px;
+                                                    Text {
+                                                        text: I18n.vi ? "Chép" : "Copy";
+                                                        font-size: 10px;
+                                                        font-weight: 600;
+                                                        color: Theme.accent-blue;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                                cp-ev-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.copy-artifact-content(root.selected-node.objective); }
+                                                }
+                                            }
+                                            if root.selected-node.evidence-key != "": Rectangle {
+                                                height: 21px;
+                                                border-radius: 5px;
+                                                border-width: 1px;
+                                                border-color: root.selected-node.translated-vi != "" ? Theme.status-green-border : Theme.accent-blue-border;
+                                                background: root.selected-node.translated-vi != ""
+                                                    ? (ev-tr-ta.has-hover ? #dcfce7 : Theme.status-green-bg)
+                                                    : (ev-tr-ta.has-hover ? #dbeafe : Theme.accent-blue-soft);
+                                                HorizontalLayout {
+                                                    padding-left: 7px;
+                                                    padding-right: 7px;
+                                                    spacing: 4px;
+                                                    VectorIcon {
+                                                        kind: root.selected-node.is-translating ? "refresh"
+                                                            : root.selected-node.translated-vi != "" ? "check"
+                                                            : "globe";
+                                                        icon-size: 10px;
+                                                        stroke-color: root.selected-node.translated-vi != "" ? Theme.status-green : Theme.accent-blue;
+                                                        y: (parent.height - self.height) / 2;
+                                                    }
+                                                    Text {
+                                                        text: root.selected-node.is-translating
+                                                            ? (I18n.vi ? "Đang dịch..." : "Translating...")
+                                                            : root.selected-node.translated-vi != ""
+                                                                ? (root.selected-node.show-translation
+                                                                    ? (I18n.vi ? "Bản dịch TV (Ẩn)" : "VI (Hide)")
+                                                                    : (I18n.vi ? "Hiện bản dịch" : "Show VI"))
+                                                                : (I18n.vi ? "Dịch TV" : "Translate VI");
+                                                        font-size: 10px;
+                                                        font-weight: 600;
+                                                        color: root.selected-node.translated-vi != "" ? Theme.status-green : Theme.accent-blue;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                                ev-tr-ta := TouchArea {
+                                                    enabled: !root.selected-node.is-translating;
+                                                    mouse-cursor: root.selected-node.is-translating ? default : pointer;
+                                                    clicked => { root.request-translate(root.selected-node.evidence-key, root.selected-node.objective); }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if !root.selected-node.has-outcome: Rectangle {
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: Theme.status-amber-border;
+                                        background: Theme.status-amber-bg;
+                                        HorizontalLayout {
+                                            padding: 8px;
+                                            Text {
+                                                text: root.selected-node.objective;
+                                                font-size: 11.5px;
+                                                color: #92400e;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
+                                    if root.selected-node.has-outcome: Rectangle {
+                                        height: 196px;
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+                                        background: Theme.bg-subtle;
+                                        clip: true;
+
+                                        outcome-sv := ScrollView {
+                                            width: 100%;
+                                            height: 100%;
+                                            content-width: outcome-sv.visible-width;
+                                            VerticalLayout {
+                                                width: outcome-sv.visible-width - 8px;
+                                                padding: 8px;
+                                                alignment: start;
+                                                Text {
+                                                    text: root.selected-node.objective;
+                                                    font-size: 11.5px;
+                                                    color: Theme.text-primary;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if root.selected-node.translated-vi != "" && root.selected-node.show-translation: Rectangle {
+                                        height: 164px;
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: Theme.accent-blue-border;
+                                        background: Theme.accent-blue-soft;
+                                        clip: true;
+
+                                        tr-ev-sv := ScrollView {
+                                            width: 100%;
+                                            height: 100%;
+                                            content-width: tr-ev-sv.visible-width;
+                                            VerticalLayout {
+                                                width: tr-ev-sv.visible-width - 8px;
+                                                padding: 8px;
+                                                spacing: 3px;
+                                                alignment: start;
+                                                HorizontalLayout {
+                                                    spacing: 5px;
+                                                    VectorIcon { kind: "globe"; icon-size: 11px; stroke-color: Theme.accent-blue; y: (parent.height - self.height) / 2; }
+                                                    Text {
+                                                        text: I18n.vi ? "Bản dịch Tiếng Việt (Sidecar):" : "Vietnamese Translation (Sidecar):";
+                                                        font-size: 10px;
+                                                        font-weight: 700;
+                                                        color: Theme.accent-blue;
+                                                    }
+                                                }
+                                                Text {
+                                                    text: root.selected-node.translated-vi;
+                                                    font-size: 11.5px;
+                                                    color: Theme.text-primary;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 7. Preserved Fast-Accept (with explicit warning & consequence disclosure when unpassed cases remain!)
+                            if root.can-fast-accept-verified: VerticalLayout {
+                                spacing: 6px;
+                                if root.fast-accept-has-unpassed-cases && root.fast-accept-warning-note != "": Rectangle {
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: #f59e0b;
+                                    background: #fef3c7;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 3px;
+                                        HorizontalLayout {
+                                            spacing: 5px;
+                                            VectorIcon { kind: "alert"; icon-size: 12px; stroke-color: #92400e; y: 2px; }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                text: I18n.vi ? "Cảnh báo: Vẫn còn ca kiểm thử chưa đạt" : "Warning: Unpassed Verification Cases Remain";
+                                                font-size: 11px;
+                                                font-weight: 700;
+                                                color: #92400e;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        Text {
+                                            text: root.fast-accept-warning-note;
+                                            font-size: 10.5px;
+                                            color: #78350f;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                                LightActionButton {
+                                    wrap-text: true;
+                                    icon: root.action-busy ? "refresh"
+                                        : root.fast-accept-has-unpassed-cases ? "alert"
+                                        : "check";
+                                    text: root.action-busy
+                                        ? (I18n.vi ? "Đang xử lý..." : "Working...")
+                                        : root.fast-accept-has-unpassed-cases
+                                            ? (I18n.vi
+                                                ? "Chốt Đạt dù còn ca chưa đạt (DA3)"
+                                                : "DA3 Accept With Remaining Failures")
+                                            : (I18n.vi
+                                                ? "Chốt Đạt & Bỏ qua Sửa đổi thừa (Đã PASS Kiểm chứng)"
+                                                : "Accept Verified Result & Skip Redundant Revision");
+                                    primary: !root.fast-accept-has-unpassed-cases;
+                                    enabled: !root.action-busy;
+                                    clicked => { root.fast-accept-verified(); }
+                                }
+                            }
+
+                            if root.can-retry-selected-step: VerticalLayout {
+                                spacing: 6px;
+
+                                Text {
+                                    text: I18n.vi ? "Khắc phục bước bị dừng / chặn:" : "Blocked Step Resolution:";
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: Theme.text-secondary;
+                                }
+
+                                LightActionButton {
+                                    wrap-text: true;
+                                    icon: root.action-busy ? "refresh" : "codex";
+                                    text: root.action-busy
+                                        ? (I18n.vi ? "Codex / Hệ thống đang xử lý..." : "Codex / System working...")
+                                        : (I18n.vi
+                                            ? "Nhờ Codex Đánh giá & Chạy lại"
+                                            : "Codex Evaluate & Retry");
+                                    primary: true;
+                                    enabled: root.codex-connected-for-mediation && !root.action-busy;
+                                    clicked => { root.resolve-selected-via-codex(); }
+                                }
+
+                                LightActionButton {
+                                    wrap-text: true;
+                                    icon: "check";
+                                    text: I18n.vi
+                                        ? "Tôi Cấp quyền & Chạy lại Bước"
+                                        : "Grant Scope & Retry Step";
+                                    enabled: !root.action-busy;
+                                    clicked => { root.user-grant-and-rerun-selected(); }
+                                }
+
+                                if root.can-accept-existing-targets: LightActionButton {
+                                    wrap-text: true;
+                                    icon: "arrow-right";
+                                    text: I18n.vi
+                                        ? "Giữ tệp hiện có & Chuyển sang Kiểm chứng"
+                                        : "Keep Existing Files & Proceed to Verify";
+                                    enabled: !root.action-busy;
+                                    clicked => { root.accept-existing-and-verify-selected(); }
+                                }
+
+                                LightActionButton {
+                                    wrap-text: true;
+                                    icon: "refresh";
+                                    text: I18n.vi ? "Chạy lại bước này" : "Retry This Step";
+                                    enabled: !root.action-busy;
+                                    clicked => { root.retry-selected-step(); }
+                                }
+                            }
+
+                            // 8. Collapsible "Chi tiết kỹ thuật ▾" (collapsed by default so results & actions stay front and center!)
+                            VerticalLayout {
+                                spacing: 6px;
+
+                                Rectangle {
+                                    height: 28px;
+                                    border-radius: 7px;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    background: td-tog-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle;
+
+                                    HorizontalLayout {
+                                        padding-left: 9px;
+                                        padding-right: 9px;
+                                        spacing: 6px;
+                                        VectorIcon {
+                                            kind: root.show-tech-details ? "chevron-down" : "chevron-right";
+                                            icon-size: 11px;
+                                            stroke-color: Theme.text-secondary;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                        Text {
+                                            text: root.show-tech-details
+                                                ? (I18n.vi ? "Chi tiết kỹ thuật (Thu gọn)" : "Technical Details (Hide)")
+                                                : (I18n.vi ? "Chi tiết kỹ thuật (Tệp, Model, Cổng, Prompt)" : "Technical Details (Files, Model, Gate, Prompt)");
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: Theme.text-secondary;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    td-tog-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.show-tech-details = !root.show-tech-details; }
+                                    }
+                                }
+
+                                if root.show-tech-details: VerticalLayout {
+                                    spacing: 8px;
+
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text { text: I18n.vi ? "Đặc vụ phụ trách:" : "Assigned Agent:"; font-size: 11px; color: Theme.text-muted; }
+                                        Text { text: root.selected-step-agent; font-size: 11.5px; font-weight: 600; color: Theme.text-primary; wrap: word-wrap; }
+                                    }
+
+                                    if root.selected-node.routing-badge != "": VerticalLayout {
+                                        spacing: 3px;
+                                        Text { text: I18n.vi ? "Điều phối thích ứng:" : "Adaptive Routing:"; font-size: 11px; color: Theme.text-muted; }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            PillBadge {
+                                                text: root.selected-node.routing-badge;
+                                                tone: "blue";
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text { text: I18n.vi ? "Phạm vi tệp mục tiêu:" : "Target Files:"; font-size: 11px; color: Theme.text-muted; }
+                                        Text { text: root.selected-step-targets; font-family: "Consolas"; font-size: 11px; color: Theme.text-primary; wrap: word-wrap; }
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text { text: I18n.vi ? "Cổng kiểm soát & phụ thuộc:" : "Required Gate & Dependencies:"; font-size: 11px; color: Theme.text-muted; }
+                                        Text { text: root.selected-node.required-gate; font-size: 11px; color: Theme.text-secondary; wrap: word-wrap; }
+                                    }
+
+                                    // Nested Collapsible Sent Technical Prompt
+                                    VerticalLayout {
+                                        spacing: 5px;
+
+                                        Rectangle {
+                                            height: 27px;
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            background: pr-tog-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
+
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 6px;
+                                                spacing: 6px;
+                                                alignment: space-between;
+
+                                                HorizontalLayout {
+                                                    spacing: 5px;
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    VectorIcon {
+                                                        kind: root.show-step-prompt ? "chevron-down" : "chevron-right";
+                                                        icon-size: 10px;
+                                                        stroke-color: Theme.text-secondary;
+                                                        y: (parent.height - self.height) / 2;
+                                                    }
+                                                    Text {
+                                                        text: root.show-step-prompt
+                                                            ? (I18n.vi ? "Ẩn Prompt kỹ thuật" : "Hide Technical Prompt")
+                                                            : (I18n.vi ? "Xem Prompt kỹ thuật đã gửi" : "View Sent Technical Prompt");
+                                                        font-size: 11px;
+                                                        font-weight: 600;
+                                                        color: Theme.text-secondary;
+                                                        vertical-alignment: center;
+                                                        horizontal-stretch: 1;
+                                                        overflow: elide;
+                                                    }
+                                                }
+
+                                                if root.selected-node.dispatched-prompt != "": Rectangle {
+                                                    height: 20px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    border-radius: 5px;
+                                                    border-width: 1px;
+                                                    border-color: Theme.border-strong;
+                                                    background: cp-pr-ta.has-hover ? Theme.accent-blue-soft : Theme.bg-surface;
+                                                    HorizontalLayout {
+                                                        padding-left: 7px;
+                                                        padding-right: 7px;
+                                                        Text {
+                                                            text: I18n.vi ? "Chép Prompt" : "Copy";
+                                                            font-size: 10px;
+                                                            font-weight: 600;
+                                                            color: Theme.accent-blue;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    cp-pr-ta := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.copy-artifact-content(root.selected-node.dispatched-prompt); }
+                                                    }
+                                                }
+                                            }
+
+                                            pr-tog-ta := TouchArea {
+                                                width: root.selected-node.dispatched-prompt != "" ? parent.width - 84px : parent.width;
+                                                height: 100%;
+                                                x: 0px;
+                                                y: 0px;
+                                                mouse-cursor: pointer;
+                                                clicked => { root.show-step-prompt = !root.show-step-prompt; }
+                                            }
+                                        }
+
+                                        if root.selected-node.assembly-badge != "" || root.selected-node.is-blind-review: HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: start;
+                                            if root.selected-node.assembly-badge != "": PillBadge {
+                                                text: root.selected-node.assembly-badge;
+                                                tone: root.selected-node.assembly-tone;
+                                            }
+                                            if root.selected-node.is-blind-review: PillBadge {
+                                                text: I18n.vi ? "Blind-First (Độc lập)" : "Blind-First Review";
+                                                tone: "amber";
+                                            }
+                                        }
+
+                                        if root.show-step-prompt && root.selected-node.dispatched-prompt == "": Rectangle {
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            background: Theme.bg-subtle;
+                                            HorizontalLayout {
+                                                padding: 8px;
+                                                Text {
+                                                    text: I18n.vi
+                                                        ? "Chưa có prompt (sẽ được lắp ghép tự động ngay khi bước này bắt đầu chạy)"
+                                                        : "No prompt yet (assembled automatically when this step dispatches)";
+                                                    font-size: 11px;
+                                                    color: Theme.text-muted;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+
+                                        if root.show-step-prompt && root.selected-node.dispatched-prompt != "": Rectangle {
+                                            height: 156px;
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            background: Theme.bg-subtle;
+                                            clip: true;
+
+                                            prompt-sv := ScrollView {
+                                                width: 100%;
+                                                height: 100%;
+                                                content-width: prompt-sv.visible-width;
+                                                VerticalLayout {
+                                                    width: prompt-sv.visible-width - 8px;
+                                                    padding: 8px;
+                                                    alignment: start;
+                                                    Text {
+                                                        text: root.selected-node.dispatched-prompt;
+                                                        font-size: 10.5px;
+                                                        color: Theme.text-primary;
+                                                        wrap: word-wrap;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                            // Task Acceptance (4 Sequential Acceptance Gates — `PC-02H`)
+                            VerticalLayout {
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text {
+                                        text: I18n.vi ? "Nghiệm thu tác vụ (4 cổng)" : "Task Acceptance (4 Gates)";
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                    }
+                                    PillBadge {
+                                        text: root.task-user-accepted ? (I18n.vi ? "Đã nghiệm thu" : "Accepted") : (I18n.vi ? "Chưa chốt" : "Pending");
+                                        tone: root.task-user-accepted ? "green" : "amber";
+                                    }
+                                }
+
+                                // Gate 1: Steps Execution & Independent Verification
+                                gate1-row := HorizontalLayout {
+                                    spacing: 8px;
+                                    property <bool> g1-ok: root.workflow-total-steps > 0 && root.workflow-completed-steps >= root.workflow-total-steps;
+                                    Rectangle {
+                                        width: 16px; height: 16px; border-radius: 8px;
+                                        border-width: 1.5px;
+                                        border-color: gate1-row.g1-ok ? Theme.status-green : Theme.border-strong;
+                                        background: gate1-row.g1-ok ? Theme.status-green : transparent;
+                                        y: 2px;
+                                        if gate1-row.g1-ok: VectorIcon { kind: "check"; icon-size: 9px; stroke-color: #ffffff; x: 3.5px; y: 3.5px; }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 1px;
+                                        horizontal-stretch: 1;
+                                        Text { text: I18n.vi ? "1. Hoàn tất & kiểm chứng các bước" : "1. All Steps Verified"; font-size: 12px; font-weight: 600; color: Theme.text-primary; }
+                                        Text {
+                                            text: root.workflow-completed-steps + "/" + root.workflow-total-steps + (I18n.vi ? " bước đạt" : " passed");
+                                            font-size: 11px;
+                                            color: gate1-row.g1-ok ? Theme.status-green : Theme.text-muted;
+                                        }
+                                    }
+                                }
+
+                                // Gate 2: Codex Technical Review (DA2)
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Rectangle {
+                                        width: 16px; height: 16px; border-radius: 8px;
+                                        border-width: 1.5px;
+                                        border-color: root.task-tech-accepted ? Theme.status-green : Theme.border-strong;
+                                        background: root.task-tech-accepted ? Theme.status-green : transparent;
+                                        y: 2px;
+                                        if root.task-tech-accepted: VectorIcon { kind: "check"; icon-size: 9px; stroke-color: #ffffff; x: 3.5px; y: 3.5px; }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 1px;
+                                        horizontal-stretch: 1;
+                                        Text { text: I18n.vi ? "2. Codex đánh giá kỹ thuật (DA2)" : "2. Codex Technical Review"; font-size: 12px; font-weight: 600; color: Theme.text-primary; }
+                                        Text {
+                                            text: root.task-tech-accepted ? (I18n.vi ? "(Đã chấp thuận)" : "(Approved)") : (I18n.vi ? "(Đang chờ)" : "(Pending)");
+                                            font-size: 11px;
+                                            color: root.task-tech-accepted ? Theme.status-green : Theme.text-muted;
+                                        }
+                                    }
+                                }
+
+                                // Gate 3: Final User Acceptance (DA3)
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Rectangle {
+                                        width: 16px; height: 16px; border-radius: 8px;
+                                        border-width: 1.5px;
+                                        border-color: root.task-user-accepted ? Theme.status-green : Theme.border-strong;
+                                        background: root.task-user-accepted ? Theme.status-green : transparent;
+                                        y: 2px;
+                                        if root.task-user-accepted: VectorIcon { kind: "check"; icon-size: 9px; stroke-color: #ffffff; x: 3.5px; y: 3.5px; }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 1px;
+                                        horizontal-stretch: 1;
+                                        Text { text: I18n.vi ? "3. Nghiệm thu cuối của bạn (DA3)" : "3. Your Final Acceptance"; font-size: 12px; font-weight: 600; color: Theme.text-primary; }
+                                        Text {
+                                            text: root.task-user-accepted ? (I18n.vi ? "(Đã hoàn thành)" : "(Completed)")
+                                                : root.task-tech-accepted ? (I18n.vi ? "(Sẵn sàng để bạn duyệt)" : "(Ready for your approval)")
+                                                : (I18n.vi ? "(Khóa cho tới khi Codex duyệt)" : "(Locked until reviewed)");
+                                            font-size: 11px;
+                                            color: root.task-user-accepted ? Theme.status-green : Theme.text-muted;
+                                        }
+                                    }
+                                }
+
+                                // Gate 4: VCP Local Verified Commit
+                                gate4-row := HorizontalLayout {
+                                    spacing: 8px;
+                                    property <bool> g4-done: root.vcp-commit-summary != "";
+                                    Rectangle {
+                                        width: 16px; height: 16px; border-radius: 8px;
+                                        border-width: 1.5px;
+                                        border-color: gate4-row.g4-done ? Theme.status-green : Theme.border-strong;
+                                        background: gate4-row.g4-done ? Theme.status-green : transparent;
+                                        y: 2px;
+                                        if gate4-row.g4-done: VectorIcon { kind: "check"; icon-size: 9px; stroke-color: #ffffff; x: 3.5px; y: 3.5px; }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 1px;
+                                        horizontal-stretch: 1;
+                                        Text { text: I18n.vi ? "4. Lưu giữ mã đã kiểm chứng (VCP)" : "4. Preserve Verified Code (VCP)"; font-size: 12px; font-weight: 600; color: Theme.text-primary; }
+                                        Text {
+                                            text: gate4-row.g4-done ? (I18n.vi ? "(Đã ghi commit cục bộ)" : "(Local commit recorded)")
+                                                : root.can-vcp-local-commit ? (I18n.vi ? "(Sẵn sàng ghi commit cục bộ)" : "(Ready for local commit)")
+                                                : (I18n.vi ? "(Mở sau khi nghiệm thu cuối)" : "(Unlocks after DA3)");
+                                            font-size: 11px;
+                                            color: gate4-row.g4-done ? Theme.status-green : Theme.text-muted;
+                                        }
+                                    }
+                                }
+
+                                if root.can-vcp-local-commit: LightActionButton {
+                                    wrap-text: true;
+                                    icon: root.action-busy ? "refresh" : "shield";
+                                    text: root.action-busy
+                                        ? (I18n.vi ? "Đang tạo VCP Commit..." : "Recording VCP Commit...")
+                                        : (I18n.vi ? "Lưu giữ mã đã kiểm chứng (VCP Commit cục bộ)" : "Preserve Verified Code (VCP Local Commit)");
+                                    primary: true;
+                                    enabled: !root.action-busy;
+                                    clicked => { root.preserve-verified-code-vcp(); }
+                                }
+
+                                if root.vcp-commit-summary != "": Rectangle {
+                                    border-radius: 7px;
+                                    border-width: 1px;
+                                    border-color: Theme.status-green-border;
+                                    background: Theme.status-green-bg;
+                                    HorizontalLayout {
+                                        padding: 8px;
+                                        Text {
+                                            text: root.vcp-commit-summary;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: #166534;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                        // Compact Shared Budgets Summary
+                        VerticalLayout {
+                            spacing: 7px;
+
+                            Text {
+                                text: I18n.vi ? "Ngân sách dùng chung" : "Shared Budgets";
+                                font-size: 13px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                            }
+
+                            for b in root.shared-budgets: VerticalLayout {
+                                spacing: 3px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: b.label; font-size: 11.5px; color: Theme.text-secondary; }
+                                    Text { text: b.used + " / " + b.limit; font-size: 11.5px; font-weight: 600; color: Theme.text-primary; }
+                                }
+                                Rectangle {
+                                    height: 4px;
+                                    border-radius: 2px;
+                                    background: Theme.bg-muted;
+                                    Rectangle {
+                                        x: 0px; y: 0px; height: 100%;
+                                        width: parent.width * (b.limit > 0 ? Math.min(1.0, b.used / b.limit) : 0);
+                                        border-radius: 2px;
+                                        background: b.used >= b.limit ? Theme.status-red : Theme.accent-blue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // =====================================================
+                    // PAGE 3: ARTIFACTS INSPECTOR (`04-artifacts.png`)
+                    // =====================================================
+                    if root.active-page == 3: VerticalLayout {
+                        spacing: 12px;
+                        alignment: start;
+
+                        if !root.has-selected-artifact: Rectangle {
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            background: Theme.bg-subtle;
+
+                            VerticalLayout {
+                                padding: 24px;
+                                spacing: 8px;
+                                alignment: center;
+
+                                Rectangle {
+                                    width: 44px;
+                                    height: 44px;
+                                    x: (parent.width - self.width) / 2;
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    background: Theme.bg-surface;
+                                    VectorIcon {
+                                        kind: "folder";
+                                        icon-size: 22px;
+                                        stroke-color: Theme.text-muted;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                }
+
+                                Text {
+                                    text: I18n.vi ? "Chọn một thành phẩm" : "Select an artifact";
+                                    font-size: 13.5px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: I18n.vi
+                                        ? "Nhấn vào thẻ hoặc dòng thành phẩm bất kỳ để xem thông tin nguồn gốc, hiệu lực và nội dung chi tiết."
+                                        : "Click any work product card or row to inspect its metadata, validity, and content preview.";
+                                    font-size: 11.5px;
+                                    color: Theme.text-muted;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        if root.has-selected-artifact: VerticalLayout {
+                            spacing: 12px;
+                            alignment: start;
+
+                            // Top Icon + Name Header (`04-artifacts.png`)
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Rectangle {
+                                    width: 40px;
+                                    height: 40px;
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.accent-blue-border;
+                                    background: Theme.accent-blue-soft;
+                                    VectorIcon {
+                                        kind: root.selected-artifact.category == "Governance" ? "shield" : "file";
+                                        icon-size: 20px;
+                                        stroke-color: Theme.accent-blue;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 3px;
+                                    alignment: center;
+                                    Text {
+                                        text: root.selected-artifact.name;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: root.selected-artifact.artifact-type;
+                                        font-size: 11px;
+                                        color: Theme.text-muted;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                            // 4 Metadata Rows + Domain-3 4-State Validity Badge (`PC-03D/E`)
+                            KvRow { label: I18n.vi ? "Tác giả" : "Author"; value: root.selected-artifact.agent; }
+                            KvRow { label: I18n.vi ? "Tác vụ" : "Task"; value: root.selected-artifact.workflow-id; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    width: 96px;
+                                    text: I18n.vi ? "Hiệu lực" : "Validity";
+                                    font-size: 11.5px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PillBadge {
+                                    text: root.selected-artifact.validity;
+                                    tone: root.selected-artifact.validity-tone;
+                                    show-dot: true;
+                                }
+                            }
+                            KvRow { label: I18n.vi ? "Vị trí" : "Location"; value: root.selected-artifact.location; }
+
+                            // Style 3B Verification vs DA3 Separation Box (`PC-03E`)
+                            if root.selected-artifact.category == "Verification" || root.selected-artifact.category == "Kiểm chứng" || root.selected-artifact.artifact-type == "Báo cáo kiểm chứng": Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.status-amber-border;
+                                background: Theme.status-amber-bg;
+                                VerticalLayout {
+                                    padding: 9px;
+                                    spacing: 3px;
+                                    Text {
+                                        text: I18n.vi ? "Tách biệt Kiểm chứng kỹ thuật & Nghiệm thu (DA3)" : "Technical Check vs. User Acceptance (DA3)";
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        color: Theme.status-amber;
+                                    }
+                                    Text {
+                                        text: I18n.vi
+                                            ? "Báo cáo này là bằng chứng kiểm chứng độc lập của Carbon. Quyết định Chốt nghiệm thu cuối (DA3) vẫn thuộc về bạn tại tab Quy trình."
+                                            : "Independent Carbon verification evidence. Final DA3 acceptance remains gated by you in Workflows.";
+                                        font-size: 11px;
+                                        color: Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                LightActionButton {
+                                    text: I18n.vi ? "Mở trong Tương tác" : "Open in Interaction";
+                                    clicked => { root.open-artifact-in-interaction(root.selected-artifact.slot-index); }
+                                }
+                                LightActionButton {
+                                    text: root.copied-feedback != "" ? (I18n.vi ? "Đã chép" : "Copied") : (I18n.vi ? "Chép nội dung" : "Copy Content");
+                                    clicked => { root.copy-artifact-content(root.selected-artifact.preview); }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                            Text {
+                                text: I18n.vi ? "Trình đọc nội dung (Markdown)" : "Markdown Reader";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                            }
+
+                            Rectangle {
+                                border-radius: 9px;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                background: Theme.bg-subtle;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    MarkdownMessageView {
+                                        blocks: root.selected-artifact-blocks;
+                                        fallback-text: root.selected-artifact.preview;
+                                        copy-text(txt) => { root.copy-artifact-content(txt); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

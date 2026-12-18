@@ -1,0 +1,652 @@
+import { ScrollView } from "std-widgets.slint";
+import { I18n, Theme, SessionPickerRowModel } from "../theme.slint";
+import { VectorIcon } from "icons.slint";
+import { LightActionButton, PillBadge } from "common.slint";
+
+export component SessionPickerDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> provider-kind: "codex";
+    in property <string> slot-label: "Slot 1 · Codex";
+    in property <int> active-tab: 1; // 0 = Favorites, 1 = Recent, 2 = All Sessions
+    in property <int> favorites-count: 0;
+    in property <int> recent-count: 0;
+    in property <int> all-count: 0;
+    in-out property <string> search-query: "";
+    in property <[SessionPickerRowModel]> rows;
+    in property <string> selected-session-id: "";
+    in property <bool> can-confirm: false;
+    in property <string> selection-hint: "";
+    in property <bool> loading: false;
+    in property <bool> slot-busy: false;
+    in property <string> error-text: "";
+
+    callback close-picker();
+    callback set-tab(int);
+    callback search-changed(string);
+    callback select-row(string);
+    callback toggle-favorite(string);
+    callback refresh-list();
+    callback create-new-session();
+    callback confirm-connect();
+
+    width: 100%;
+    height: 100%;
+    background: #0f172a55;
+
+    // Backdrop click absorbs pointer events; explicit Cancel / X / Escape closes cleanly
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.close-picker(); }
+    }
+
+    dialog-card := Rectangle {
+        width: Math.min(790px, root.width - 48px);
+        height: Math.min(560px, root.height - 56px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: 14px;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        background: Theme.bg-surface;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: #0f172a28;
+        clip: true;
+
+        // Absorb inner clicks so backdrop doesn't close dialog
+        TouchArea { width: 100%; height: 100%; }
+
+        VerticalLayout {
+            padding: 0px;
+            spacing: 0px;
+            width: 100%;
+            height: 100%;
+
+            // Header
+            Rectangle {
+                height: 64px;
+                background: Theme.bg-surface;
+
+                HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 14px;
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        horizontal-stretch: 1;
+                        Rectangle {
+                            width: 34px;
+                            height: 34px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: Theme.accent-blue-border;
+                            background: Theme.accent-blue-soft;
+                            VectorIcon {
+                                kind: root.provider-kind == "codex" ? "file" : "hydrogen";
+                                icon-size: 16px;
+                                stroke-color: Theme.accent-blue;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Text {
+                                text: root.provider-kind == "codex"
+                                    ? (I18n.vi ? "Chọn phiên Codex (Thread)" : "Select Codex Session")
+                                    : (I18n.vi ? "Chọn phiên Antigravity (AGY)" : "Select Antigravity (AGY) Session");
+                                font-size: 15.5px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: I18n.vi
+                                    ? ("Chọn một " + (root.provider-kind == "codex" ? "luồng Codex" : "cuộc hội thoại AGY") + " sẵn có hoặc tạo phiên mới cho " + root.slot-label + ".")
+                                    : ("Choose an existing " + (root.provider-kind == "codex" ? "Codex thread" : "AGY conversation") + " or create a new one for " + root.slot-label + ".");
+                                font-size: 11.5px;
+                                color: Theme.text-muted;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 30px;
+                        height: 30px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 7px;
+                        background: close-ta.has-hover ? Theme.bg-hover : transparent;
+                        VectorIcon {
+                            kind: "win-close";
+                            icon-size: 14px;
+                            stroke-color: Theme.text-secondary;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        close-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.close-picker(); }
+                        }
+                    }
+                }
+
+                Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.border-subtle; }
+            }
+
+            // Search + Tabs
+            VerticalLayout {
+                padding-left: 18px;
+                padding-right: 18px;
+                padding-top: 12px;
+                padding-bottom: 0px;
+                spacing: 10px;
+                alignment: start;
+                vertical-stretch: 0;
+
+                Rectangle {
+                    height: 36px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.border-strong;
+                    background: Theme.bg-subtle;
+
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        VectorIcon {
+                            kind: "search";
+                            icon-size: 14px;
+                            stroke-color: Theme.text-muted;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            search-input := TextInput {
+                                width: 100%;
+                                height: 100%;
+                                text <=> root.search-query;
+                                font-size: 12.5px;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                                edited => { root.search-changed(self.text); }
+                                accepted => {
+                                    if (root.can-confirm) {
+                                        root.confirm-connect();
+                                    }
+                                }
+                                key-pressed(event) => {
+                                    if (event.text == Key.Escape) {
+                                        root.close-picker();
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                            }
+                            if root.search-query == "": Text {
+                                width: 100%;
+                                height: 100%;
+                                text: I18n.vi ? "Tìm phiên theo tiêu đề, từ khóa hoặc mã ID..." : "Search sessions by title, keyword, or ID...";
+                                font-size: 12.5px;
+                                color: Theme.text-subtle;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                        if root.search-query != "": Rectangle {
+                            height: 22px;
+                            width: 44px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            background: clr-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
+                            Text {
+                                text: I18n.vi ? "Xóa" : "Clear";
+                                font-size: 10.5px;
+                                color: Theme.text-secondary;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: 100%;
+                                height: 100%;
+                            }
+                            clr-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.search-query = "";
+                                    root.search-changed("");
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Tabs row matching 11-agents-session-picker.png
+                HorizontalLayout {
+                    spacing: 18px;
+                    height: 32px;
+
+                    // Favorites tab
+                    Rectangle {
+                        horizontal-stretch: 0;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            padding-left: 4px;
+                            padding-right: 4px;
+                            VectorIcon {
+                                kind: root.active-tab == 0 ? "star-filled" : "star";
+                                icon-size: 13px;
+                                stroke-color: root.active-tab == 0 ? Theme.accent-blue : Theme.text-muted;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Text {
+                                text: (I18n.vi ? "Yêu thích (" : "Favorites (") + root.favorites-count + ")";
+                                font-size: 12.5px;
+                                font-weight: root.active-tab == 0 ? 700 : 500;
+                                color: root.active-tab == 0 ? Theme.accent-blue : Theme.text-secondary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if root.active-tab == 0: Rectangle {
+                            y: parent.height - 2px;
+                            height: 2px;
+                            width: 100%;
+                            background: Theme.accent-blue;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.set-tab(0); }
+                        }
+                    }
+
+                    // Recent tab
+                    Rectangle {
+                        horizontal-stretch: 0;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            padding-left: 4px;
+                            padding-right: 4px;
+                            VectorIcon {
+                                kind: "clock";
+                                icon-size: 13px;
+                                stroke-color: root.active-tab == 1 ? Theme.accent-blue : Theme.text-muted;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Text {
+                                text: (I18n.vi ? "Gần đây (" : "Recent (") + root.recent-count + ")";
+                                font-size: 12.5px;
+                                font-weight: root.active-tab == 1 ? 700 : 500;
+                                color: root.active-tab == 1 ? Theme.accent-blue : Theme.text-secondary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if root.active-tab == 1: Rectangle {
+                            y: parent.height - 2px;
+                            height: 2px;
+                            width: 100%;
+                            background: Theme.accent-blue;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.set-tab(1); }
+                        }
+                    }
+
+                    // All Sessions tab
+                    Rectangle {
+                        horizontal-stretch: 0;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            padding-left: 4px;
+                            padding-right: 4px;
+                            VectorIcon {
+                                kind: "artifacts";
+                                icon-size: 13px;
+                                stroke-color: root.active-tab == 2 ? Theme.accent-blue : Theme.text-muted;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Text {
+                                text: (I18n.vi ? "Tất cả phiên (" : "All Sessions (") + root.all-count + ")";
+                                font-size: 12.5px;
+                                font-weight: root.active-tab == 2 ? 700 : 500;
+                                color: root.active-tab == 2 ? Theme.accent-blue : Theme.text-secondary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if root.active-tab == 2: Rectangle {
+                            y: parent.height - 2px;
+                            height: 2px;
+                            width: 100%;
+                            background: Theme.accent-blue;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.set-tab(2); }
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            // Error / Selection Hint strip
+            if root.error-text != "": Rectangle {
+                height: 34px;
+                background: Theme.status-red-bg;
+                HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    spacing: 8px;
+                    VectorIcon { kind: "alert"; icon-size: 13px; stroke-color: Theme.status-red; y: (parent.height - self.height) / 2; }
+                    Text {
+                        text: root.error-text;
+                        font-size: 11.5px;
+                        color: Theme.status-red;
+                        vertical-alignment: center;
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // Table Header
+            Rectangle {
+                height: 30px;
+                background: Theme.bg-subtle;
+                HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 26px;
+                    spacing: 10px;
+                    Rectangle {
+                        width: 24px;
+                        VectorIcon { kind: "star-filled"; icon-size: 12px; stroke-color: #eab308; x: 6px; y: (parent.height - self.height) / 2; }
+                    }
+                    Text {
+                        text: root.provider-kind == "codex"
+                            ? (I18n.vi ? "Tiêu đề phiên (Thread)" : "Session Title (Thread)")
+                            : (I18n.vi ? "Tiêu đề phiên (Hội thoại)" : "Session Title (Conversation)");
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: I18n.vi ? "Lần dùng cuối" : "Last Used";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        width: 108px;
+                    }
+                    Text {
+                        text: I18n.vi ? "Khả dụng" : "Availability";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        width: 96px;
+                    }
+                    Text {
+                        text: I18n.vi ? "Slot đang gắn" : "Assigned Slot";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        width: 116px;
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.border-subtle; }
+            }
+
+            // Scrollable Session List
+            list-sv := ScrollView {
+                vertical-stretch: 1;
+                min-height: 0px;
+                preferred-height: 0px;
+                content-width: list-sv.visible-width;
+
+                VerticalLayout {
+                    width: list-sv.visible-width - 8px;
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 6px;
+                    padding-bottom: 8px;
+                    spacing: 4px;
+                    alignment: start;
+
+                    if root.loading && root.rows.length == 0: Rectangle {
+                        height: 110px;
+                        Text {
+                            text: I18n.vi
+                                ? ("Đang quét danh sách " + (root.provider-kind == "codex" ? "luồng Codex..." : "phiên AGY..."))
+                                : ("Enumerating native " + (root.provider-kind == "codex" ? "Codex threads..." : "AGY conversations..."));
+                            font-size: 12.5px;
+                            color: Theme.text-muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            width: 100%;
+                            height: 100%;
+                        }
+                    }
+
+                    if !root.loading && root.rows.length == 0: Rectangle {
+                        height: 120px;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 6px;
+                            Text {
+                                text: root.active-tab == 0
+                                    ? (I18n.vi ? "Chưa có phiên yêu thích nào" : "No Favorite Sessions Yet")
+                                    : (root.search-query != ""
+                                        ? (I18n.vi ? "Không tìm thấy phiên phù hợp" : "No Matching Sessions Found")
+                                        : (I18n.vi ? "Chưa có phiên nào" : "No Sessions Found"));
+                                font-size: 13px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: root.active-tab == 0
+                                    ? (I18n.vi ? "Nhấn biểu tượng ngôi sao ở Gần đây hoặc Tất cả phiên để ghim cố định." : "Click the star on any session in Recent or All Sessions to pin it across restarts.")
+                                    : (I18n.vi ? "Nhấn Làm mới để quét lại danh sách hoặc + Tạo mới để mở phiên trò chuyện mới." : "Click Refresh to re-enumerate native sessions or + New to start a fresh conversation.");
+                                font-size: 11.5px;
+                                color: Theme.text-muted;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    for row in root.rows: Rectangle {
+                        property <bool> is-selected: row.session-id == root.selected-session-id;
+                        height: 52px;
+                        border-radius: 9px;
+                        border-width: is-selected ? 1.5px : 1px;
+                        background: is-selected ? #eef5ff : (row-ta.has-hover ? Theme.bg-subtle : Theme.bg-surface);
+                        border-color: is-selected ? Theme.accent-blue : Theme.border-subtle;
+
+                        // Row selection touch area behind star button
+                        row-ta := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            mouse-cursor: pointer;
+                            clicked => { root.select-row(row.session-id); }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 10px;
+                            spacing: 10px;
+
+                            // Star toggle button (does NOT connect or mutate slot binding!)
+                            Rectangle {
+                                width: 26px;
+                                height: 26px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 6px;
+                                background: star-ta.has-hover ? Theme.bg-hover : transparent;
+                                VectorIcon {
+                                    kind: row.is-favorite ? "star-filled" : "star";
+                                    icon-size: 15px;
+                                    stroke-color: row.is-favorite ? #eab308 : Theme.text-subtle;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                star-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.toggle-favorite(row.session-id); }
+                                }
+                            }
+
+                            // Title + Native ID
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: row.title;
+                                    font-size: 12.5px;
+                                    font-weight: 600;
+                                    color: Theme.text-primary;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: row.session-id;
+                                    font-size: 10.5px;
+                                    color: Theme.text-muted;
+                                    overflow: elide;
+                                }
+                            }
+
+                            // Last Used
+                            Text {
+                                text: row.last-used;
+                                font-size: 11.5px;
+                                color: Theme.text-secondary;
+                                vertical-alignment: center;
+                                width: 108px;
+                                overflow: elide;
+                            }
+
+                            // Availability pill
+                            HorizontalLayout {
+                                width: 96px;
+                                alignment: start;
+                                PillBadge {
+                                    text: row.availability-label;
+                                    tone: row.availability-tone;
+                                    show-dot: true;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                            }
+
+                            // Assigned Slot + Lock badge if bound to another slot (`PC-03C`)
+                            HorizontalLayout {
+                                width: 116px;
+                                spacing: 4px;
+                                alignment: start;
+                                if row.assigned-to-other: VectorIcon {
+                                    kind: "lock";
+                                    icon-size: 11px;
+                                    stroke-color: Theme.status-amber;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                if row.assigned-slot-label != "": PillBadge {
+                                    text: row.assigned-slot-label;
+                                    tone: row.assigned-to-other ? "amber" : "blue";
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                if row.assigned-slot-label == "": Text {
+                                    text: "—";
+                                    font-size: 12px;
+                                    color: Theme.text-subtle;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.selection-hint != "": Rectangle {
+                height: 30px;
+                background: Theme.status-amber-bg;
+                Rectangle { y: 0px; height: 1px; width: 100%; background: Theme.status-amber-border; }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 6px;
+                    VectorIcon { kind: "info"; icon-size: 13px; stroke-color: Theme.status-amber; y: (parent.height - self.height) / 2; }
+                    Text {
+                        text: root.selection-hint;
+                        font-size: 11px;
+                        color: Theme.status-amber;
+                        vertical-alignment: center;
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // Footer Actions
+            Rectangle {
+                height: 56px;
+                background: Theme.bg-subtle;
+                Rectangle { y: 0px; height: 1px; width: 100%; background: Theme.border-subtle; }
+
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LightActionButton {
+                            text: root.loading ? (I18n.vi ? "Đang làm mới..." : "Refreshing...") : (I18n.vi ? "Làm mới" : "Refresh");
+                            enabled: !root.loading;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.refresh-list(); }
+                        }
+                        LightActionButton {
+                            text: root.provider-kind == "codex"
+                                ? (I18n.vi ? "+ Thread mới" : "+ New Thread")
+                                : (I18n.vi ? "+ Phiên mới" : "+ New Session");
+                            enabled: !root.loading && !root.slot-busy;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.create-new-session(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LightActionButton {
+                            text: I18n.vi ? "Hủy" : "Cancel";
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.close-picker(); }
+                        }
+                        LightActionButton {
+                            text: I18n.vi ? "Kết nối phiên này" : "Connect to This Session";
+                            primary: true;
+                            enabled: root.can-confirm && !root.slot-busy;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.confirm-connect(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

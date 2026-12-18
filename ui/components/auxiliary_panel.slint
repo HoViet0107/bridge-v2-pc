@@ -1,0 +1,106 @@
+import { ScrollView } from "std-widgets.slint";
+import { I18n, Theme, AuxRowModel } from "../theme.slint";
+import { VectorIcon } from "icons.slint";
+import { PillBadge } from "common.slint";
+
+export component AuxiliaryPanel inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> active-tab: "operations";
+    in property <[AuxRowModel]> rows;
+
+    callback select-tab(string);
+    callback close-panel();
+
+    height: open ? 164px : 0px;
+    vertical-stretch: 0;
+    clip: true;
+    background: Theme.bg-subtle;
+
+    if open: VerticalLayout {
+        Rectangle { height: 1px; background: Theme.border-subtle; }
+
+        Rectangle {
+            height: 34px;
+            background: Theme.bg-muted;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 10px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    height: 25px;
+                    spacing: 4px;
+                    y: (parent.height - self.height) / 2;
+
+                    for tab in [
+                        { id: "operations", label: I18n.vi ? "Thao tác" : "Operations" },
+                        { id: "events", label: I18n.vi ? "Sự kiện" : "Events" },
+                        { id: "evidence", label: I18n.vi ? "Bằng chứng" : "Evidence" },
+                        { id: "diagnostics", label: I18n.vi ? "Chẩn đoán" : "Diagnostics" },
+                    ]: Rectangle {
+                        height: 25px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        background: tab.id == root.active-tab ? Theme.bg-surface : transparent;
+                        border-color: tab.id == root.active-tab ? Theme.border-subtle : transparent;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: tab.label;
+                                font-size: 11.5px;
+                                font-weight: tab.id == root.active-tab ? 600 : 500;
+                                color: tab.id == root.active-tab ? Theme.text-primary : Theme.text-secondary;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.select-tab(tab.id); }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 5px;
+                    background: c-ta.has-hover ? Theme.bg-hover : transparent;
+                    VectorIcon {
+                        kind: "win-close";
+                        icon-size: 12px;
+                        stroke-color: Theme.text-secondary;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    c-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.close-panel(); }
+                    }
+                }
+            }
+        }
+
+        sv := ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                width: sv.visible-width;
+                padding: 10px;
+                spacing: 4px;
+
+                for r in root.rows: HorizontalLayout {
+                    height: 26px;
+                    spacing: 12px;
+                    Text { width: 110px; text: r.code; font-size: 11px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
+                    Text { width: 115px; text: r.category; font-size: 11.5px; color: Theme.text-muted; vertical-alignment: center; }
+                    Text { text: r.message; font-size: 12px; color: Theme.text-secondary; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    PillBadge { text: r.status; tone: "gray"; y: 2px; }
+                }
+            }
+        }
+    }
+}

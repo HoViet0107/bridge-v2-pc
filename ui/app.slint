@@ -1,0 +1,2962 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import {
+    I18n,
+    Theme,
+    DropdownOptionModel,
+    ProjectModel,
+    SummaryLineModel,
+    PendingActionModel,
+    BudgetModel,
+    AgentSlotModel,
+    SessionPickerRowModel,
+    MdInlineRun,
+    MdBlockModel,
+    ChatMessageModel,
+    WorkflowNodeModel,
+    WorkflowEdgeModel,
+    ScopePathItemModel,
+    ScopeCandidateItemModel,
+    ScopeExpansionUiModel,
+    ArtifactModel,
+    SettingsCategoryModel,
+    AuxRowModel,
+    GovernanceRuleModel,
+    GovernanceApprovalModel,
+    GovernanceEvaluationModel,
+    HandoverGateModel,
+    OrchestrationOpModel,
+    ConversationChannelModel,
+    WorkflowPopoverItemModel,
+    PcNotificationModel,
+    BusinessBannerModel,
+} from "theme.slint";
+import { AppHeader } from "components/header.slint";
+import { NavSidebar } from "components/sidebar.slint";
+import { InspectorPanel } from "components/inspector.slint";
+import { AuxiliaryPanel } from "components/auxiliary_panel.slint";
+import { StatusBar } from "components/statusbar.slint";
+import { VectorIcon } from "components/icons.slint";
+import { PillBadge, LightActionButton } from "components/common.slint";
+import { NotificationDrawer } from "components/notification_drawer.slint";
+import { SessionPickerDialog } from "components/session_picker.slint";
+import { ExpandedEditorDialog } from "components/expanded_editor.slint";
+import { AddProjectDialog } from "components/add_project_dialog.slint";
+import { InteractionPage } from "pages/interaction.slint";
+import { WorkflowsPage } from "pages/workflows.slint";
+import { AgentsPage } from "pages/agents.slint";
+import { ArtifactsPage } from "pages/artifacts.slint";
+import { SettingsPage } from "pages/settings.slint";
+
+export {
+    I18n,
+    DropdownOptionModel,
+    ProjectModel,
+    SummaryLineModel,
+    PendingActionModel,
+    BudgetModel,
+    AgentSlotModel,
+    SessionPickerRowModel,
+    MdInlineRun,
+    MdBlockModel,
+    ChatMessageModel,
+    WorkflowNodeModel,
+    WorkflowEdgeModel,
+    ArtifactModel,
+    SettingsCategoryModel,
+    AuxRowModel,
+    GovernanceRuleModel,
+    GovernanceApprovalModel,
+    GovernanceEvaluationModel,
+    HandoverGateModel,
+    OrchestrationOpModel,
+    ScopePathItemModel,
+    ScopeCandidateItemModel,
+    ScopeExpansionUiModel,
+    ConversationChannelModel,
+    WorkflowPopoverItemModel,
+    PcNotificationModel,
+    BusinessBannerModel,
+}
+
+export component MainWindow inherits Window {
+    title: "Bridge V2";
+    icon: @image-url("assets/app-icon-256.png");
+    no-frame: true;
+    preferred-width: 1280px;
+    preferred-height: 780px;
+    min-width: 900px;
+    min-height: 580px;
+    background: Theme.bg-shell;
+
+    // Shell & Real Project Registry State (`X.7`)
+    in-out property <int> active-page: 0;
+    in-out property <[ProjectModel]> registered-projects;
+    in-out property <[DropdownOptionModel]> project-options;
+    in-out property <int> selected-project-index: 0;
+    in-out property <string> selected-project-name: "VidiSub";
+    in-out property <string> selected-project-path: "";
+    in-out property <string> header-breadcrumb-prefix: "Workflow";
+    in-out property <string> header-breadcrumb-context: "No Active Workflow";
+    in-out property <bool> inspector-collapsed: false;
+    in-out property <bool> auxiliary-open: false;
+    in-out property <string> auxiliary-tab: "operations";
+    in-out property <[AuxRowModel]> aux-rows;
+    in-out property <int> connected-slots-count: 0;
+    in-out property <int> total-pending-approvals: 0;
+    in-out property <string> recovery-summary: "Clear";
+    in-out property <string> workspace-status-label: "Available";
+    in-out property <string> workspace-tone: "green";
+    in-out property <string> active-operations-label: "0";
+
+    // Add Project Dialog State (`X.7`)
+    in-out property <bool> add-project-modal-open: false;
+    in-out property <string> add-project-name: "";
+    in-out property <string> add-project-path: "";
+    in-out property <string> add-project-detected-status: "";
+    in-out property <bool> add-project-browsing: false;
+    in-out property <bool> add-project-registering: false;
+    in-out property <string> add-project-error: "";
+
+    // Interaction State (bound to active Agent Slot; drafts isolated per slot in Rust)
+    in-out property <[ChatMessageModel]> chat-messages;
+    in-out property <[DropdownOptionModel]> interaction-slot-options;
+    in-out property <int> interaction-target-index: 0;
+    in-out property <int> interaction-slot-dropdown-index: 1;
+    in-out property <bool> interaction-is-group-chat: false;
+    in-out property <bool> interaction-is-codex-recipient: true;
+    in-out property <string> interaction-target-name: "Codex";
+    in-out property <string> interaction-target-label: "Codex (Slot 1 · Disconnected)";
+    in-out property <string> interaction-target-icon: "codex";
+    in-out property <[DropdownOptionModel]> interaction-linked-task-options;
+    in-out property <int> interaction-linked-task-index: 0;
+    in-out property <string> interaction-linked-task-label: "None (Direct Free Chat)";
+    in-out property <string> interaction-status-badge: "Codex: Disconnected";
+    in-out property <string> interaction-status-tone: "gray";
+    in-out property <bool> interaction-target-connected: false;
+    in-out property <bool> interaction-target-sending: false;
+    in-out property <bool> interaction-target-cancelling: false;
+    in-out property <bool> interaction-target-connecting: false;
+    in-out property <bool> interaction-global-turn-locked: false;
+    in-out property <string> interaction-session-id: "";
+    in-out property <string> interaction-session-short: "";
+    in-out property <string> interaction-session-title: "";
+    in-out property <bool> interaction-history-loading: false;
+    in-out property <bool> interaction-history-has-more: false;
+    in-out property <string> interaction-history-notice: "";
+    in-out property <string> interaction-model-label: "";
+    in-out property <string> interaction-quota-warning: "";
+    in-out property <string> interaction-error-text: "";
+    in-out property <string> interaction-draft: "";
+    in-out property <bool> interaction-metadata-collapsed: false;
+    in-out property <bool> interaction-ask-plan-mode: false;
+    in-out property <bool> interaction-call-subagent-mode: false;
+    in-out property <bool> expanded-editor-open: false;
+    in-out property <string> copied-notice-code: "";
+    in-out property <string> copied-message-key: "";
+    in-out property <string> link-feedback: "";
+    in-out property <int> interaction-scroll-conversation-gen: 0;
+    in-out property <int> interaction-prepend-ready-seq: 0;
+    in-out property <int> interaction-append-seq: 0;
+    in-out property <string> interaction-focus-plan-uid: "";
+    in-out property <int> interaction-focus-plan-seq: 0;
+
+    // Live Provider Runtime Diagnostics & Dual Subscription Quotas (`Stage 3.2 Req C`)
+    in-out property <bool> runtime-detecting: false;
+    in-out property <bool> quota-refreshing: false;
+    in-out property <string> codex-status-label: "Disconnected";
+    in-out property <string> codex-tone: "gray";
+    in-out property <string> codex-exe-label: "Not detected yet";
+    in-out property <string> codex-version-label: "";
+    in-out property <string> codex-quota-summary: "";
+    in-out property <string> agy-status-label: "Disconnected";
+    in-out property <string> agy-tone: "gray";
+    in-out property <string> agy-exe-label: "Not detected yet";
+    in-out property <string> agy-version-label: "";
+    in-out property <string> agy-quota-summary: "";
+    in-out property <string> sqlite-db-path: "";
+
+    // Compact NavSidebar `5h` + `Weekly` Quota Properties (`Codex Pro` & `AGY Ultra`)
+    in-out property <string> codex-5h-pct: "—";
+    in-out property <int> codex-5h-val: -1;
+    in-out property <string> codex-5h-arc: "";
+    in-out property <string> codex-5h-tone: "gray";
+    in-out property <string> codex-5h-pill: "";
+    in-out property <string> codex-wk-pct: "—";
+    in-out property <int> codex-wk-val: -1;
+    in-out property <string> codex-wk-arc: "";
+    in-out property <string> codex-wk-tone: "gray";
+    in-out property <string> codex-wk-pill: "";
+    in-out property <string> agy-5h-pct: "—";
+    in-out property <int> agy-5h-val: -1;
+    in-out property <string> agy-5h-arc: "";
+    in-out property <string> agy-5h-tone: "gray";
+    in-out property <string> agy-5h-pill: "";
+    in-out property <string> agy-wk-pct: "—";
+    in-out property <int> agy-wk-val: -1;
+    in-out property <string> agy-wk-arc: "";
+    in-out property <string> agy-wk-tone: "gray";
+    in-out property <string> agy-wk-pill: "";
+
+    // Root-Level Floating Dark Quota Hover Pill (`#111827`, zero sidebar clipping!)
+    in-out property <string> hovered-quota-pill-text: "";
+    in-out property <length> hovered-quota-pill-y: 0px;
+
+    // Root-Level Compact Bottom-Right ActionToast (2.5s feedback for Copy/Save/Sync)
+    in-out property <bool> toast-visible: false;
+    in-out property <string> toast-tone: "green";
+    in-out property <string> toast-title: "";
+    in-out property <string> toast-body: "";
+    in-out property <int> toast-target-page: -1;
+    in-out property <int> toast-target-slot: -1;
+
+    // Redesign PC Shell Popovers, Notification Center & BusinessBanner (`PC-01..04`, `PC-NOTIF-01..10`)
+    in-out property <bool> project-popover-open: false;
+    in-out property <bool> workflow-popover-open: false;
+    in-out property <bool> quotas-popover-open: false;
+    in-out property <bool> notif-drawer-open: false;
+    in-out property <string> notif-active-filter: "all";
+    in-out property <int> notif-unread-count: 0;
+    in-out property <int> notif-action-count: 0;
+    in-out property <bool> notif-quiet-hours-active: false;
+    in-out property <string> notif-quiet-hours-range: "23:00–07:00";
+    in-out property <bool> notif-paused: false;
+    in-out property <[PcNotificationModel]> pc-notifications;
+    in-out property <bool> notif-has-detail: false;
+    in-out property <PcNotificationModel> notif-selected-detail;
+    in-out property <BusinessBannerModel> business-banner;
+    in-out property <[ConversationChannelModel]> conversation-channels;
+    in-out property <[DropdownOptionModel]> art-validity-filter-options;
+    in-out property <int> art-selected-validity-filter-index: 0;
+    in-out property <string> art-selected-validity-filter-label: "Tất cả hiệu lực";
+    in-out property <[MdBlockModel]> selected-artifact-blocks;
+    in-out property <string> header-slot-summary-label: "5/6 Slot";
+
+    // Detailed Settings Notification & Quiet Hours states (`PC-NOTIF-08 / 09`)
+    in-out property <bool> settings-desktop-banner-enabled: true;
+    in-out property <bool> settings-quiet-hours-enabled: false;
+    in-out property <string> settings-quiet-hours-start: "23:00";
+    in-out property <string> settings-quiet-hours-end: "07:00";
+    in-out property <bool> settings-quiet-hours-allow-n4: true;
+    in-out property <bool> settings-notify-agent-reply: true;
+    in-out property <bool> settings-notify-plan-ready: true;
+    in-out property <bool> settings-notify-permission-wait: true;
+    in-out property <bool> settings-notify-scope-expansion: true;
+    in-out property <bool> settings-notify-user-acceptance: true;
+    in-out property <bool> settings-notify-workflow-done-or-blocked: true;
+    in-out property <bool> settings-notify-connection-issue: true;
+    in-out property <bool> settings-notify-internal-n0: false;
+
+    // Session Picker Overlay State
+    in-out property <bool> picker-open: false;
+    in-out property <string> picker-provider-kind: "codex";
+    in-out property <string> picker-slot-label: "Slot 1 · Codex";
+    in-out property <int> picker-tab: 1;
+    in-out property <int> picker-favorites-count: 0;
+    in-out property <int> picker-recent-count: 0;
+    in-out property <int> picker-all-count: 0;
+    in-out property <string> picker-search: "";
+    in-out property <[SessionPickerRowModel]> picker-rows;
+    in-out property <string> picker-selected-session-id: "";
+    in-out property <bool> picker-can-confirm: false;
+    in-out property <string> picker-selection-hint: "";
+    in-out property <bool> picker-loading: false;
+    in-out property <bool> picker-slot-busy: false;
+    in-out property <string> picker-error-text: "";
+
+    // Workflows & Orchestration State
+    in-out property <[DropdownOptionModel]> wf-task-options;
+    in-out property <int> wf-selected-task-index: 0;
+    in-out property <string> wf-selected-task-label: "No active workflow";
+    in-out property <[DropdownOptionModel]> execution-mode-options;
+    in-out property <int> exec-mode-index: 1;
+    in-out property <string> exec-mode-label: "Step-by-Step (Manual)";
+    in-out property <string> wf-run-button-label: "Run Step";
+    in-out property <bool> wf-can-run-primary: false;
+    in-out property <bool> wf-action-busy: false;
+    in-out property <string> wf-action-busy-label: "";
+    in-out property <string> wf-layout-style: "horizontal";
+    in-out property <string> wf-banner-kind: "";
+    in-out property <string> wf-banner-text: "";
+    in-out property <bool> wf-needs-reassessment: false;
+    in-out property <string> wf-reassessment-budget-label: "0/2";
+    in-out property <int> workflow-completed-steps: 0;
+    in-out property <int> workflow-total-steps: 4;
+    in-out property <[WorkflowNodeModel]> workflow-nodes;
+    in-out property <[WorkflowEdgeModel]> workflow-edges;
+    in-out property <int> selected-node-index: -1;
+    in-out property <bool> has-selected-node: false;
+    in-out property <WorkflowNodeModel> selected-node;
+    in-out property <bool> wf-pan-mode: false;
+    in-out property <int> wf-zoom-percent: 100;
+    in-out property <length> wf-pan-x: 0px;
+    in-out property <length> wf-pan-y: 0px;
+
+    // Inspector Selected Step + Acceptance Checklist + Pending Actions
+    in-out property <string> inspector-step-heading: "Selected Step";
+    in-out property <string> inspector-step-agent: "None";
+    in-out property <string> inspector-step-targets: "—";
+    in-out property <string> inspector-readiness-summary: "Ready to check";
+    in-out property <string> inspector-readiness-tone: "gray";
+    in-out property <string> inspector-readiness-blocker: "";
+    in-out property <bool> inspector-can-retry-selected-step: false;
+    in-out property <bool> wf-codex-connected-for-mediation: false;
+    in-out property <bool> wf-can-accept-existing-targets: false;
+    in-out property <bool> wf-can-fast-accept-verified: false;
+    in-out property <bool> wf-fast-accept-has-unpassed-cases: false;
+    in-out property <string> wf-fast-accept-warning-note: "";
+    in-out property <bool> fast-accept-confirm-open: false;
+    in-out property <bool> orch-task-tech-accepted: false;
+    in-out property <bool> orch-task-user-accepted: false;
+    in-out property <bool> orch-can-vcp-commit: false;
+    in-out property <string> orch-vcp-commit-summary: "";
+    in-out property <string> write-holder-slot-id: "";
+    in-out property <[PendingActionModel]> inspector-pending-actions;
+
+    // Orchestration Control & Status
+    in-out property <string> orch-control-label: "READY";
+    in-out property <string> orch-control-tone: "green";
+    in-out property <bool> orch-controls-active: false;
+    in-out property <bool> orch-can-pause: false;
+    in-out property <bool> orch-is-paused: false;
+    in-out property <bool> orch-pause-requested: false;
+    in-out property <bool> orch-can-cancel: false;
+    in-out property <bool> orch-is-cancelling: false;
+    in-out property <bool> project-switch-locked: false;
+    in-out property <string> orch-active-exec-owner: "None";
+    in-out property <string> orch-active-write-owner: "None";
+    in-out property <string> orch-task-state-label: "No Active Workflow";
+    in-out property <string> orch-task-state-tone: "gray";
+    in-out property <bool> orch-has-active-task: false;
+    in-out property <string> active-workflow-title: "No Active Workflow";
+
+    // Agents State (Fixed 5 Approved Persistent Slots)
+    in-out property <[AgentSlotModel]> agent-slots;
+    in-out property <int> selected-agent-index: 0;
+    in-out property <AgentSlotModel> selected-agent;
+    in-out property <int> agents-detail-tab: 0;
+    in-out property <[BudgetModel]> shared-budgets;
+    in-out property <[DropdownOptionModel]> agent-provider-options;
+    in-out property <int> agent-selected-provider-index: 0;
+    in-out property <[DropdownOptionModel]> agent-model-options;
+    in-out property <int> agent-selected-model-index: 0;
+    in-out property <[DropdownOptionModel]> agent-effort-options;
+    in-out property <int> agent-selected-effort-index: 0;
+    in-out property <[DropdownOptionModel]> agent-role-options;
+    in-out property <int> agent-selected-role-index: 0;
+
+    // Governance / Permissions State
+    in-out property <string> gov-slot-assigned-role-label: "Chief Supervisor";
+    in-out property <string> gov-slot-authority-label: "Technical Authority";
+    in-out property <string> gov-slot-ownership-label: "Idle (No active write lock)";
+    in-out property <string> gov-slot-ownership-tone: "gray";
+    in-out property <bool> gov-slot-needs-ownership-reconcile: false;
+    in-out property <string> gov-reconcile-note: "";
+    in-out property <string> gov-reconcile-feedback: "";
+    in-out property <bool> gov-reconcile-feedback-error: false;
+    in-out property <[GovernanceRuleModel]> gov-applicable-rules;
+    in-out property <[GovernanceApprovalModel]> gov-approvals;
+
+    // Live Artifacts State
+    in-out property <[ArtifactModel]> artifacts;
+    in-out property <int> selected-artifact-index: 0;
+    in-out property <bool> has-selected-artifact: false;
+    in-out property <ArtifactModel> selected-artifact;
+    in-out property <[DropdownOptionModel]> art-task-filter-options;
+    in-out property <int> art-selected-task-filter-index: 0;
+    in-out property <string> art-selected-task-filter-label: "All Tasks (0)";
+    in-out property <[DropdownOptionModel]> art-type-filter-options;
+    in-out property <int> art-selected-type-filter-index: 0;
+    in-out property <string> art-selected-type-filter-label: "All Work Products";
+    in-out property <string> artifact-search: "";
+    in-out property <bool> artifact-grid-view: false;
+
+    // Durable Settings State (`app_settings` + 3rd-column Current Configuration summary)
+    in-out property <[SettingsCategoryModel]> settings-categories;
+    in-out property <int> selected-settings-category: 0;
+    in-out property <string> settings-category-title: "General";
+    in-out property <string> settings-category-description: "";
+    in-out property <[SummaryLineModel]> settings-summary-lines;
+    in-out property <int> settings-language-index: 0;
+    in-out property <int> settings-startup-index: 0;
+    in-out property <bool> settings-auto-save-layout: true;
+    in-out property <bool> settings-notifications: true;
+    in-out property <bool> settings-sound-notifications: true;
+    in-out property <string> settings-default-workspace-path: "";
+    in-out property <int> settings-keep-logs-index: 1;
+    in-out property <int> settings-wf-style-index: 0;
+    in-out property <bool> settings-auto-sequence: true;
+    in-out property <bool> settings-notify-handoff: true;
+    in-out property <bool> settings-confirm-commands: true;
+    in-out property <bool> settings-confirm-deps: true;
+    in-out property <bool> settings-vcp-local-commit: false;
+    in-out property <int> settings-diag-level-index: 1;
+    in-out property <bool> settings-bridge-docs-enabled: true;
+    in-out property <string> settings-bridge-docs-folder: ".bridge";
+    in-out property <bool> settings-bridge-docs-auto-gitignore: true;
+    in-out property <string> settings-bridge-gitignore-status-label: "";
+    in-out property <string> settings-bridge-gitignore-status-tone: "gray";
+    in-out property <string> settings-bridge-exported-plans-label: "";
+    in-out property <string> settings-feedback: "";
+    in-out property <string> settings-warning-text: "";
+    in-out property <bool> settings-can-reset-budgets-used: true;
+    in-out property <bool> settings-default-workspace-browsing: false;
+    in-out property <bool> settings-busy: false;
+    in-out property <string> settings-busy-kind: "";
+    in-out property <string> settings-evidence-handover-bytes-input: "3600";
+    in-out property <string> settings-reassessment-threshold-input: "2";
+    in-out property <string> settings-translator-timeout-input: "180";
+    in-out property <string> settings-toast-duration-input: "6";
+    in-out property <string> settings-max-journal-rows-input: "2000";
+    in-out property <string> settings-budget-planning-rev-input: "5";
+    in-out property <string> settings-budget-impl-rev-input: "5";
+    in-out property <string> settings-budget-dyn-replan-input: "3";
+    in-out property <string> settings-budget-transport-retry-input: "3";
+    in-out property <string> settings-budget-reassessment-input: "2";
+    in-out property <bool> settings-mobile-sync-enabled: false;
+    in-out property <string> settings-mobile-sync-port-input: "47821";
+    in-out property <string> settings-mobile-sync-status-label: "";
+    in-out property <string> settings-mobile-sync-status-tone: "gray";
+    in-out property <image> settings-mobile-qr-image;
+    in-out property <string> settings-mobile-pin-display: "---";
+    in-out property <string> settings-mobile-pairing-uri: "";
+    in-out property <string> settings-mobile-paired-summary: "";
+    in-out property <int> settings-mobile-paired-count: 0;
+    in-out property <bool> settings-mobile-ntfy-enabled: false;
+    in-out property <string> settings-mobile-ntfy-server: "https://ntfy.sh";
+    in-out property <string> settings-mobile-ntfy-topic: "";
+
+    // Shell, Project Registry & Navigation Callbacks
+    callback navigate(int);
+    callback select-project(int, string);
+    callback open-add-project-modal();
+    callback close-add-project-modal();
+    callback add-project-path-edited(string);
+    callback browse-add-project-folder();
+    callback confirm-add-project(string, string);
+    callback remove-registered-project(string);
+    callback toggle-inspector();
+    callback toggle-auxiliary();
+    callback select-aux-tab(string);
+    callback copy-text(string);
+    callback open-link(string);
+    callback detect-runtimes();
+    callback minimize-window();
+    callback toggle-maximize-window();
+    callback close-window();
+    callback drag-window(length, length);
+
+    // Interaction Callbacks
+    callback select-target-slot(int);
+    callback select-target-slot-option(int, string);
+    callback copy-message(string, string);
+    callback select-linked-task(int, string);
+    callback interaction-draft-edited(string);
+    callback open-expanded-editor();
+    callback close-expanded-editor();
+    callback load-older-history();
+    callback send-interaction-message();
+    callback cancel-active-operation();
+    callback open-agents-page();
+    callback go-to-interaction(int);
+    callback approve-plan-and-start(string);
+    callback create-plan-only(string);
+    callback request-plan-revision(string);
+    callback open-plan-workflow(string);
+    callback act-on-pending-action(string, string);
+    callback request-translate(string, string);
+
+    // Workflows & Orchestration Callbacks
+    callback wf-select-task(int, string);
+    callback select-execution-mode(int, string);
+    callback wf-run-primary();
+    callback orch-toggle-pause-resume();
+    callback orch-cancel();
+    callback select-workflow-node(int);
+    callback wf-banner-approve-write();
+    callback wf-banner-view-policy();
+    callback wf-banner-configure-slot();
+    callback wf-banner-reconcile();
+    callback wf-banner-requeue();
+    callback wf-banner-retry-failed();
+    callback wf-resolve-via-codex();
+    callback wf-user-grant-and-rerun();
+    callback wf-accept-existing-and-verify();
+    callback wf-banner-reassess();
+    callback wf-banner-accept-tech();
+    callback wf-banner-accept-user();
+    callback wf-banner-vcp-commit();
+    callback wf-fast-accept-verified();
+    callback inspector-retry-selected-step();
+
+    // Flowcard Scope Expansion State & Callbacks
+    in-out property <ScopeExpansionUiModel> scope-expansion;
+    in-out property <[ScopePathItemModel]> scope-current-items;
+    in-out property <[ScopePathItemModel]> scope-after-items;
+    in-out property <[ScopeCandidateItemModel]> scope-candidate-items;
+    in-out property <int> scope-selected-candidate-count: 0;
+    in-out property <bool> scope-can-request-manual: false;
+    in-out property <bool> scope-modal-open: false;
+    in-out property <bool> scope-modal-details-expanded: false;
+    in-out property <bool> scope-modal-busy: false;
+    in-out property <string> scope-modal-error: "";
+    in-out property <string> scope-flowcard-error: "";
+    in-out property <string> scope-modal-frozen-base-paths-csv: "";
+    in-out property <bool> scope-modal-drift-detected: false;
+    in-out property <bool> manual-scope-modal-open: false;
+    in-out property <string> manual-scope-search-query: "";
+    in-out property <[ScopeCandidateItemModel]> workspace-picker-items;
+    in-out property <int> workspace-picker-selected-count: 0;
+    in-out property <string> manual-scope-path-input: "";
+    in-out property <string> manual-scope-reason-input: "";
+    in-out property <string> manual-scope-error: "";
+
+    public function focus-scope-modal() {
+        scope-modal-focus.focus();
+    }
+
+    public function focus-manual-scope-modal() {
+        manual-scope-focus.focus();
+    }
+
+    callback open-scope-expansion-modal();
+    callback close-scope-expansion-modal();
+    callback toggle-scope-candidate(int);
+    callback decide-scope-expansion(string, bool, string, bool);
+    callback run-repair-after-scope(string, string);
+    callback open-manual-scope-modal();
+    callback close-manual-scope-modal();
+    callback search-workspace-picker(string);
+    callback toggle-workspace-picker-item(int);
+    callback submit-manual-scope-request(string, string);
+    callback confirm-fast-accept-with-warning();
+
+    // Agent Slot & Governance Callbacks
+    callback select-agent(int);
+    callback open-session-picker(int);
+    callback create-new-session-for-slot(int);
+    callback connect-slot(int);
+    callback disconnect-slot(int);
+    callback reconnect-slot(int);
+    callback unbind-slot(int);
+    callback select-slot-provider(int, string);
+    callback select-slot-model(int, int, string);
+    callback select-slot-effort(int, int, string);
+    callback select-slot-role(int, int, string);
+    callback clear-flexible-context();
+    callback acknowledge-unknown(int);
+    callback gov-request-write-approval(int);
+    callback gov-approve-request(string);
+    callback gov-approve-conditional(string);
+    callback gov-reject-request(string);
+    callback gov-revoke-request(string);
+    callback gov-reconcile-ownership(int, string);
+
+    // Session Picker Callbacks
+    callback close-session-picker();
+    callback picker-set-tab(int);
+    callback picker-search-changed(string);
+    callback picker-select-row(string);
+    callback picker-toggle-favorite(string);
+    callback picker-refresh-list();
+    callback picker-create-new-session();
+    callback picker-confirm-connect();
+
+    // Artifacts & Settings Callbacks
+    callback select-artifact(int);
+    callback art-select-task-filter(int, string);
+    callback art-select-type-filter(int, string);
+    callback set-artifact-search(string);
+    callback select-settings-category(int);
+    callback update-app-setting(string, string);
+    callback browse-default-workspace-folder();
+    callback reset-settings-default();
+    callback save-settings-changes();
+    callback refresh-quotas();
+    callback test-notification();
+    callback toast-clicked();
+    callback toast-dismissed();
+    callback ensure-bridge-gitignore();
+    callback sync-bridge-docs();
+    callback open-bridge-docs-folder();
+    callback cleanup-finished-tasks(bool);
+    callback commit-tunable-constant(string, string);
+    callback commit-budget-limit(string, string);
+    callback reset-budgets-used();
+    callback restore-default-budget-limits();
+    callback regenerate-mobile-pairing();
+    callback revoke-mobile-devices();
+    callback test-mobile-push();
+    callback rotate-ntfy-topic();
+
+    // Redesign PC Artifacts Validity Filter & Notification Drawer Callbacks
+    callback art-select-validity-filter(int, string);
+    callback notif-select-filter(string);
+    callback notif-mark-all-read();
+    callback notif-open-detail(string);
+    callback notif-back-to-list();
+    callback notif-execute-cta(string);
+    callback business-banner-cta();
+    callback business-banner-dismiss();
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(ev) => {
+            if (ev.modifiers.control && ev.modifiers.shift && (ev.text == "n" || ev.text == "N")) {
+                root.notif-drawer-open = !root.notif-drawer-open;
+                root.project-popover-open = false;
+                root.workflow-popover-open = false;
+                root.quotas-popover-open = false;
+                return accept;
+            }
+            if (ev.text == Key.Escape) {
+                if (root.quotas-popover-open) {
+                    root.quotas-popover-open = false;
+                    return accept;
+                }
+                if (root.workflow-popover-open) {
+                    root.workflow-popover-open = false;
+                    return accept;
+                }
+                if (root.project-popover-open) {
+                    root.project-popover-open = false;
+                    return accept;
+                }
+                if (root.notif-drawer-open) {
+                    root.notif-drawer-open = false;
+                    return accept;
+                }
+            }
+            return reject;
+        }
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        spacing: 0px;
+
+        AppHeader {
+            project-options: root.project-options;
+            selected-project-index: root.selected-project-index;
+            selected-project-name: root.selected-project-name;
+            breadcrumb-prefix: root.header-breadcrumb-prefix;
+            breadcrumb-context: root.header-breadcrumb-context;
+            active-workflow-label: root.orch-has-active-task ? root.active-workflow-title : "";
+            workflow-count: root.wf-task-options.length;
+            orch-status-label: root.orch-control-label;
+            orch-status-tone: root.orch-control-tone;
+            orch-controls-active: root.orch-controls-active;
+            orch-can-pause: root.orch-can-pause;
+            orch-is-paused: root.orch-is-paused;
+            orch-pause-requested: root.orch-pause-requested;
+            orch-can-cancel: root.orch-can-cancel;
+            orch-is-cancelling: root.orch-is-cancelling;
+            project-switch-locked: root.project-switch-locked;
+            show-inspector-toggle: root.active-page == 0 || root.active-page == 1 || root.active-page == 3;
+            inspector-collapsed: root.inspector-collapsed;
+            project-popover-open: root.project-popover-open;
+            workflow-popover-open: root.workflow-popover-open;
+            notif-drawer-open: root.notif-drawer-open;
+            notif-unread-count: root.notif-unread-count;
+            notif-action-count: root.notif-action-count;
+            notif-quiet-hours-active: root.notif-quiet-hours-active;
+            notif-paused: root.notif-paused;
+            slot-summary-label: root.header-slot-summary-label;
+            project-selected(idx, id) => { root.select-project(idx, id); }
+            toggle-project-popover => {
+                root.project-popover-open = !root.project-popover-open;
+                root.workflow-popover-open = false;
+                root.quotas-popover-open = false;
+            }
+            toggle-workflow-popover => {
+                root.workflow-popover-open = !root.workflow-popover-open;
+                root.project-popover-open = false;
+                root.quotas-popover-open = false;
+            }
+            toggle-notification-drawer => {
+                root.notif-drawer-open = !root.notif-drawer-open;
+                root.project-popover-open = false;
+                root.workflow-popover-open = false;
+                root.quotas-popover-open = false;
+            }
+            toggle-pause-resume => { root.orch-toggle-pause-resume(); }
+            cancel-orchestration => { root.orch-cancel(); }
+            toggle-inspector => { root.toggle-inspector(); }
+            minimize-window => { root.minimize-window(); }
+            toggle-maximize-window => { root.toggle-maximize-window(); }
+            close-window => { root.close-window(); }
+            drag-window(dx, dy) => { root.drag-window(dx, dy); }
+        }
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            min-height: 0px;
+            min-width: 0px;
+            spacing: 0px;
+
+            NavSidebar {
+                active-page: root.active-page;
+                compact: root.width < 1080px;
+                projects: root.registered-projects;
+                total-pending-approvals: root.total-pending-approvals;
+                quota-refreshing: root.quota-refreshing;
+                quotas-popover-open: root.quotas-popover-open;
+                codex-5h-pct: root.codex-5h-pct;
+                codex-5h-val: root.codex-5h-val;
+                codex-5h-arc: root.codex-5h-arc;
+                codex-5h-tone: root.codex-5h-tone;
+                codex-5h-pill: root.codex-5h-pill;
+                codex-wk-pct: root.codex-wk-pct;
+                codex-wk-val: root.codex-wk-val;
+                codex-wk-arc: root.codex-wk-arc;
+                codex-wk-tone: root.codex-wk-tone;
+                codex-wk-pill: root.codex-wk-pill;
+                agy-5h-pct: root.agy-5h-pct;
+                agy-5h-val: root.agy-5h-val;
+                agy-5h-arc: root.agy-5h-arc;
+                agy-5h-tone: root.agy-5h-tone;
+                agy-5h-pill: root.agy-5h-pill;
+                agy-wk-pct: root.agy-wk-pct;
+                agy-wk-val: root.agy-wk-val;
+                agy-wk-arc: root.agy-wk-arc;
+                agy-wk-tone: root.agy-wk-tone;
+                agy-wk-pill: root.agy-wk-pill;
+                navigate(p) => { root.navigate(p); }
+                select-project-by-id(id) => { root.select-project(-1, id); }
+                open-add-project => { root.open-add-project-modal(); }
+                refresh-quotas => { root.refresh-quotas(); }
+                toggle-quotas-popover => {
+                    root.quotas-popover-open = !root.quotas-popover-open;
+                    root.project-popover-open = false;
+                    root.workflow-popover-open = false;
+                }
+                quota-hover-changed(hovered, txt, py) => {
+                    if hovered {
+                        root.hovered-quota-pill-text = txt;
+                        root.hovered-quota-pill-y = py;
+                    } else if root.hovered-quota-pill-text == txt {
+                        root.hovered-quota-pill-text = "";
+                    }
+                }
+            }
+
+            // Center Workspace Column (Main Page + Collapsible Auxiliary Panel)
+            VerticalLayout {
+                min-width: 0px;
+                preferred-width: 0px;
+                min-height: 0px;
+                horizontal-stretch: 1;
+                vertical-stretch: 1;
+                spacing: 0px;
+
+                Rectangle {
+                    min-width: 0px;
+                    preferred-width: 0px;
+                    min-height: 0px;
+                    preferred-height: 0px;
+                    vertical-stretch: 1;
+                    clip: true;
+                    background: Theme.bg-shell;
+
+                    InteractionPage {
+                        x: 0px;
+                        y: 0px;
+                        width: 100%;
+                        height: 100%;
+                        visible: root.active-page == 0;
+                        messages: root.chat-messages;
+                        channels: root.conversation-channels;
+                        slot-options: root.interaction-slot-options;
+                        target-index: root.interaction-target-index;
+                        slot-dropdown-index: root.interaction-slot-dropdown-index;
+                        is-group-chat: root.interaction-is-group-chat;
+                        is-codex-recipient: root.interaction-is-codex-recipient;
+                        target-slot-name: root.interaction-target-name;
+                        target-slot-label: root.interaction-target-label;
+                        target-slot-icon: root.interaction-target-icon;
+                        project-options: root.project-options;
+                        selected-project-index: root.selected-project-index;
+                        selected-project-name: root.selected-project-name;
+                        linked-task-options: root.interaction-linked-task-options;
+                        linked-task-index: root.interaction-linked-task-index;
+                        linked-task-label: root.interaction-linked-task-label;
+                        status-badge-text: root.interaction-status-badge;
+                        status-badge-tone: root.interaction-status-tone;
+                        target-connected: root.interaction-target-connected;
+                        target-sending: root.interaction-target-sending;
+                        target-cancelling: root.interaction-target-cancelling;
+                        target-connecting: root.interaction-target-connecting;
+                        global-turn-locked: root.interaction-global-turn-locked;
+                        active-session-id: root.interaction-session-id;
+                        active-session-short: root.interaction-session-short;
+                        active-session-title: root.interaction-session-title;
+                        history-loading: root.interaction-history-loading;
+                        history-has-more: root.interaction-history-has-more;
+                        history-notice: root.interaction-history-notice;
+                        model-label: root.interaction-model-label;
+                        quota-warning: root.interaction-quota-warning;
+                        error-text: root.interaction-error-text;
+                        copied-notice-code: root.copied-notice-code;
+                        copied-message-key: root.copied-message-key;
+                        link-feedback: root.link-feedback;
+                        scroll-conversation-gen: root.interaction-scroll-conversation-gen;
+                        prepend-ready-seq: root.interaction-prepend-ready-seq;
+                        append-seq: root.interaction-append-seq;
+                        focus-plan-uid <=> root.interaction-focus-plan-uid;
+                        focus-plan-seq: root.interaction-focus-plan-seq;
+                        metadata-collapsed <=> root.interaction-metadata-collapsed;
+                        ask-plan-mode <=> root.interaction-ask-plan-mode;
+                        call-subagent-mode <=> root.interaction-call-subagent-mode;
+                        draft-text <=> root.interaction-draft;
+                        select-target-slot(idx) => { root.select-target-slot(idx); }
+                        select-target-slot-option(idx, id) => { root.select-target-slot-option(idx, id); }
+                        select-project(idx, id) => { root.select-project(idx, id); }
+                        select-linked-task(idx, id) => { root.select-linked-task(idx, id); }
+                        draft-edited(t) => { root.interaction-draft-edited(t); }
+                        open-expanded-editor => { root.open-expanded-editor(); }
+                        load-older-history => { root.load-older-history(); }
+                        send-message => { root.send-interaction-message(); }
+                        cancel-active => { root.cancel-active-operation(); }
+                        open-agents => { root.open-agents-page(); }
+                        new-codex-thread => { root.create-new-session-for-slot(0); }
+                        approve-plan-and-start(uid) => { root.approve-plan-and-start(uid); }
+                        create-plan-only(uid) => { root.create-plan-only(uid); }
+                        request-plan-revision(title) => { root.request-plan-revision(title); }
+                        open-plan-workflow(tid) => { root.open-plan-workflow(tid); }
+                        copy-text(txt) => { root.copy-text(txt); }
+                        copy-message(key, txt) => { root.copy-message(key, txt); }
+                        open-link(url) => { root.open-link(url); }
+                        request-translate(key, txt) => { root.request-translate(key, txt); }
+                    }
+
+                    if root.active-page == 1: WorkflowsPage {
+                        width: 100%;
+                        height: 100%;
+                        selected-project-name: root.selected-project-name;
+                        task-options: root.wf-task-options;
+                        selected-task-index: root.wf-selected-task-index;
+                        selected-task-label: root.wf-selected-task-label;
+                        task-state-label: root.orch-task-state-label;
+                        task-state-tone: root.orch-task-state-tone;
+                        has-active-task: root.orch-has-active-task;
+                        completed-steps: root.workflow-completed-steps;
+                        total-steps: root.workflow-total-steps;
+                        task-user-accepted: root.orch-task-user-accepted;
+                        mode-options: root.execution-mode-options;
+                        selected-mode-index: root.exec-mode-index;
+                        selected-mode-label: root.exec-mode-label;
+                        run-button-label: root.wf-run-button-label;
+                        can-run-primary: root.wf-can-run-primary;
+                        action-busy: root.wf-action-busy;
+                        action-busy-label: root.wf-action-busy-label;
+                        layout-style: root.wf-layout-style;
+                        banner-kind: root.wf-banner-kind;
+                        banner-text: root.wf-banner-text;
+                        needs-reassessment: root.wf-needs-reassessment;
+                        reassessment-budget-label: root.wf-reassessment-budget-label;
+                        codex-connected-for-mediation: root.wf-codex-connected-for-mediation;
+                        can-accept-existing-target-files: root.wf-can-accept-existing-targets;
+                        can-fast-accept-verified: root.wf-can-fast-accept-verified;
+                        fast-accept-has-unpassed-cases: root.wf-fast-accept-has-unpassed-cases;
+                        scope-proposed-count: root.scope-expansion.proposed-count;
+                        nodes: root.workflow-nodes;
+                        edges: root.workflow-edges;
+                        selected-node-index: root.selected-node-index;
+                        pan-mode <=> root.wf-pan-mode;
+                        zoom-percent <=> root.wf-zoom-percent;
+                        pan-x <=> root.wf-pan-x;
+                        pan-y <=> root.wf-pan-y;
+                        select-task(idx, id) => { root.wf-select-task(idx, id); }
+                        select-mode(idx, id) => { root.select-execution-mode(idx, id); }
+                        run-primary => { root.wf-run-primary(); }
+                        plan-with-codex => { root.go-to-interaction(0); }
+                        select-node(idx) => { root.select-workflow-node(idx); }
+                        reset-canvas-view => {
+                            root.wf-zoom-percent = 100;
+                            root.wf-pan-x = 0px;
+                            root.wf-pan-y = 0px;
+                        }
+                        banner-approve-write => { root.wf-banner-approve-write(); }
+                        banner-view-policy => { root.wf-banner-view-policy(); }
+                        banner-configure-slot => { root.wf-banner-configure-slot(); }
+                        banner-reconcile => { root.wf-banner-reconcile(); }
+                        banner-requeue => { root.wf-banner-requeue(); }
+                        banner-retry-failed => { root.wf-banner-retry-failed(); }
+                        banner-resolve-via-codex => { root.wf-resolve-via-codex(); }
+                        banner-user-grant-and-rerun => { root.wf-user-grant-and-rerun(); }
+                        banner-accept-existing-and-verify => { root.wf-accept-existing-and-verify(); }
+                        banner-reassess => { root.wf-banner-reassess(); }
+                        banner-accept-tech => { root.wf-banner-accept-tech(); }
+                        banner-accept-user => { root.wf-banner-accept-user(); }
+                        banner-vcp-commit => { root.wf-banner-vcp-commit(); }
+                        banner-fast-accept-verified => { root.wf-fast-accept-verified(); }
+                        banner-open-scope-modal => { root.open-scope-expansion-modal(); }
+                        banner-run-repair-after-scope => {
+                            root.run-repair-after-scope(root.scope-expansion.task-id, root.scope-expansion.approval-id);
+                        }
+                    }
+
+                    if root.active-page == 2: AgentsPage {
+                        width: 100%;
+                        height: 100%;
+                        agent-slots: root.agent-slots;
+                        shared-budgets: root.shared-budgets;
+                        selected-agent-index: root.selected-agent-index;
+                        selected-agent: root.selected-agent;
+                        project-options: root.project-options;
+                        selected-project-index: root.selected-project-index;
+                        selected-project-name: root.selected-project-name;
+                        copied-feedback: root.copied-notice-code;
+                        provider-options: root.agent-provider-options;
+                        selected-provider-index: root.agent-selected-provider-index;
+                        model-options: root.agent-model-options;
+                        selected-model-index: root.agent-selected-model-index;
+                        effort-options: root.agent-effort-options;
+                        selected-effort-index: root.agent-selected-effort-index;
+                        role-options: root.agent-role-options;
+                        selected-role-index: root.agent-selected-role-index;
+                        gov-slot-assigned-role-label: root.gov-slot-assigned-role-label;
+                        gov-slot-authority-label: root.gov-slot-authority-label;
+                        gov-slot-ownership-label: root.gov-slot-ownership-label;
+                        gov-slot-ownership-tone: root.gov-slot-ownership-tone;
+                        gov-slot-needs-ownership-reconcile: root.gov-slot-needs-ownership-reconcile;
+                        gov-reconcile-note <=> root.gov-reconcile-note;
+                        gov-reconcile-feedback: root.gov-reconcile-feedback;
+                        gov-reconcile-feedback-error: root.gov-reconcile-feedback-error;
+                        gov-applicable-rules: root.gov-applicable-rules;
+                        gov-approvals: root.gov-approvals;
+                        action-busy: root.wf-action-busy;
+                        detail-tab <=> root.agents-detail-tab;
+                        select-agent(idx) => { root.select-agent(idx); }
+                        open-session-picker(idx) => { root.open-session-picker(idx); }
+                        create-new-session(idx) => { root.create-new-session-for-slot(idx); }
+                        connect-slot(idx) => { root.connect-slot(idx); }
+                        disconnect-slot(idx) => { root.disconnect-slot(idx); }
+                        reconnect-slot(idx) => { root.reconnect-slot(idx); }
+                        unbind-slot(idx) => { root.unbind-slot(idx); }
+                        select-slot-provider(idx, id) => { root.select-slot-provider(idx, id); }
+                        select-slot-model(slot-idx, opt-idx, id) => { root.select-slot-model(slot-idx, opt-idx, id); }
+                        select-slot-effort(slot-idx, opt-idx, id) => { root.select-slot-effort(slot-idx, opt-idx, id); }
+                        select-project(idx, id) => { root.select-project(idx, id); }
+                        select-slot-role(slot-idx, opt-idx, id) => { root.select-slot-role(slot-idx, opt-idx, id); }
+                        clear-flexible-context => { root.clear-flexible-context(); }
+                        acknowledge-unknown(idx) => { root.acknowledge-unknown(idx); }
+                        go-to-interaction(idx) => { root.go-to-interaction(idx); }
+                        copy-text(txt) => { root.copy-text(txt); }
+                        gov-request-write-approval(idx) => { root.gov-request-write-approval(idx); }
+                        gov-approve-request(id) => { root.gov-approve-request(id); }
+                        gov-approve-conditional(id) => { root.gov-approve-conditional(id); }
+                        gov-reject-request(id) => { root.gov-reject-request(id); }
+                        gov-revoke-request(id) => { root.gov-revoke-request(id); }
+                        gov-reconcile-ownership(idx, note) => { root.gov-reconcile-ownership(idx, note); }
+                    }
+
+                    if root.active-page == 3: ArtifactsPage {
+                        width: 100%;
+                        height: 100%;
+                        selected-project-name: root.selected-project-name;
+                        selected-project-path: root.selected-project-path;
+                        artifacts: root.artifacts;
+                        selected-artifact-index: root.selected-artifact-index;
+                        task-filter-options: root.art-task-filter-options;
+                        selected-task-filter-index: root.art-selected-task-filter-index;
+                        selected-task-filter-label: root.art-selected-task-filter-label;
+                        type-filter-options: root.art-type-filter-options;
+                        selected-type-filter-index: root.art-selected-type-filter-index;
+                        selected-type-filter-label: root.art-selected-type-filter-label;
+                        validity-filter-options: root.art-validity-filter-options;
+                        selected-validity-filter-index: root.art-selected-validity-filter-index;
+                        selected-validity-filter-label: root.art-selected-validity-filter-label;
+                        search-query <=> root.artifact-search;
+                        grid-view <=> root.artifact-grid-view;
+                        select-artifact(idx) => { root.select-artifact(idx); }
+                        select-task-filter(idx, id) => { root.art-select-task-filter(idx, id); }
+                        select-type-filter(idx, id) => { root.art-select-type-filter(idx, id); }
+                        select-validity-filter(idx, id) => { root.art-select-validity-filter(idx, id); }
+                        sync-bridge-docs => { root.sync-bridge-docs(); }
+                        open-bridge-docs-folder => { root.open-bridge-docs-folder(); }
+                        search-changed(q) => { root.set-artifact-search(q); }
+                    }
+
+                    if root.active-page == 4: SettingsPage {
+                        width: 100%;
+                        height: 100%;
+                        categories: root.settings-categories;
+                        selected-category-index: root.selected-settings-category;
+                        selected-category-title: root.settings-category-title;
+                        selected-category-description: root.settings-category-description;
+                        summary-lines: root.settings-summary-lines;
+                        registered-projects: root.registered-projects;
+                        project-options: root.project-options;
+                        selected-project-index: root.selected-project-index;
+                        selected-project-name: root.selected-project-name;
+                        agent-slots: root.agent-slots;
+                        shared-budgets: root.shared-budgets;
+                        execution-mode-options: root.execution-mode-options;
+                        exec-mode-index: root.exec-mode-index;
+                        exec-mode-label: root.exec-mode-label;
+                        language-index: root.settings-language-index;
+                        startup-index: root.settings-startup-index;
+                        auto-save-layout <=> root.settings-auto-save-layout;
+                        notifications-enabled <=> root.settings-notifications;
+                        sound-notifications-enabled <=> root.settings-sound-notifications;
+                        desktop-banner-enabled <=> root.settings-desktop-banner-enabled;
+                        quiet-hours-enabled <=> root.settings-quiet-hours-enabled;
+                        quiet-hours-start <=> root.settings-quiet-hours-start;
+                        quiet-hours-end <=> root.settings-quiet-hours-end;
+                        quiet-hours-allow-n4 <=> root.settings-quiet-hours-allow-n4;
+                        notify-agent-reply <=> root.settings-notify-agent-reply;
+                        notify-plan-ready <=> root.settings-notify-plan-ready;
+                        notify-permission-wait <=> root.settings-notify-permission-wait;
+                        notify-scope-expansion <=> root.settings-notify-scope-expansion;
+                        notify-user-acceptance <=> root.settings-notify-user-acceptance;
+                        notify-workflow-done-or-blocked <=> root.settings-notify-workflow-done-or-blocked;
+                        notify-connection-issue <=> root.settings-notify-connection-issue;
+                        notify-internal-n0 <=> root.settings-notify-internal-n0;
+                        default-workspace-path <=> root.settings-default-workspace-path;
+                        keep-logs-index: root.settings-keep-logs-index;
+                        wf-style-index: root.settings-wf-style-index;
+                        auto-sequence <=> root.settings-auto-sequence;
+                        notify-handoff <=> root.settings-notify-handoff;
+                        confirm-commands <=> root.settings-confirm-commands;
+                        confirm-deps <=> root.settings-confirm-deps;
+                        vcp-local-commit-enabled <=> root.settings-vcp-local-commit;
+                        diag-level-index: root.settings-diag-level-index;
+                        bridge-docs-enabled <=> root.settings-bridge-docs-enabled;
+                        bridge-docs-folder <=> root.settings-bridge-docs-folder;
+                        bridge-docs-auto-gitignore <=> root.settings-bridge-docs-auto-gitignore;
+                        bridge-gitignore-status-label: root.settings-bridge-gitignore-status-label;
+                        bridge-gitignore-status-tone: root.settings-bridge-gitignore-status-tone;
+                        bridge-exported-plans-label: root.settings-bridge-exported-plans-label;
+                        feedback-text: root.settings-feedback;
+                        warning-text: root.settings-warning-text;
+                        can-reset-budgets-used: root.settings-can-reset-budgets-used;
+                        default-workspace-browsing: root.settings-default-workspace-browsing;
+                        settings-busy: root.settings-busy;
+                        settings-busy-kind: root.settings-busy-kind;
+                        evidence-handover-bytes-input <=> root.settings-evidence-handover-bytes-input;
+                        reassessment-threshold-input <=> root.settings-reassessment-threshold-input;
+                        translator-timeout-input <=> root.settings-translator-timeout-input;
+                        toast-duration-input <=> root.settings-toast-duration-input;
+                        max-journal-rows-input <=> root.settings-max-journal-rows-input;
+                        budget-planning-rev-input <=> root.settings-budget-planning-rev-input;
+                        budget-impl-rev-input <=> root.settings-budget-impl-rev-input;
+                        budget-dyn-replan-input <=> root.settings-budget-dyn-replan-input;
+                        budget-transport-retry-input <=> root.settings-budget-transport-retry-input;
+                        budget-reassessment-input <=> root.settings-budget-reassessment-input;
+                        codex-status-label: root.codex-status-label;
+                        codex-tone: root.codex-tone;
+                        codex-version: root.codex-version-label;
+                        codex-cli-path: root.codex-exe-label;
+                        codex-quota-summary: root.codex-quota-summary;
+                        agy-status-label: root.agy-status-label;
+                        agy-tone: root.agy-tone;
+                        agy-version: root.agy-version-label;
+                        agy-cli-path: root.agy-exe-label;
+                        agy-quota-summary: root.agy-quota-summary;
+                        quota-refreshing: root.quota-refreshing;
+                        state-db-path: root.sqlite-db-path;
+                        detecting: root.runtime-detecting;
+                        mobile-sync-enabled <=> root.settings-mobile-sync-enabled;
+                        mobile-sync-port-input <=> root.settings-mobile-sync-port-input;
+                        mobile-sync-status-label: root.settings-mobile-sync-status-label;
+                        mobile-sync-status-tone: root.settings-mobile-sync-status-tone;
+                        mobile-qr-image: root.settings-mobile-qr-image;
+                        mobile-pin-display: root.settings-mobile-pin-display;
+                        mobile-pairing-uri: root.settings-mobile-pairing-uri;
+                        mobile-paired-summary: root.settings-mobile-paired-summary;
+                        mobile-paired-count: root.settings-mobile-paired-count;
+                        mobile-ntfy-enabled <=> root.settings-mobile-ntfy-enabled;
+                        mobile-ntfy-server <=> root.settings-mobile-ntfy-server;
+                        mobile-ntfy-topic <=> root.settings-mobile-ntfy-topic;
+                        select-category(idx) => { root.select-settings-category(idx); }
+                        select-project(idx, id) => { root.select-project(idx, id); }
+                        open-add-project => { root.open-add-project-modal(); }
+                        remove-project(id) => { root.remove-registered-project(id); }
+                        browse-default-workspace => { root.browse-default-workspace-folder(); }
+                        update-setting(k, v) => { root.update-app-setting(k, v); }
+                        select-execution-mode(idx, id) => { root.select-execution-mode(idx, id); }
+                        reset-defaults => { root.reset-settings-default(); }
+                        save-changes => { root.save-settings-changes(); }
+                        detect-runtimes => { root.detect-runtimes(); }
+                        refresh-quotas => { root.refresh-quotas(); }
+                        test-notification => { root.test-notification(); }
+                        ensure-bridge-gitignore => { root.ensure-bridge-gitignore(); }
+                        sync-bridge-docs => { root.sync-bridge-docs(); }
+                        open-bridge-docs-folder => { root.open-bridge-docs-folder(); }
+                        cleanup-finished-tasks(include-drafts) => { root.cleanup-finished-tasks(include-drafts); }
+                        commit-tunable-constant(k, v) => { root.commit-tunable-constant(k, v); }
+                        commit-budget-limit(k, v) => { root.commit-budget-limit(k, v); }
+                        reset-budgets-used => { root.reset-budgets-used(); }
+                        restore-default-budget-limits => { root.restore-default-budget-limits(); }
+                        regenerate-mobile-pairing => { root.regenerate-mobile-pairing(); }
+                        revoke-mobile-devices => { root.revoke-mobile-devices(); }
+                        test-mobile-push => { root.test-mobile-push(); }
+                        rotate-ntfy-topic => { root.rotate-ntfy-topic(); }
+                        copy-text(txt) => { root.copy-text(txt); }
+                    }
+                }
+
+                AuxiliaryPanel {
+                    open: root.auxiliary-open;
+                    active-tab: root.auxiliary-tab;
+                    rows: root.aux-rows;
+                    select-tab(tab) => { root.select-aux-tab(tab); }
+                    close-panel => { root.toggle-auxiliary(); }
+                }
+            }
+
+            // Right Inspector (`01` Interaction, `02` Workflows, `04` Artifacts)
+            if root.active-page == 0 || root.active-page == 1 || root.active-page == 3: InspectorPanel {
+                collapsed: root.inspector-collapsed;
+                compact: root.width < 1120px;
+                active-page: root.active-page;
+                agent-slots: root.agent-slots;
+                shared-budgets: root.shared-budgets;
+                has-active-task: root.orch-has-active-task;
+                active-workflow-title: root.active-workflow-title;
+                workflow-completed-steps: root.workflow-completed-steps;
+                workflow-total-steps: root.workflow-total-steps;
+                has-selected-node: root.has-selected-node;
+                selected-node: root.selected-node;
+                selected-step-heading: root.inspector-step-heading;
+                selected-step-agent: root.inspector-step-agent;
+                selected-step-targets: root.inspector-step-targets;
+                readiness-summary: root.inspector-readiness-summary;
+                readiness-tone: root.inspector-readiness-tone;
+                readiness-blocker: root.inspector-readiness-blocker;
+                can-retry-selected-step: root.inspector-can-retry-selected-step;
+                codex-connected-for-mediation: root.wf-codex-connected-for-mediation;
+                can-accept-existing-targets: root.wf-can-accept-existing-targets;
+                can-fast-accept-verified: root.wf-can-fast-accept-verified;
+                fast-accept-has-unpassed-cases: root.wf-fast-accept-has-unpassed-cases;
+                fast-accept-warning-note: root.wf-fast-accept-warning-note;
+                task-tech-accepted: root.orch-task-tech-accepted;
+                task-user-accepted: root.orch-task-user-accepted;
+                can-vcp-local-commit: root.orch-can-vcp-commit;
+                vcp-commit-summary: root.orch-vcp-commit-summary;
+                needs-reassessment: root.wf-needs-reassessment;
+                reassessment-budget-label: root.wf-reassessment-budget-label;
+                action-busy: root.wf-action-busy;
+                scope-expansion: root.scope-expansion;
+                scope-current-items: root.scope-current-items;
+                scope-flowcard-error: root.scope-flowcard-error;
+                can-request-manual-scope: root.scope-can-request-manual;
+                orch-control-label: root.orch-control-label;
+                orch-control-tone: root.orch-control-tone;
+                write-holder-slot-id: root.write-holder-slot-id;
+                pending-actions: root.inspector-pending-actions;
+                has-selected-artifact: root.has-selected-artifact;
+                selected-artifact: root.selected-artifact;
+                selected-artifact-blocks: root.selected-artifact-blocks;
+                copied-feedback: root.copied-notice-code;
+                toggle-collapse => { root.toggle-inspector(); }
+                select-agent-slot(idx) => { root.select-target-slot(idx); }
+                act-on-pending-action(kind, id) => { root.act-on-pending-action(kind, id); }
+                preserve-verified-code-vcp => { root.wf-banner-vcp-commit(); }
+                open-artifact-in-interaction(idx) => { root.go-to-interaction(idx); }
+                copy-artifact-content(txt) => { root.copy-text(txt); }
+                request-translate(key, txt) => { root.request-translate(key, txt); }
+                retry-selected-step => { root.inspector-retry-selected-step(); }
+                resolve-selected-via-codex => { root.wf-resolve-via-codex(); }
+                user-grant-and-rerun-selected => { root.wf-user-grant-and-rerun(); }
+                accept-existing-and-verify-selected => { root.wf-accept-existing-and-verify(); }
+                fast-accept-verified => { root.wf-fast-accept-verified(); }
+                reassess-active-task => { root.wf-banner-reassess(); }
+                open-scope-expansion-modal => { root.open-scope-expansion-modal(); }
+                run-repair-after-scope => {
+                    root.run-repair-after-scope(root.scope-expansion.task-id, root.scope-expansion.approval-id);
+                }
+                open-manual-scope-modal => { root.open-manual-scope-modal(); }
+            }
+        }
+
+        StatusBar {
+            codex-status-label: root.codex-status-label;
+            codex-tone: root.codex-tone;
+            agy-status-label: root.agy-status-label;
+            agy-tone: root.agy-tone;
+            workspace-status-label: root.workspace-status-label;
+            workspace-tone: root.workspace-tone;
+            active-operations-label: root.active-operations-label;
+            recovery-summary: root.recovery-summary;
+            auxiliary-open: root.auxiliary-open;
+            toggle-auxiliary => { root.toggle-auxiliary(); }
+        }
+    }
+    } // end Root FocusScope
+
+    // 1. HEADER PROJECT SWITCHER POPOVER (`PC-04E`)
+    if root.project-popover-open: Rectangle {
+        x: 0px; y: 0px; width: 100%; height: 100%;
+        background: transparent;
+        TouchArea { clicked => { root.project-popover-open = false; } }
+
+        Rectangle {
+            x: 118px;
+            y: 46px;
+            width: 348px;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            background: Theme.bg-surface;
+            drop-shadow-blur: 20px;
+            drop-shadow-color: #10182824;
+            drop-shadow-offset-y: 6px;
+
+            TouchArea {}
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: I18n.vi ? "Chọn dự án làm việc" : "Switch Active Project";
+                        font-size: 12.5px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                    }
+                    if root.project-switch-locked: PillBadge {
+                        text: I18n.vi ? "Đang khóa khi chạy" : "Locked while busy";
+                        tone: "amber";
+                    }
+                }
+
+                if root.project-switch-locked: Text {
+                    text: I18n.vi
+                        ? "Không thể đổi dự án khi có đặc vụ đang chạy hoặc đang kết nối."
+                        : "Project switching is disabled while an agent is active or connecting.";
+                    font-size: 11px;
+                    color: Theme.status-amber;
+                    wrap: word-wrap;
+                }
+
+                for proj[pidx] in root.registered-projects: Rectangle {
+                    border-radius: 8px;
+                    border-width: proj.is-selected ? 1px : 0px;
+                    border-color: Theme.accent-blue-border;
+                    background: proj.is-selected ? Theme.accent-blue-soft
+                              : (!root.project-switch-locked && p-ta.has-hover) ? Theme.bg-hover : transparent;
+
+                    p-ta := TouchArea {
+                        enabled: !root.project-switch-locked;
+                        mouse-cursor: root.project-switch-locked ? not-allowed : pointer;
+                        clicked => {
+                            root.select-project(pidx, proj.id);
+                            root.project-popover-open = false;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding: 8px;
+                        spacing: 8px;
+                        VectorIcon {
+                            kind: proj.is-selected ? "check" : "folder";
+                            icon-size: 13px;
+                            stroke-color: proj.is-selected ? Theme.accent-blue : Theme.text-muted;
+                            y: 2px;
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            spacing: 1px;
+                            Text {
+                                text: proj.name;
+                                font-size: 12px;
+                                font-weight: proj.is-selected ? 700 : 600;
+                                color: proj.is-selected ? Theme.accent-blue : Theme.text-primary;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: proj.workspace-path;
+                                font-size: 10.5px;
+                                color: Theme.text-muted;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                LightActionButton {
+                    text: I18n.vi ? "+ Thêm dự án mới..." : "+ Add Project...";
+                    enabled: !root.project-switch-locked;
+                    clicked => {
+                        root.project-popover-open = false;
+                        root.open-add-project-modal();
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. HEADER WORKFLOW SWITCHER POPOVER (`PC-02A` · 540px)
+    if root.workflow-popover-open: Rectangle {
+        x: 0px; y: 0px; width: 100%; height: 100%;
+        background: transparent;
+        TouchArea { clicked => { root.workflow-popover-open = false; } }
+
+        Rectangle {
+            x: 340px;
+            y: 46px;
+            width: min(540px, parent.width - 360px);
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            background: Theme.bg-surface;
+            drop-shadow-blur: 20px;
+            drop-shadow-color: #10182824;
+            drop-shadow-offset-y: 6px;
+
+            TouchArea {}
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 6px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: I18n.vi ? "Danh sách Quy trình trong dự án" : "Project Workflows";
+                        font-size: 12.5px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                    }
+                    LightActionButton {
+                        text: I18n.vi ? "Mở tab Quy trình ->" : "Open Workflows ->";
+                        clicked => {
+                            root.workflow-popover-open = false;
+                            root.navigate(1);
+                        }
+                    }
+                }
+
+                ScrollView {
+                    max-height: 360px;
+                    vertical-scrollbar-policy: as-needed;
+                    VerticalLayout {
+                        spacing: 4px;
+                        for opt[widx] in root.wf-task-options: Rectangle {
+                            border-radius: 8px;
+                            border-width: widx == root.wf-selected-task-index ? 1px : 0px;
+                            border-color: Theme.accent-blue-border;
+                            background: widx == root.wf-selected-task-index ? Theme.accent-blue-soft
+                                      : wf-opt-ta.has-hover ? Theme.bg-hover : transparent;
+
+                            wf-opt-ta := TouchArea {
+                                enabled: !opt.disabled;
+                                mouse-cursor: opt.disabled ? not-allowed : pointer;
+                                clicked => {
+                                    root.wf-select-task(widx, opt.id);
+                                    root.workflow-popover-open = false;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                padding: 8px;
+                                spacing: 8px;
+                                VectorIcon {
+                                    kind: widx == root.wf-selected-task-index ? "check" : "workflows";
+                                    icon-size: 13px;
+                                    stroke-color: widx == root.wf-selected-task-index ? Theme.accent-blue : Theme.text-muted;
+                                    y: 2px;
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 1px;
+                                    Text {
+                                        text: opt.label;
+                                        font-size: 12px;
+                                        font-weight: widx == root.wf-selected-task-index ? 700 : 600;
+                                        color: widx == root.wf-selected-task-index ? Theme.accent-blue : Theme.text-primary;
+                                        overflow: elide;
+                                    }
+                                    if opt.subtitle != "": Text {
+                                        text: opt.subtitle;
+                                        font-size: 10.5px;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. SIDEBAR AI QUOTAS & CLI RUNTIME POPOVER (`PC-03F`)
+    if root.quotas-popover-open: Rectangle {
+        x: 0px; y: 0px; width: 100%; height: 100%;
+        background: transparent;
+        TouchArea { clicked => { root.quotas-popover-open = false; } }
+
+        Rectangle {
+            x: 212px;
+            y: max(56px, parent.height - self.height - 46px);
+            width: 390px;
+            height: qp-col.preferred-height;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            background: Theme.bg-surface;
+            drop-shadow-blur: 20px;
+            drop-shadow-color: #10182824;
+            drop-shadow-offset-y: 6px;
+
+            TouchArea {}
+
+            qp-col := VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    vertical-stretch: 0;
+                    alignment: space-between;
+                    Text {
+                        text: I18n.vi ? "Chi tiết Hạn mức AI & Runtime CLI" : "AI Quotas & CLI Runtimes";
+                        font-size: 13px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                    }
+                    Rectangle {
+                        width: 24px; height: 24px; border-radius: 6px;
+                        background: qp-cl.has-hover ? Theme.bg-hover : transparent;
+                        VectorIcon { kind: "x"; icon-size: 13px; stroke-color: Theme.text-muted; x: 5.5px; y: 5.5px; }
+                        qp-cl := TouchArea { mouse-cursor: pointer; clicked => { root.quotas-popover-open = false; } }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 0;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    background: Theme.bg-subtle;
+                    VerticalLayout {
+                        padding: 11px;
+                        spacing: 7px;
+                        HorizontalLayout {
+                            alignment: space-between;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                VectorIcon { kind: "codex"; icon-size: 13px; stroke-color: Theme.text-primary; y: (parent.height - self.height) / 2; }
+                                Text {
+                                    text: "Codex Pro" + (root.codex-version-label != "" ? (" · " + root.codex-version-label) : "");
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            PillBadge { text: root.codex-status-label; tone: root.codex-tone; show-dot: true; }
+                        }
+
+                        // 5-hour window bar
+                        VerticalLayout {
+                            spacing: 3px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: I18n.vi ? "Cửa sổ 5 giờ" : "5-hour window"; font-size: 11px; color: Theme.text-secondary; }
+                                Text {
+                                    text: I18n.vi ? ("Còn " + root.codex-5h-pct) : (root.codex-5h-pct + " left");
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: root.codex-5h-tone == "red" ? Theme.status-red : root.codex-5h-tone == "amber" ? Theme.status-amber : Theme.text-primary;
+                                }
+                            }
+                            Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: #e2e8f0;
+                                clip: true;
+                                Rectangle {
+                                    x: 0px; y: 0px; height: 100%; border-radius: 3px;
+                                    width: root.codex-5h-val >= 0 ? (parent.width * Math.clamp(root.codex-5h-val, 2, 100) / 100.0) : 0px;
+                                    background: root.codex-5h-tone == "red" ? Theme.status-red : root.codex-5h-tone == "amber" ? Theme.status-amber-dot : Theme.accent-blue;
+                                }
+                            }
+                        }
+
+                        // Weekly window bar
+                        VerticalLayout {
+                            spacing: 3px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: I18n.vi ? "Cửa sổ Tuần" : "Weekly window"; font-size: 11px; color: Theme.text-secondary; }
+                                Text {
+                                    text: I18n.vi ? ("Còn " + root.codex-wk-pct) : (root.codex-wk-pct + " left");
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: root.codex-wk-tone == "red" ? Theme.status-red : root.codex-wk-tone == "amber" ? Theme.status-amber : Theme.text-primary;
+                                }
+                            }
+                            Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: #e2e8f0;
+                                clip: true;
+                                Rectangle {
+                                    x: 0px; y: 0px; height: 100%; border-radius: 3px;
+                                    width: root.codex-wk-val >= 0 ? (parent.width * Math.clamp(root.codex-wk-val, 2, 100) / 100.0) : 0px;
+                                    background: root.codex-wk-tone == "red" ? Theme.status-red : root.codex-wk-tone == "amber" ? Theme.status-amber-dot : Theme.accent-blue;
+                                }
+                            }
+                        }
+
+                        if root.codex-quota-summary != "": Text { text: root.codex-quota-summary; font-size: 10.5px; color: Theme.text-muted; wrap: word-wrap; }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 0;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: root.agy-5h-tone == "amber" || root.agy-wk-tone == "amber" ? Theme.status-amber-border : Theme.border-subtle;
+                    background: root.agy-5h-tone == "amber" || root.agy-wk-tone == "amber" ? Theme.status-amber-bg : Theme.bg-subtle;
+                    VerticalLayout {
+                        padding: 11px;
+                        spacing: 7px;
+                        HorizontalLayout {
+                            alignment: space-between;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                VectorIcon { kind: "zap"; icon-size: 13px; stroke-color: Theme.status-amber-dot; y: (parent.height - self.height) / 2; }
+                                Text {
+                                    text: "AGY Ultra" + (root.agy-version-label != "" ? (" · " + root.agy-version-label) : "");
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            PillBadge { text: root.agy-status-label; tone: root.agy-tone; show-dot: true; }
+                        }
+
+                        // 5-hour window bar
+                        VerticalLayout {
+                            spacing: 3px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: I18n.vi ? "Cửa sổ 5 giờ" : "5-hour window"; font-size: 11px; color: Theme.text-secondary; }
+                                Text {
+                                    text: I18n.vi ? ("Còn " + root.agy-5h-pct) : (root.agy-5h-pct + " left");
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: root.agy-5h-tone == "red" ? Theme.status-red : root.agy-5h-tone == "amber" ? Theme.status-amber : Theme.text-primary;
+                                }
+                            }
+                            Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: #e2e8f0;
+                                clip: true;
+                                Rectangle {
+                                    x: 0px; y: 0px; height: 100%; border-radius: 3px;
+                                    width: root.agy-5h-val >= 0 ? (parent.width * Math.clamp(root.agy-5h-val, 2, 100) / 100.0) : 0px;
+                                    background: root.agy-5h-tone == "red" ? Theme.status-red : root.agy-5h-tone == "amber" ? Theme.status-amber-dot : Theme.accent-blue;
+                                }
+                            }
+                        }
+
+                        // Weekly window bar
+                        VerticalLayout {
+                            spacing: 3px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: I18n.vi ? "Cửa sổ Tuần" : "Weekly window"; font-size: 11px; color: Theme.text-secondary; }
+                                Text {
+                                    text: I18n.vi ? ("Còn " + root.agy-wk-pct) : (root.agy-wk-pct + " left");
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: root.agy-wk-tone == "red" ? Theme.status-red : root.agy-wk-tone == "amber" ? Theme.status-amber : Theme.text-primary;
+                                }
+                            }
+                            Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: #e2e8f0;
+                                clip: true;
+                                Rectangle {
+                                    x: 0px; y: 0px; height: 100%; border-radius: 3px;
+                                    width: root.agy-wk-val >= 0 ? (parent.width * Math.clamp(root.agy-wk-val, 2, 100) / 100.0) : 0px;
+                                    background: root.agy-wk-tone == "red" ? Theme.status-red : root.agy-wk-tone == "amber" ? Theme.status-amber-dot : Theme.accent-blue;
+                                }
+                            }
+                        }
+
+                        if root.agy-quota-summary != "": Text { text: root.agy-quota-summary; font-size: 10.5px; color: Theme.text-muted; wrap: word-wrap; }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    LightActionButton {
+                        icon: "refresh";
+                        text: root.quota-refreshing ? (I18n.vi ? "Đang làm mới..." : "Refreshing...") : (I18n.vi ? "Làm mới hạn mức" : "Refresh Quotas");
+                        primary: true;
+                        enabled: !root.quota-refreshing;
+                        clicked => { root.refresh-quotas(); }
+                    }
+                    LightActionButton {
+                        text: I18n.vi ? "Kiểm tra CLI" : "Detect CLIs";
+                        enabled: !root.runtime-detecting;
+                        clicked => { root.detect-runtimes(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. NOTIFICATION CENTER SLIDE-OVER DRAWER (`PC-NOTIF-02..04` · 440px)
+    NotificationDrawer {
+        x: 0px;
+        y: 48px;
+        width: parent.width;
+        height: parent.height - 48px;
+        open: root.notif-drawer-open;
+        notifications: root.pc-notifications;
+        active-filter: root.notif-active-filter;
+        unread-count: root.notif-unread-count;
+        action-count: root.notif-action-count;
+        quiet-hours-active: root.notif-quiet-hours-active;
+        quiet-hours-range: root.notif-quiet-hours-range;
+        has-selected-detail: root.notif-has-detail;
+        selected-detail: root.notif-selected-detail;
+        close-drawer => { root.notif-drawer-open = false; }
+        select-filter(f) => { root.notif-select-filter(f); }
+        mark-all-read => { root.notif-mark-all-read(); }
+        open-notification-settings => {
+            root.notif-drawer-open = false;
+            root.navigate(4);
+            root.select-settings-category(0);
+        }
+        open-detail(id) => { root.notif-open-detail(id); }
+        back-to-list => { root.notif-back-to-list(); }
+        execute-notification-cta(id) => { root.notif-execute-cta(id); }
+    }
+
+    // Centered Compact Add Project Modal Dialog (`X.7`, height-bounded 310px, zero vertical stretch!)
+    if root.add-project-modal-open: AddProjectDialog {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        open: root.add-project-modal-open;
+        project-name <=> root.add-project-name;
+        folder-path <=> root.add-project-path;
+        detected-status: root.add-project-detected-status;
+        browsing: root.add-project-browsing;
+        registering: root.add-project-registering;
+        validation-error: root.add-project-error;
+        close-dialog => { root.close-add-project-modal(); }
+        path-edited(p) => { root.add-project-path-edited(p); }
+        browse-folder => { root.browse-add-project-folder(); }
+        confirm-add(name, path) => { root.confirm-add-project(name, path); }
+    }
+
+    // Native Slint Session Picker Modal Overlay
+    if root.picker-open: SessionPickerDialog {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        open: root.picker-open;
+        provider-kind: root.picker-provider-kind;
+        slot-label: root.picker-slot-label;
+        active-tab: root.picker-tab;
+        favorites-count: root.picker-favorites-count;
+        recent-count: root.picker-recent-count;
+        all-count: root.picker-all-count;
+        search-query <=> root.picker-search;
+        rows: root.picker-rows;
+        selected-session-id: root.picker-selected-session-id;
+        can-confirm: root.picker-can-confirm;
+        selection-hint: root.picker-selection-hint;
+        loading: root.picker-loading;
+        slot-busy: root.picker-slot-busy;
+        error-text: root.picker-error-text;
+        close-picker => { root.close-session-picker(); }
+        set-tab(t) => { root.picker-set-tab(t); }
+        search-changed(q) => { root.picker-search-changed(q); }
+        select-row(sid) => { root.picker-select-row(sid); }
+        toggle-favorite(sid) => { root.picker-toggle-favorite(sid); }
+        refresh-list => { root.picker-refresh-list(); }
+        create-new-session => { root.picker-create-new-session(); }
+        confirm-connect => { root.picker-confirm-connect(); }
+    }
+
+    // Native Slint Expanded Text Editor Overlay
+    if root.expanded-editor-open: ExpandedEditorDialog {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        open: root.expanded-editor-open;
+        target-slot-name: root.interaction-target-name;
+        target-slot-icon: root.interaction-target-icon;
+        status-badge-text: root.interaction-status-badge;
+        status-badge-tone: root.interaction-status-tone;
+        target-connected: root.interaction-target-connected;
+        target-sending: root.interaction-target-sending;
+        target-cancelling: root.interaction-target-cancelling;
+        target-connecting: root.interaction-target-connecting;
+        global-turn-locked: root.interaction-global-turn-locked;
+        session-summary: root.interaction-session-short != ""
+            ? (root.interaction-session-title + " (" + root.interaction-session-short + ")")
+            : (I18n.vi ? "Chưa gắn" : "Unbound");
+        draft-text <=> root.interaction-draft;
+        draft-edited(t) => { root.interaction-draft-edited(t); }
+        collapse-editor => { root.close-expanded-editor(); }
+        send-message => { root.send-interaction-message(); }
+        cancel-active => { root.cancel-active-operation(); }
+    }
+
+    // Flowcard Scope Expansion DA3 Review Modal Overlay (PC Reference: 2-column comparison + Escape dismiss)
+    Rectangle {
+        visible: root.scope-modal-open;
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: #0f172a66;
+
+        // Clicking backdrop closes modal without changing Pending state
+        TouchArea {
+            enabled: root.scope-modal-open;
+            clicked => {
+                if (!root.scope-modal-busy) {
+                    root.close-scope-expansion-modal();
+                }
+            }
+        }
+
+        scope-modal-focus := FocusScope {
+            enabled: root.scope-modal-open;
+            width: 100%;
+            height: 100%;
+            key-pressed(ev) => {
+                if (root.scope-modal-open && ev.text == Key.Escape && !root.scope-modal-busy) {
+                    root.close-scope-expansion-modal();
+                    return accept;
+                }
+                return reject;
+            }
+
+            Rectangle {
+                width: Math.min(640px, root.width - 48px);
+                height: Math.min(scope-modal-col.preferred-height + 4px, root.height - 56px);
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 14px;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                background: #ffffff;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: #0f172a30;
+                clip: true;
+
+                // Stop backdrop click-through inside card
+                TouchArea {}
+
+                scope-modal-col := VerticalLayout {
+                    padding: 20px;
+                    spacing: 14px;
+
+                    // Header row: Title + score pill + X close
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            spacing: 3px;
+                            Text {
+                                text: (I18n.vi ? "Thêm " : "Add ")
+                                    + (root.scope-selected-candidate-count > 0 ? root.scope-selected-candidate-count : root.scope-expansion.proposed-count)
+                                    + (I18n.vi ? " tệp vào phạm vi (" : " file(s) to scope (")
+                                    + root.scope-expansion.task-id + ")";
+                                font-size: 16.5px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Text {
+                                    text: (root.scope-expansion.source-label != "" ? root.scope-expansion.source-label : root.scope-expansion.proposer-label);
+                                    font-size: 11.5px;
+                                    color: Theme.text-secondary;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                if root.scope-expansion.score-badge != "": Rectangle {
+                                    height: 20px;
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: #f59e0b;
+                                    background: #fef3c7;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        Text {
+                                            text: root.scope-expansion.score-badge;
+                                            font-size: 10.5px;
+                                            font-weight: 700;
+                                            color: #92400e;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            border-radius: 7px;
+                            background: sm-x-ta.has-hover ? Theme.bg-hover : transparent;
+                            VectorIcon {
+                                kind: "x";
+                                icon-size: 14px;
+                                stroke-color: Theme.text-secondary;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            sm-x-ta := TouchArea {
+                                enabled: !root.scope-modal-busy;
+                                mouse-cursor: !root.scope-modal-busy ? pointer : default;
+                                clicked => { root.close-scope-expansion-modal(); }
+                            }
+                        }
+                    }
+
+                    // Pre-selected Proposed File(s) / Clickable Multi-Candidate Picker (`Tệp đề nghị` + `Phạm vi: M -> N tệp`)
+                    if root.scope-candidate-items.length > 0: VerticalLayout {
+                        spacing: 6px;
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: root.scope-candidate-items.length > 1
+                                    ? (I18n.vi ? "Tệp đề nghị (bấm để chọn tệp cần thêm)" : "Candidate Files (click to select)")
+                                    : (I18n.vi ? "Tệp đề nghị (điền sẵn từ báo cáo)" : "Proposed File (prefilled from report)");
+                                font-size: 11.5px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: (I18n.vi ? "Phạm vi: " : "Scope: ")
+                                    + root.scope-expansion.current-count + " -> "
+                                    + (root.scope-expansion.current-count + root.scope-selected-candidate-count)
+                                    + (I18n.vi ? " tệp" : " files");
+                                font-size: 11.5px;
+                                font-weight: 700;
+                                color: Theme.accent-blue;
+                            }
+                        }
+
+                        for cand[cidx] in root.scope-candidate-items: Rectangle {
+                            border-radius: 9px;
+                            border-width: cand.selected ? 1.5px : 1px;
+                            border-color: cand.selected ? Theme.accent-blue : #cbd5e1;
+                            background: cand.selected ? #eff6ff : #ffffff;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                spacing: 8px;
+                                VectorIcon {
+                                    kind: "file";
+                                    icon-size: 13px;
+                                    stroke-color: cand.selected ? Theme.accent-blue : Theme.text-secondary;
+                                    y: 2px;
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 2px;
+                                    Text {
+                                        text: cand.path;
+                                        font-size: 11.5px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                    if cand.hint != "": Text {
+                                        text: cand.hint;
+                                        font-size: 10px;
+                                        color: Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                Rectangle {
+                                    width: 20px;
+                                    height: 20px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 10px;
+                                    border-width: 1.5px;
+                                    border-color: cand.selected ? Theme.accent-blue : #94a3b8;
+                                    background: cand.selected ? Theme.accent-blue : #ffffff;
+                                    if cand.selected: VectorIcon {
+                                        kind: "check";
+                                        icon-size: 10px;
+                                        stroke-color: #ffffff;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                }
+                            }
+                            TouchArea {
+                                enabled: !root.scope-modal-busy;
+                                mouse-cursor: !root.scope-modal-busy ? pointer : default;
+                                clicked => { root.toggle-scope-candidate(cidx); }
+                            }
+                        }
+                    }
+
+                    // 2-Column Scope Comparison Card (`Phạm vi hiện tại` | `Phạm vi sau khi duyệt`)
+                    Rectangle {
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: #e2e8f0;
+                        background: #f8fafc;
+                        clip: true;
+
+                        HorizontalLayout {
+                            spacing: 0px;
+
+                            // Left column: Current scope
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                alignment: start;
+                                padding: 12px;
+                                spacing: 8px;
+
+                                Text {
+                                    text: I18n.vi ? "Phạm vi hiện tại" : "Current Scope";
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                }
+
+                                for item in root.scope-current-items: Rectangle {
+                                    border-radius: 7px;
+                                    border-width: 1px;
+                                    border-color: #e2e8f0;
+                                    background: #ffffff;
+                                    HorizontalLayout {
+                                        padding-left: 9px;
+                                        padding-right: 9px;
+                                        padding-top: 7px;
+                                        padding-bottom: 7px;
+                                        spacing: 6px;
+                                        VectorIcon {
+                                            kind: "file";
+                                            icon-size: 12px;
+                                            stroke-color: Theme.text-secondary;
+                                            y: 2px;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: item.path;
+                                            font-size: 11.5px;
+                                            color: Theme.text-primary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle { width: 1px; background: #e2e8f0; }
+
+                            // Right column: After-approval scope (`+` green highlight for new files)
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                alignment: start;
+                                padding: 12px;
+                                spacing: 8px;
+
+                                Text {
+                                    text: I18n.vi ? "Phạm vi sau khi duyệt" : "Scope After Approval";
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                }
+
+                                for item in root.scope-after-items: Rectangle {
+                                    border-radius: 7px;
+                                    border-width: 1px;
+                                    border-color: item.is-added ? #86efac : #e2e8f0;
+                                    background: item.is-added ? #dcfce7 : #ffffff;
+                                    HorizontalLayout {
+                                        padding-left: 9px;
+                                        padding-right: 9px;
+                                        padding-top: 7px;
+                                        padding-bottom: 7px;
+                                        spacing: 6px;
+                                        if item.is-added: Text {
+                                            text: "+";
+                                            font-size: 13px;
+                                            font-weight: 700;
+                                            color: #15803d;
+                                            vertical-alignment: top;
+                                        }
+                                        if !item.is-added: VectorIcon {
+                                            kind: "file";
+                                            icon-size: 12px;
+                                            stroke-color: Theme.text-secondary;
+                                            y: 2px;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: item.path;
+                                            font-size: 11.5px;
+                                            font-weight: item.is-added ? 700 : 400;
+                                            color: item.is-added ? #166534 : Theme.text-primary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Blue info banner (strict 2-step separation note)
+                    Rectangle {
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: #bfdbfe;
+                        background: #eff6ff;
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            VectorIcon {
+                                kind: "info";
+                                icon-size: 13px;
+                                stroke-color: #1d4ed8;
+                                y: 2px;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: I18n.vi
+                                    ? "Việc duyệt cập nhật danh sách tệp mục tiêu của task. Bạn sẽ chọn thời điểm chạy lại bước sửa sau khi phạm vi được lưu."
+                                    : "Approving saves the expanded target file list. You choose when to run the repair step afterward.";
+                                font-size: 11.5px;
+                                color: #1e3a8a;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // Stale-scope drift or validation error callout
+                    if root.scope-modal-drift-detected: Rectangle {
+                        border-radius: 8px;
+                        border-width: 1.5px;
+                        border-color: #f59e0b;
+                        background: #fef3c7;
+                        VerticalLayout {
+                            padding: 9px;
+                            spacing: 3px;
+                            HorizontalLayout {
+                                spacing: 5px;
+                                VectorIcon { kind: "alert"; icon-size: 12px; stroke-color: #92400e; y: 2px; }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    text: I18n.vi
+                                        ? "Phạm vi của task vừa thay đổi trong lúc hộp duyệt đang mở"
+                                        : "Task scope changed while this review dialog was open";
+                                    font-size: 11.5px;
+                                    font-weight: 700;
+                                    color: #92400e;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            Text {
+                                text: I18n.vi
+                                    ? "Bảng chênh lệch Trước/Sau ở trên đã được cập nhật theo phạm vi mới nhất. Vui lòng kiểm tra lại rồi bấm xác nhận để lưu."
+                                    : "The Before/After diff above has been refreshed with the latest scope. Please review and confirm again.";
+                                font-size: 11px;
+                                color: #78350f;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    if root.scope-modal-error != "": Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #fda4af;
+                        background: #fff1f2;
+                        VerticalLayout {
+                            padding: 9px;
+                            Text {
+                                text: root.scope-modal-error;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                color: #be123c;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // Collapsible Details & Evidence (`Chi tiết yêu cầu`)
+                    Rectangle {
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: #e2e8f0;
+                        background: #f8fafc;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 7px;
+
+                            Rectangle {
+                                height: 22px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        VectorIcon {
+                                            kind: root.scope-modal-details-expanded ? "chevron-down" : "chevron-right";
+                                            icon-size: 12px;
+                                            stroke-color: Theme.accent-blue;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                        Text {
+                                            text: (I18n.vi ? "Chi tiết yêu cầu & bằng chứng" : "Request Details & Evidence");
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.accent-blue;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Text {
+                                        text: root.scope-expansion.detected-step-label;
+                                        font-size: 10.5px;
+                                        color: Theme.text-muted;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.scope-modal-details-expanded = !root.scope-modal-details-expanded; }
+                                }
+                            }
+
+                            if root.scope-modal-details-expanded: VerticalLayout {
+                                spacing: 5px;
+                                Rectangle { height: 1px; background: #e2e8f0; }
+                                Text {
+                                    text: (I18n.vi ? "Lý do: " : "Reason: ") + root.scope-expansion.reason;
+                                    font-size: 11.5px;
+                                    color: Theme.text-primary;
+                                    wrap: word-wrap;
+                                }
+                                if root.scope-expansion.evidence-excerpt != "" && root.scope-expansion.evidence-excerpt != root.scope-expansion.reason: Text {
+                                    text: (I18n.vi ? "Bằng chứng: " : "Evidence: ") + root.scope-expansion.evidence-excerpt;
+                                    font-size: 11px;
+                                    color: Theme.text-secondary;
+                                    wrap: word-wrap;
+                                }
+                                if root.scope-expansion.evidence-ref-label != "": Text {
+                                    text: (I18n.vi ? "Vị trí bằng chứng (chỉ dùng xem bằng chứng, không gắn số dòng vào phạm vi): " : "Evidence reference: ")
+                                        + root.scope-expansion.evidence-ref-label;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: Theme.accent-blue;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: (I18n.vi ? "Bước kế tiếp sau khi lưu: " : "Next step after saving: ") + root.scope-expansion.next-step-note;
+                                    font-size: 11px;
+                                    color: Theme.text-secondary;
+                                    wrap: word-wrap;
+                                }
+                                Rectangle {
+                                    height: 26px;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Theme.accent-blue-border;
+                                    background: swp-ta.has-hover ? Theme.accent-blue-soft : #ffffff;
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        Text {
+                                            text: I18n.vi ? "+ Chọn thêm tệp khác trong workspace..." : "+ Pick another file from workspace...";
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: Theme.accent-blue;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    swp-ta := TouchArea {
+                                        enabled: !root.scope-modal-busy;
+                                        mouse-cursor: !root.scope-modal-busy ? pointer : default;
+                                        clicked => {
+                                            root.close-scope-expansion-modal();
+                                            root.open-manual-scope-modal();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Footer Action Row: `Quay lại` | `Từ chối yêu cầu` | `✓ Duyệt thêm N tệp`
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 10px;
+
+                        Rectangle {
+                            height: 36px;
+                            min-width: 96px;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.border-strong;
+                            background: sm-back-ta.has-hover ? Theme.bg-hover : #ffffff;
+                            HorizontalLayout {
+                                alignment: center;
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                Text {
+                                    text: I18n.vi ? "Quay lại" : "Back";
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            sm-back-ta := TouchArea {
+                                enabled: !root.scope-modal-busy;
+                                mouse-cursor: !root.scope-modal-busy ? pointer : default;
+                                clicked => { root.close-scope-expansion-modal(); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+
+                            Rectangle {
+                                height: 36px;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: #fda4af;
+                                background: root.scope-modal-busy ? #f1f5f9
+                                          : (sm-rej-ta.has-hover ? #ffe4e6 : #fff1f2);
+                                opacity: root.scope-modal-busy ? 0.6 : 1.0;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    Text {
+                                        text: I18n.vi ? "Từ chối yêu cầu" : "Reject Request";
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        color: #be123c;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                sm-rej-ta := TouchArea {
+                                    enabled: !root.scope-modal-busy && root.scope-expansion.can-approve-da3;
+                                    mouse-cursor: (!root.scope-modal-busy && root.scope-expansion.can-approve-da3) ? pointer : default;
+                                    clicked => {
+                                        root.decide-scope-expansion(
+                                            root.scope-expansion.approval-id,
+                                            false,
+                                            root.scope-modal-frozen-base-paths-csv,
+                                            root.scope-modal-drift-detected,
+                                        );
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                property <int> sel-cnt: root.scope-selected-candidate-count > 0 ? root.scope-selected-candidate-count : root.scope-expansion.proposed-count;
+                                property <bool> can-ok: !root.scope-modal-busy && root.scope-expansion.can-approve-da3 && sel-cnt > 0;
+                                height: 36px;
+                                border-radius: 8px;
+                                background: !can-ok ? #94a3b8
+                                          : (sm-ok-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue);
+                                opacity: can-ok ? 1.0 : 0.62;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    Text {
+                                        text: root.scope-modal-busy
+                                            ? (I18n.vi ? "Đang lưu..." : "Saving...")
+                                            : root.scope-modal-drift-detected
+                                                ? ((I18n.vi ? "Xác nhận duyệt thêm " : "Confirm +") + sel-cnt + (I18n.vi ? " tệp" : " file(s)"))
+                                                : ((I18n.vi ? "Duyệt thêm " : "Approve +") + sel-cnt + (I18n.vi ? " tệp" : " file(s)"));
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        color: #ffffff;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                sm-ok-ta := TouchArea {
+                                    enabled: can-ok;
+                                    mouse-cursor: can-ok ? pointer : default;
+                                    clicked => {
+                                        root.decide-scope-expansion(
+                                            root.scope-expansion.approval-id,
+                                            true,
+                                            root.scope-modal-frozen-base-paths-csv,
+                                            root.scope-modal-drift-detected,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Workspace File Picker Modal (DA3 file selection inside workspace — replaces manual path typing as primary flow!)
+    Rectangle {
+        visible: root.manual-scope-modal-open;
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: #0f172a66;
+
+        TouchArea {
+            enabled: root.manual-scope-modal-open;
+            clicked => { root.close-manual-scope-modal(); }
+        }
+
+        manual-scope-focus := FocusScope {
+            enabled: root.manual-scope-modal-open;
+            width: 100%;
+            height: 100%;
+            key-pressed(ev) => {
+                if (root.manual-scope-modal-open && ev.text == Key.Escape) {
+                    root.close-manual-scope-modal();
+                    return accept;
+                }
+                return reject;
+            }
+
+            Rectangle {
+                width: Math.min(580px, root.width - 48px);
+                height: Math.min(man-modal-col.preferred-height + 4px, root.height - 56px);
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 14px;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                background: #ffffff;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: #0f172a30;
+                clip: true;
+
+                TouchArea {}
+
+                man-modal-col := VerticalLayout {
+                    padding: 20px;
+                    spacing: 11px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: I18n.vi ? "Chọn tệp trong workspace để bổ sung phạm vi (DA3)" : "Pick Workspace File(s) for Scope (DA3)";
+                            font-size: 15.5px;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        Rectangle {
+                            width: 26px;
+                            height: 26px;
+                            border-radius: 6px;
+                            background: mm-x-ta.has-hover ? Theme.bg-hover : transparent;
+                            VectorIcon {
+                                kind: "x";
+                                icon-size: 13px;
+                                stroke-color: Theme.text-secondary;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            mm-x-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.close-manual-scope-modal(); }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: (I18n.vi ? "Phạm vi hiện tại: " : "Current scope: ") + root.inspector-step-targets;
+                        font-size: 11.5px;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: I18n.vi ? "Tìm tệp trong workspace (bấm để chọn, không cần tự gõ đường dẫn):" : "Filter workspace files (click to pick):";
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                        }
+                        LineEdit {
+                            text <=> root.manual-scope-search-query;
+                            placeholder-text: I18n.vi ? "Lọc theo tên tệp, ví dụ: renderProjectVideo.test.ts..." : "Filter by filename...";
+                            edited(txt) => { root.search-workspace-picker(txt); }
+                        }
+                    }
+
+                    // Scrollable Workspace File List
+                    Rectangle {
+                        height: 210px;
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: #cbd5e1;
+                        background: #f8fafc;
+                        clip: true;
+
+                        if root.workspace-picker-items.length == 0: Text {
+                            width: 100%;
+                            height: 100%;
+                            text: I18n.vi ? "Không tìm thấy tệp phù hợp ngoài phạm vi hiện tại." : "No matching workspace files found.";
+                            font-size: 11.5px;
+                            color: Theme.text-muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        if root.workspace-picker-items.length > 0: wp-sv := ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            content-width: wp-sv.visible-width;
+                            VerticalLayout {
+                                width: wp-sv.visible-width - 8px;
+                                padding: 6px;
+                                spacing: 5px;
+                                alignment: start;
+
+                                for fitem[fidx] in root.workspace-picker-items: Rectangle {
+                                    border-radius: 7px;
+                                    border-width: fitem.selected ? 1.5px : 1px;
+                                    border-color: fitem.selected ? Theme.accent-blue : #e2e8f0;
+                                    background: fitem.selected ? #eff6ff : #ffffff;
+                                    HorizontalLayout {
+                                        padding-left: 9px;
+                                        padding-right: 9px;
+                                        padding-top: 6px;
+                                        padding-bottom: 6px;
+                                        spacing: 8px;
+                                        VectorIcon {
+                                            kind: "file";
+                                            icon-size: 12px;
+                                            stroke-color: fitem.selected ? Theme.accent-blue : Theme.text-secondary;
+                                            y: 2px;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: fitem.path;
+                                            font-size: 11.5px;
+                                            font-weight: fitem.selected ? 700 : 500;
+                                            color: fitem.selected ? #1e3a8a : Theme.text-primary;
+                                            wrap: word-wrap;
+                                        }
+                                        Rectangle {
+                                            width: 18px;
+                                            height: 18px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 9px;
+                                            border-width: 1.5px;
+                                            border-color: fitem.selected ? Theme.accent-blue : #94a3b8;
+                                            background: fitem.selected ? Theme.accent-blue : #ffffff;
+                                            if fitem.selected: VectorIcon {
+                                                kind: "check";
+                                                icon-size: 9px;
+                                                stroke-color: #ffffff;
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                            }
+                                        }
+                                    }
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.toggle-workspace-picker-item(fidx); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: I18n.vi ? "Lý do mở rộng phạm vi:" : "Reason for scope expansion:";
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                        }
+                        LineEdit {
+                            text <=> root.manual-scope-reason-input;
+                            placeholder-text: I18n.vi ? "Ví dụ: Cần tách luồng đo SSIM/PSNR trong tệp kiểm thử..." : "Explain why this file must be added...";
+                        }
+                    }
+
+                    if root.manual-scope-error != "": Rectangle {
+                        border-radius: 7px;
+                        border-width: 1px;
+                        border-color: #fda4af;
+                        background: #fff1f2;
+                        VerticalLayout {
+                            padding: 8px;
+                            Text {
+                                text: root.manual-scope-error;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                color: #be123c;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 8px;
+
+                        Text {
+                            text: (I18n.vi ? "Đã chọn: " : "Selected: ") + root.workspace-picker-selected-count + (I18n.vi ? " tệp" : " file(s)");
+                            font-size: 11.5px;
+                            font-weight: 700;
+                            color: root.workspace-picker-selected-count > 0 ? Theme.accent-blue : Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Rectangle {
+                                height: 34px;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.border-strong;
+                                background: mm-c-ta.has-hover ? Theme.bg-hover : #ffffff;
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    Text {
+                                        text: I18n.vi ? "Quay lại" : "Cancel";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                mm-c-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.close-manual-scope-modal(); }
+                                }
+                            }
+
+                            Rectangle {
+                                property <bool> can-sub: root.workspace-picker-selected-count > 0;
+                                height: 34px;
+                                border-radius: 8px;
+                                background: !can-sub ? #94a3b8 : (mm-s-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue);
+                                opacity: can-sub ? 1.0 : 0.6;
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    Text {
+                                        text: I18n.vi
+                                            ? ("Xem & duyệt " + root.workspace-picker-selected-count + " tệp")
+                                            : ("Review " + root.workspace-picker-selected-count + " File(s)");
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        color: #ffffff;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                mm-s-ta := TouchArea {
+                                    enabled: can-sub;
+                                    mouse-cursor: can-sub ? pointer : default;
+                                    clicked => {
+                                        root.submit-manual-scope-request(
+                                            root.manual-scope-path-input,
+                                            root.manual-scope-reason-input,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // DA3 Fast-Accept Consequence Confirmation Modal (shown ONLY when unpassed cases remain!)
+    Rectangle {
+        visible: root.fast-accept-confirm-open;
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: #0f172a66;
+
+        TouchArea {
+            enabled: root.fast-accept-confirm-open;
+            clicked => { root.fast-accept-confirm-open = false; }
+        }
+
+        Rectangle {
+            width: Math.min(480px, root.width - 48px);
+            height: fa-modal-col.preferred-height + 4px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            border-width: 1.5px;
+            border-color: #f59e0b;
+            background: #ffffff;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: #0f172a30;
+
+            TouchArea {}
+
+            fa-modal-col := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 7px;
+                    VectorIcon { kind: "alert"; icon-size: 16px; stroke-color: #b45309; y: 2px; }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: I18n.vi ? "Xác nhận Chốt Đạt khi vẫn còn ca chưa đạt (DA3)" : "Confirm DA3 Accept With Remaining Failures";
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: #92400e;
+                        wrap: word-wrap;
+                    }
+                }
+
+                Rectangle {
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: #fcd34d;
+                    background: #fef3c7;
+                    VerticalLayout {
+                        padding: 10px;
+                        Text {
+                            text: root.wf-fast-accept-warning-note;
+                            font-size: 12px;
+                            color: #78350f;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+
+                    Rectangle {
+                        height: 34px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
+                        background: fa-cancel-ta.has-hover ? Theme.bg-hover : #ffffff;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            Text {
+                                text: I18n.vi ? "Quay lại" : "Cancel";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        fa-cancel-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.fast-accept-confirm-open = false; }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 34px;
+                        border-radius: 8px;
+                        background: fa-go-ta.has-hover ? #b45309 : #d97706;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            Text {
+                                text: I18n.vi ? "Chấp nhận ngoại lệ & Chốt Đạt (DA3)" : "Accept Exception & Complete (DA3)";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: #ffffff;
+                                vertical-alignment: center;
+                            }
+                        }
+                        fa-go-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.fast-accept-confirm-open = false;
+                                root.confirm-fast-accept-with-warning();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Root-Level Floating Dark Quota Hover Pill (`#111827`, zero z-order clipping across sidebar border!)
+    if root.hovered-quota-pill-text != "": Rectangle {
+        x: (root.width < 1080px) ? 156px : 188px;
+        y: root.hovered-quota-pill-y;
+        height: 28px;
+        width: pill-txt.preferred-width + 24px;
+        border-radius: 13px;
+        border-width: 1px;
+        border-color: #374151;
+        background: #111827;
+        drop-shadow-blur: 10px;
+        drop-shadow-offset-y: 3px;
+        drop-shadow-color: #00000038;
+
+        pill-txt := Text {
+            x: 12px;
+            y: (parent.height - self.height) / 2;
+            text: root.hovered-quota-pill-text;
+            font-size: 12px;
+            font-weight: 700;
+            color: #ffffff;
+            vertical-alignment: center;
+        }
+    }
+
+    // 5. TOP-RIGHT QUEUED BUSINESS BANNER (`PC-NOTIF-05A/B`: 430px below Header, separate from ActionToast!)
+    if root.business-banner.visible && !root.notif-drawer-open: Rectangle {
+        x: parent.width - self.width - 16px;
+        y: 56px;
+        width: 430px;
+        height: bb-layout.preferred-height;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: root.business-banner.level == "N4" ? Theme.status-red-border
+                    : root.business-banner.level == "N3" ? Theme.status-amber-border
+                    : Theme.accent-blue-border;
+        background: Theme.bg-surface;
+        drop-shadow-blur: 18px;
+        drop-shadow-offset-y: 5px;
+        drop-shadow-color: #10182824;
+
+        Rectangle {
+            x: 0px; y: 6px; width: 4px; height: parent.height - 12px; border-radius: 2px;
+            background: root.business-banner.level == "N4" ? Theme.status-red
+                      : root.business-banner.level == "N3" ? Theme.status-amber-dot
+                      : Theme.accent-blue;
+        }
+
+        bb-layout := HorizontalLayout {
+            padding: 12px;
+            padding-left: 14px;
+            spacing: 10px;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 4px;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    PillBadge {
+                        text: root.business-banner.level;
+                        tone: root.business-banner.level == "N4" ? "red"
+                            : root.business-banner.level == "N3" ? "amber"
+                            : "blue";
+                    }
+                    Text {
+                        text: root.business-banner.title;
+                        font-size: 12.5px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        vertical-alignment: center;
+                    }
+                    if root.business-banner.queue-count > 1: PillBadge {
+                        text: "+" + (root.business-banner.queue-count - 1) + (I18n.vi ? " chờ" : " queued");
+                        tone: "gray";
+                    }
+                }
+
+                Text {
+                    text: root.business-banner.body;
+                    font-size: 11.5px;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    if root.business-banner.cta-label != "": LightActionButton {
+                        text: root.business-banner.cta-label;
+                        primary: root.business-banner.level == "N3" || root.business-banner.level == "N4";
+                        clicked => { root.business-banner-cta(); }
+                    }
+                }
+            }
+
+            Rectangle {
+                width: 24px; height: 24px; border-radius: 6px;
+                background: bb-dis.has-hover ? Theme.bg-hover : transparent;
+                VectorIcon { kind: "x"; icon-size: 12px; stroke-color: Theme.text-muted; x: 6px; y: 6px; }
+                bb-dis := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.business-banner-dismiss(); }
+                }
+            }
+        }
+    }
+
+    // 6. COMPACT BOTTOM-RIGHT ACTION TOAST (`PC-NOTIF-06` · 2.5s feedback pill for copy/save/sync!)
+    if root.toast-visible: Rectangle {
+        width: 344px;
+        height: toast-layout.preferred-height;
+        x: parent.width - self.width - 16px;
+        y: parent.height - self.height - 40px;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: root.toast-tone == "red" ? Theme.status-red-border
+                    : root.toast-tone == "amber" ? Theme.status-amber-border
+                    : root.toast-tone == "green" ? Theme.status-green-border
+                    : Theme.accent-blue-border;
+        background: Theme.bg-surface;
+        drop-shadow-blur: 14px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: #0f172a26;
+
+        // 4px left accent bar
+        Rectangle {
+            x: 0px;
+            y: 6px;
+            width: 4px;
+            height: parent.height - 12px;
+            border-radius: 2px;
+            background: root.toast-tone == "red" ? Theme.status-red
+                      : root.toast-tone == "amber" ? Theme.status-amber
+                      : root.toast-tone == "green" ? Theme.status-green
+                      : Theme.accent-blue;
+        }
+
+        // Clickable main body area (jumps straight to target page / slot)
+        TouchArea {
+            x: 0px;
+            y: 0px;
+            width: parent.width - 36px;
+            height: parent.height;
+            mouse-cursor: pointer;
+            clicked => { root.toast-clicked(); }
+        }
+
+        toast-layout := HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 10px;
+            padding-top: 11px;
+            padding-bottom: 11px;
+            spacing: 10px;
+            alignment: space-between;
+
+            Rectangle {
+                width: 26px;
+                height: 26px;
+                y: 2px;
+                border-radius: 13px;
+                background: root.toast-tone == "red" ? Theme.status-red-bg
+                          : root.toast-tone == "amber" ? Theme.status-amber-bg
+                          : root.toast-tone == "green" ? Theme.status-green-bg
+                          : Theme.accent-blue-soft;
+
+                VectorIcon {
+                    kind: root.toast-tone == "red" || root.toast-tone == "amber" ? "alert"
+                        : root.toast-tone == "green" ? "check"
+                        : "bell";
+                    icon-size: 13px;
+                    stroke-color: root.toast-tone == "red" ? Theme.status-red
+                                : root.toast-tone == "amber" ? Theme.status-amber
+                                : root.toast-tone == "green" ? Theme.status-green
+                                : Theme.accent-blue;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 3px;
+
+                Text {
+                    text: root.toast-title;
+                    font-size: 12.5px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: root.toast-body;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+            }
+
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 6px;
+                background: dismiss-ta.has-hover ? Theme.bg-hover : transparent;
+
+                VectorIcon {
+                    kind: "win-close";
+                    icon-size: 11px;
+                    stroke-color: Theme.text-muted;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                dismiss-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toast-dismissed(); }
+                }
+            }
+        }
+    }
+}

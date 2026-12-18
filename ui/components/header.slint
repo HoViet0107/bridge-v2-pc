@@ -1,0 +1,538 @@
+import { I18n, Theme, DropdownOptionModel } from "../theme.slint";
+import { VectorIcon } from "icons.slint";
+import { SelectDropdown } from "common.slint";
+
+export component AppHeader inherits Rectangle {
+    in property <[DropdownOptionModel]> project-options;
+    in property <int> selected-project-index: 0;
+    in property <string> selected-project-name: "Bridge V2";
+    in property <string> breadcrumb-prefix: "Tương tác";
+    in property <string> breadcrumb-context: "Kênh Chung";
+    in property <string> active-workflow-label: "";
+    in property <int> workflow-count: 0;
+    in property <string> orch-status-label: "SẴN SÀNG";
+    in property <string> orch-status-tone: "amber";
+    in property <bool> orch-controls-active: false;
+    in property <bool> orch-can-pause: false;
+    in property <bool> orch-is-paused: false;
+    in property <bool> orch-pause-requested: false;
+    in property <bool> orch-can-cancel: false;
+    in property <bool> orch-is-cancelling: false;
+    in property <bool> project-switch-locked: false;
+    in property <bool> show-inspector-toggle: true;
+    in property <bool> inspector-collapsed: false;
+    in property <bool> project-popover-open: false;
+    in property <bool> workflow-popover-open: false;
+    in property <bool> notif-drawer-open: false;
+    in property <int> notif-unread-count: 0;
+    in property <int> notif-action-count: 0;
+    in property <bool> notif-quiet-hours-active: false;
+    in property <bool> notif-paused: false;
+    in property <string> slot-summary-label: "5/6 Slot";
+
+    callback project-selected(int, string);
+    callback toggle-project-popover();
+    callback toggle-workflow-popover();
+    callback toggle-notification-drawer();
+    callback toggle-pause-resume();
+    callback cancel-orchestration();
+    callback toggle-inspector();
+    callback minimize-window();
+    callback toggle-maximize-window();
+    callback close-window();
+    callback drag-window(length, length);
+
+    height: 48px;
+    background: Theme.bg-surface;
+
+    // Frameless window drag surface
+    drag-ta := TouchArea {
+        property <length> anchor-x;
+        property <length> anchor-y;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                self.anchor-x = self.mouse-x;
+                self.anchor-y = self.mouse-y;
+            }
+        }
+        moved => {
+            if self.pressed {
+                root.drag-window(self.mouse-x - self.anchor-x, self.mouse-y - self.anchor-y);
+            }
+        }
+        double-clicked => { root.toggle-maximize-window(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 10px;
+        spacing: 10px;
+        alignment: space-between;
+
+        // Left: Brand + Single Project Switcher Popover Trigger + Breadcrumb / Unified Workflow Selector
+        HorizontalLayout {
+            spacing: 8px;
+            horizontal-stretch: 1;
+            min-width: 0px;
+
+            HorizontalLayout {
+                spacing: 7px;
+                horizontal-stretch: 0;
+
+                Rectangle {
+                    width: 26px;
+                    height: 26px;
+                    border-radius: 7px;
+                    background: Theme.accent-blue-soft;
+                    border-width: 1px;
+                    border-color: Theme.accent-blue-border;
+                    y: (parent.height - self.height) / 2;
+
+                    VectorIcon {
+                        kind: "bridge";
+                        icon-size: 14px;
+                        stroke-color: Theme.accent-blue;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                    }
+                }
+
+                Text {
+                    text: "Bridge V2";
+                    font-size: 13.5px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Single Project Selector Popover Trigger (`PC-A02` / `PC-04E`)
+            Rectangle {
+                height: 30px;
+                min-width: 150px;
+                max-width: 240px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 8px;
+                border-width: 1px;
+                background: root.project-popover-open ? Theme.accent-blue-soft
+                          : (proj-btn-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle);
+                border-color: root.project-popover-open ? Theme.accent-blue
+                            : (proj-btn-ta.has-hover ? Theme.border-strong : Theme.border-subtle);
+
+                HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    spacing: 6px;
+
+                    VectorIcon {
+                        kind: root.project-switch-locked ? "lock" : "folder";
+                        icon-size: 12px;
+                        stroke-color: root.project-switch-locked ? Theme.status-amber : Theme.accent-blue;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: (I18n.vi ? "Dự án: " : "Project: ") + root.selected-project-name;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    VectorIcon {
+                        kind: "chevron-down";
+                        icon-size: 11px;
+                        stroke-color: Theme.text-muted;
+                        y: (parent.height - self.height) / 2;
+                    }
+                }
+
+                proj-btn-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-project-popover(); }
+                }
+            }
+
+            Text {
+                text: "/";
+                font-size: 12px;
+                color: Theme.text-subtle;
+                vertical-alignment: center;
+            }
+
+            // Unified Header Workflow Popover Trigger when a workflow is available (`PC-W02`)
+            if root.active-workflow-label != "": Rectangle {
+                height: 30px;
+                min-width: 160px;
+                horizontal-stretch: 1;
+                y: (parent.height - self.height) / 2;
+                border-radius: 8px;
+                border-width: 1px;
+                background: root.workflow-popover-open ? Theme.accent-blue-soft
+                          : (wf-btn-ta.has-hover ? Theme.bg-hover : Theme.bg-surface);
+                border-color: root.workflow-popover-open ? Theme.accent-blue
+                            : (wf-btn-ta.has-hover ? Theme.border-strong : Theme.border-subtle);
+
+                HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    spacing: 6px;
+
+                    Text {
+                        text: root.breadcrumb-prefix + ":";
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        horizontal-stretch: 0;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: root.active-workflow-label;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if root.workflow-count > 1: Text {
+                        text: "(" + root.workflow-count + ")";
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+
+                    VectorIcon {
+                        kind: "chevron-down";
+                        icon-size: 11px;
+                        stroke-color: Theme.text-muted;
+                        y: (parent.height - self.height) / 2;
+                    }
+                }
+
+                wf-btn-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-workflow-popover(); }
+                }
+            }
+
+            if root.active-workflow-label == "": HorizontalLayout {
+                spacing: 6px;
+                horizontal-stretch: 1;
+                min-width: 0px;
+
+                Text {
+                    text: root.breadcrumb-prefix;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+
+                if root.breadcrumb-context != "": Text {
+                    text: "· " + root.breadcrumb-context;
+                    font-size: 12px;
+                    font-weight: 500;
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                }
+            }
+        }
+
+        // Right: Domain-1 Status Pill + Pause/Stop Controls + Slot Pill + 4-state Bell + Inspector + Window Controls
+        HorizontalLayout {
+            spacing: 6px;
+            horizontal-stretch: 0;
+
+            Rectangle {
+                height: 27px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 13.5px;
+                border-width: 1px;
+                background: root.orch-status-tone == "green" ? Theme.status-green-bg
+                          : root.orch-status-tone == "amber" ? Theme.status-amber-bg
+                          : root.orch-status-tone == "red" ? Theme.status-red-bg
+                          : root.orch-status-tone == "blue" ? Theme.accent-blue-soft
+                          : Theme.status-gray-bg;
+                border-color: root.orch-status-tone == "green" ? Theme.status-green-border
+                            : root.orch-status-tone == "amber" ? Theme.status-amber-border
+                            : root.orch-status-tone == "red" ? Theme.status-red-border
+                            : root.orch-status-tone == "blue" ? Theme.accent-blue-border
+                            : Theme.status-gray-border;
+
+                HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    spacing: 5px;
+
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 3.5px;
+                        y: (parent.height - self.height) / 2;
+                        background: root.orch-status-tone == "green" ? Theme.status-green-dot
+                                  : root.orch-status-tone == "amber" ? Theme.status-amber-dot
+                                  : root.orch-status-tone == "red" ? Theme.status-red
+                                  : root.orch-status-tone == "blue" ? Theme.accent-blue
+                                  : Theme.status-gray-dot;
+                    }
+
+                    Text {
+                        text: root.orch-status-label;
+                        font-size: 10.5px;
+                        font-weight: 700;
+                        color: root.orch-status-tone == "green" ? Theme.status-green
+                             : root.orch-status-tone == "amber" ? Theme.status-amber
+                             : root.orch-status-tone == "red" ? Theme.status-red
+                             : root.orch-status-tone == "blue" ? Theme.accent-blue
+                             : Theme.status-gray;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if root.orch-controls-active: Rectangle {
+                height: 27px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 7px;
+                border-width: 1px;
+                background: (!root.orch-can-pause || root.orch-is-cancelling) ? Theme.bg-muted
+                          : pause-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
+                border-color: Theme.border-strong;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 4px;
+
+                    VectorIcon {
+                        kind: root.orch-is-paused ? "play" : "pause";
+                        icon-size: 11px;
+                        stroke-color: Theme.text-primary;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    Text {
+                        text: root.orch-pause-requested ? (I18n.vi ? "Đang tạm dừng…" : "Pausing…")
+                            : root.orch-is-paused ? (I18n.vi ? "Tiếp tục" : "Resume")
+                            : (I18n.vi ? "Tạm dừng" : "Pause");
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+                }
+
+                pause-ta := TouchArea {
+                    enabled: root.orch-can-pause && !root.orch-is-cancelling;
+                    mouse-cursor: self.enabled ? pointer : not-allowed;
+                    clicked => { root.toggle-pause-resume(); }
+                }
+            }
+
+            if root.orch-controls-active: Rectangle {
+                height: 27px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 7px;
+                border-width: 1px;
+                background: (!root.orch-can-cancel || root.orch-is-cancelling) ? Theme.bg-muted
+                          : cancel-ta.has-hover ? Theme.status-red-bg : Theme.bg-surface;
+                border-color: Theme.status-red-border;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 4px;
+
+                    VectorIcon {
+                        kind: "stop";
+                        icon-size: 10px;
+                        stroke-color: Theme.status-red;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    Text {
+                        text: root.orch-is-cancelling ? (I18n.vi ? "Đang dừng…" : "Stopping…")
+                            : (I18n.vi ? "Dừng" : "Stop");
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.status-red;
+                        vertical-alignment: center;
+                    }
+                }
+
+                cancel-ta := TouchArea {
+                    enabled: root.orch-can-cancel && !root.orch-is-cancelling;
+                    mouse-cursor: self.enabled ? pointer : not-allowed;
+                    clicked => { root.cancel-orchestration(); }
+                }
+            }
+
+            if root.slot-summary-label != "": Rectangle {
+                height: 27px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                background: Theme.bg-subtle;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 4px;
+
+                    VectorIcon {
+                        kind: "agents";
+                        icon-size: 11px;
+                        stroke-color: Theme.text-muted;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    Text {
+                        text: root.slot-summary-label;
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // 4-State Header Bell (`PC-NOTIF-01`: Normal / Unread / Quiet Hours / Paused / Urgent)
+            Rectangle {
+                width: root.notif-action-count > 0 || root.notif-unread-count > 0 ? 46px : 32px;
+                height: 30px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 8px;
+                border-width: 1px;
+                background: root.notif-drawer-open ? Theme.accent-blue-soft
+                          : root.notif-quiet-hours-active ? Theme.status-amber-bg
+                          : root.notif-paused ? Theme.bg-muted
+                          : bell-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
+                border-color: root.notif-drawer-open ? Theme.accent-blue
+                            : root.notif-action-count > 0 ? Theme.status-red-border
+                            : root.notif-quiet-hours-active ? Theme.status-amber-border
+                            : Theme.border-strong;
+
+                HorizontalLayout {
+                    padding-left: 7px;
+                    padding-right: 7px;
+                    spacing: 4px;
+                    alignment: center;
+
+                    VectorIcon {
+                        kind: root.notif-quiet-hours-active ? "moon" : "bell";
+                        icon-size: 14px;
+                        stroke-color: root.notif-drawer-open ? Theme.accent-blue
+                                    : root.notif-action-count > 0 ? Theme.status-red
+                                    : root.notif-quiet-hours-active ? Theme.status-amber
+                                    : root.notif-paused ? Theme.text-subtle
+                                    : Theme.text-secondary;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    if root.notif-action-count > 0 || root.notif-unread-count > 0: Rectangle {
+                        min-width: 16px;
+                        height: 16px;
+                        border-radius: 8px;
+                        y: (parent.height - self.height) / 2;
+                        background: root.notif-action-count > 0 ? Theme.status-red : Theme.accent-blue;
+
+                        Text {
+                            text: root.notif-action-count > 0 ? root.notif-action-count : root.notif-unread-count;
+                            font-size: 9.5px;
+                            font-weight: 700;
+                            color: #ffffff;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                bell-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-notification-drawer(); }
+                }
+            }
+
+            if root.show-inspector-toggle: Rectangle {
+                width: 30px;
+                height: 30px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 8px;
+                border-width: 1px;
+                background: insp-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
+                border-color: Theme.border-strong;
+
+                VectorIcon {
+                    kind: root.inspector-collapsed ? "chevrons-left" : "chevrons-right";
+                    icon-size: 14px;
+                    stroke-color: Theme.text-secondary;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                insp-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-inspector(); }
+                }
+            }
+
+            Rectangle {
+                width: 1px;
+                height: 20px;
+                y: (parent.height - self.height) / 2;
+                background: Theme.border-subtle;
+            }
+
+            HorizontalLayout {
+                spacing: 3px;
+
+                for win-btn in [
+                    { k: "min", icon: "win-min", red: false },
+                    { k: "max", icon: "win-max", red: false },
+                    { k: "close", icon: "win-close", red: true },
+                ]: Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: win-ta.has-hover ? (win-btn.red ? Theme.status-red : Theme.bg-hover) : transparent;
+
+                    VectorIcon {
+                        kind: win-btn.icon;
+                        icon-size: 12px;
+                        stroke-color: win-ta.has-hover && win-btn.red ? #ffffff : Theme.text-secondary;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    win-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if win-btn.k == "min" { root.minimize-window(); }
+                            else if win-btn.k == "max" { root.toggle-maximize-window(); }
+                            else { root.close-window(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        width: 100%;
+        background: Theme.border-subtle;
+    }
+}

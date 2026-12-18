@@ -1,0 +1,2115 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import {
+    I18n,
+    Theme,
+    DropdownOptionModel,
+    AgentSlotModel,
+    BudgetModel,
+    ProjectModel,
+    SettingsCategoryModel,
+    SummaryLineModel,
+} from "../theme.slint";
+import { VectorIcon } from "../components/icons.slint";
+import {
+    GovernanceLockTag,
+    LightActionButton,
+    LightSwitch,
+    PillBadge,
+    SelectDropdown,
+} from "../components/common.slint";
+
+component SettingsCard inherits Rectangle {
+    in property <string> card-title;
+    in property <string> card-icon: "";
+    in property <string> badge-text: "";
+    in property <string> lock-label: "";
+
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    background: Theme.bg-surface;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 11px;
+
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                horizontal-stretch: 1;
+                if root.card-icon != "": VectorIcon {
+                    kind: root.card-icon;
+                    icon-size: 15px;
+                    stroke-color: Theme.accent-blue;
+                    y: (parent.height - self.height) / 2;
+                }
+                Text {
+                    text: root.card-title;
+                    font-size: 13.5px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.badge-text != "": PillBadge {
+                    text: root.badge-text;
+                    tone: "gray";
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+            if root.lock-label != "": GovernanceLockTag { text: root.lock-label; }
+        }
+
+        Rectangle { height: 1px; background: Theme.border-subtle; }
+
+        @children
+    }
+}
+
+component SettingsRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> hint: "";
+    in property <string> tag-text: "";
+
+    spacing: 14px;
+    alignment: space-between;
+
+    VerticalLayout {
+        min-width: 0px;
+        horizontal-stretch: 1;
+        alignment: center;
+        spacing: 3px;
+        Text { text: root.label; font-size: 12.5px; font-weight: 500; color: Theme.text-primary; wrap: word-wrap; }
+        if root.hint != "": Text { text: root.hint; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+        if root.tag-text != "": HorizontalLayout {
+            alignment: start;
+            PillBadge { text: root.tag-text; tone: "gray"; }
+        }
+    }
+
+    HorizontalLayout {
+        horizontal-stretch: 0;
+        min-width: 0px;
+        alignment: end;
+        @children
+    }
+}
+
+/// Original UI 3-Column Light-Theme Settings page (`05-settings-general.png` .. `10-settings-security.png`, `X.14`):
+/// - Exact 9-category order: `0: General`, `1: Connections`, `2: Agents`, `3: Workflow`, `4: Artifacts`, `5: Workspace`, `6: Execution`, `7: Security`, `8: Advanced`
+/// - Column 1: Category rail
+/// - Column 2: Scrollable settings cards (`padding-bottom: 36px` -> zero clipping!) + bottom action bar (`Reset to Default` and `Save Changes`)
+/// - Column 3: Live **`Current Configuration` / Context Summary Panel** matching `05..10` in Light Theme!
+export component SettingsPage inherits Rectangle {
+    in property <[SettingsCategoryModel]> categories;
+    in property <int> selected-category-index: 0;
+    in property <string> selected-category-title: "General";
+    in property <string> selected-category-description: "";
+    in property <[SummaryLineModel]> summary-lines;
+
+    in property <[ProjectModel]> registered-projects;
+    in property <[DropdownOptionModel]> project-options;
+    in property <int> selected-project-index: 0;
+    in property <string> selected-project-name: "VidiSub";
+
+    in property <[AgentSlotModel]> agent-slots;
+    in property <[BudgetModel]> shared-budgets;
+
+    in property <[DropdownOptionModel]> execution-mode-options;
+    in property <int> exec-mode-index: 1;
+    in property <string> exec-mode-label: "Step-by-Step (Manual)";
+
+    // Durable App Settings (`app_settings`)
+    in property <int> language-index: 0;
+    in property <int> startup-index: 0;
+    in-out property <bool> auto-save-layout: true;
+    in-out property <bool> notifications-enabled: true;
+    in-out property <bool> sound-notifications-enabled: true;
+    in-out property <bool> desktop-banner-enabled: true;
+    in-out property <bool> quiet-hours-enabled: true;
+    in-out property <string> quiet-hours-start: "23:00";
+    in-out property <string> quiet-hours-end: "07:00";
+    in-out property <bool> quiet-hours-allow-n4: true;
+    in-out property <bool> notify-agent-reply: true;
+    in-out property <bool> notify-plan-ready: true;
+    in-out property <bool> notify-permission-wait: true;
+    in-out property <bool> notify-scope-expansion: true;
+    in-out property <bool> notify-user-acceptance: true;
+    in-out property <bool> notify-workflow-done-or-blocked: true;
+    in-out property <bool> notify-connection-issue: true;
+    in-out property <bool> notify-internal-n0: false;
+    in-out property <string> default-workspace-path: "";
+    in property <int> keep-logs-index: 1;
+    in property <int> wf-style-index: 0;
+    in-out property <bool> auto-sequence: true;
+    in-out property <bool> notify-handoff: true;
+    in-out property <bool> confirm-commands: true;
+    in-out property <bool> confirm-deps: true;
+    in-out property <bool> vcp-local-commit-enabled: false;
+    in property <int> diag-level-index: 1;
+    in-out property <bool> bridge-docs-enabled: true;
+    in-out property <string> bridge-docs-folder: ".bridge";
+    in-out property <bool> bridge-docs-auto-gitignore: true;
+    in property <string> bridge-gitignore-status-label: "";
+    in property <string> bridge-gitignore-status-tone: "gray";
+    in property <string> bridge-exported-plans-label: "";
+    in property <string> feedback-text: "";
+    in property <string> warning-text: "";
+    in property <bool> can-reset-budgets-used: true;
+    in property <bool> default-workspace-browsing: false;
+    in property <bool> settings-busy: false;
+    in property <string> settings-busy-kind: "";
+
+    // Stage 3.10 Tunable Operational Constants (text properties so typing is never clamped mid-keystroke!)
+    in-out property <string> evidence-handover-bytes-input: "3600";
+    in-out property <string> reassessment-threshold-input: "2";
+    in-out property <string> translator-timeout-input: "180";
+    in-out property <string> toast-duration-input: "6";
+    in-out property <string> max-journal-rows-input: "2000";
+    in-out property <string> budget-planning-rev-input: "5";
+    in-out property <string> budget-impl-rev-input: "5";
+    in-out property <string> budget-dyn-replan-input: "3";
+    in-out property <string> budget-transport-retry-input: "3";
+    in-out property <string> budget-reassessment-input: "2";
+
+    // Live Provider Diagnostics & Dual Quotas (`Stage 3.2 Req C`)
+    in property <string> codex-status-label: "Disconnected";
+    in property <string> codex-tone: "gray";
+    in property <string> codex-version: "";
+    in property <string> codex-cli-path: "";
+    in property <string> codex-quota-summary: "";
+    in property <string> agy-status-label: "Disconnected";
+    in property <string> agy-tone: "gray";
+    in property <string> agy-version: "";
+    in property <string> agy-cli-path: "";
+    in property <string> agy-quota-summary: "";
+    in property <bool> quota-refreshing: false;
+    in property <string> state-db-path: "";
+    in property <bool> detecting: false;
+
+    // Stage M1 Mobile Sync, QR Pairing & < 0.5s ntfy Push (`Settings -> 2. Kết nối`)
+    in-out property <bool> mobile-sync-enabled: false;
+    in-out property <string> mobile-sync-port-input: "47821";
+    in property <string> mobile-sync-status-label: "";
+    in property <string> mobile-sync-status-tone: "gray";
+    in property <image> mobile-qr-image;
+    in property <string> mobile-pin-display: "---";
+    in property <string> mobile-pairing-uri: "";
+    in property <string> mobile-paired-summary: "";
+    in property <int> mobile-paired-count: 0;
+    in-out property <bool> mobile-ntfy-enabled: false;
+    in-out property <string> mobile-ntfy-server: "https://ntfy.sh";
+    in-out property <string> mobile-ntfy-topic: "";
+
+    callback select-category(int);
+    callback select-project(int, string);
+    callback open-add-project();
+    callback remove-project(string);
+    callback browse-default-workspace();
+    callback update-setting(string, string);
+    callback select-execution-mode(int, string);
+    callback reset-defaults();
+    callback save-changes();
+    callback detect-runtimes();
+    callback refresh-quotas();
+    callback test-notification();
+    callback ensure-bridge-gitignore();
+    callback sync-bridge-docs();
+    callback open-bridge-docs-folder();
+    callback cleanup-finished-tasks(bool);
+    callback commit-tunable-constant(string, string);
+    callback commit-budget-limit(string, string);
+    callback reset-budgets-used();
+    callback restore-default-budget-limits();
+    callback regenerate-mobile-pairing();
+    callback revoke-mobile-devices();
+    callback test-mobile-push();
+    callback rotate-ntfy-topic();
+    callback copy-text(string);
+
+    property <[DropdownOptionModel]> theme-options: [
+        { id: "light", label: I18n.vi ? "Sáng (Light)" : "Light", subtitle: I18n.vi ? "Giao diện Sáng chuẩn của Bridge V2" : "Approved Bridge V2 Light Theme", disabled: false },
+    ];
+    property <[DropdownOptionModel]> language-options: [
+        { id: "en", label: "English", subtitle: "English UI & prompts", disabled: false },
+        { id: "vi", label: "Tiếng Việt", subtitle: "Giao diện & câu trả lời Tiếng Việt (Mặc định)", disabled: false },
+    ];
+    property <[DropdownOptionModel]> startup-options: [
+        { id: "restore", label: I18n.vi ? "Khôi phục phiên trước" : "Restore last session", subtitle: I18n.vi ? "Mở lại trang làm việc gần nhất" : "Reopen last active page", disabled: false },
+        { id: "interaction", label: I18n.vi ? "Mở trang Tương tác" : "Open Interaction page", subtitle: "", disabled: false },
+        { id: "workflows", label: I18n.vi ? "Mở trang Quy trình" : "Open Workflows page", subtitle: "", disabled: false },
+    ];
+    property <[DropdownOptionModel]> keep-logs-options: [
+        { id: "7d", label: I18n.vi ? "7 ngày" : "7 days", subtitle: "", disabled: false },
+        { id: "30d", label: I18n.vi ? "30 ngày" : "30 days", subtitle: "", disabled: false },
+        { id: "90d", label: I18n.vi ? "90 ngày" : "90 days", subtitle: "", disabled: false },
+    ];
+    property <[DropdownOptionModel]> wf-style-options: [
+        { id: "horizontal", label: I18n.vi ? "Thẻ tuần tự ngang" : "Horizontal sequential cards", subtitle: I18n.vi ? "Lập kế hoạch -> Thực thi -> Kiểm chứng -> Đánh giá" : "Plan -> Execute -> Verify -> Review", disabled: false },
+        { id: "compact", label: I18n.vi ? "Dạng đường ống thu gọn" : "Compact pipeline view", subtitle: "", disabled: false },
+    ];
+    property <[DropdownOptionModel]> diag-level-options: [
+        { id: "minimal", label: I18n.vi ? "Chỉ Lỗi & Cảnh báo" : "Errors & Warnings only", subtitle: "", disabled: false },
+        { id: "standard", label: I18n.vi ? "Tiêu chuẩn (Khuyên dùng)" : "Standard (Recommended)", subtitle: "", disabled: false },
+        { id: "verbose", label: I18n.vi ? "Chi tiết toàn bộ luồng" : "Verbose runtime tracing", subtitle: "", disabled: false },
+    ];
+    property <[DropdownOptionModel]> locked-single-writer-options: [
+        { id: "single-writer", label: I18n.vi ? "Tuần tự (1 Đặc vụ ghi duy nhất)" : "Sequential (1 Active Writer)", subtitle: I18n.vi ? "Bảo vệ bởi khóa Single-Writer của Bridge" : "Enforced by Bridge Single-Writer Lock", disabled: false },
+    ];
+    property <[DropdownOptionModel]> pause-startup-options: [
+        { id: "stay-paused", label: I18n.vi ? "Luôn giữ Tạm dừng tới khi bấm Tiếp tục" : "Always stay Paused until resumed", subtitle: I18n.vi ? "An toàn bắt buộc — không bao giờ tự chạy lại" : "Mandatory safety — never auto-resumes", disabled: false },
+    ];
+
+    background: Theme.bg-shell;
+
+    VerticalLayout {
+        width: 100%;
+        height: 100%;
+        spacing: 0px;
+
+        // Top Settings Banner (`05-settings-general.png`)
+        Rectangle {
+            height: 58px;
+            vertical-stretch: 0;
+            background: Theme.bg-surface;
+
+            HorizontalLayout {
+                padding-left: 18px;
+                padding-right: 18px;
+                spacing: 12px;
+                alignment: start;
+
+                Rectangle {
+                    width: 34px;
+                    height: 34px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 17px;
+                    border-width: 1px;
+                    border-color: Theme.accent-blue-border;
+                    background: Theme.accent-blue-soft;
+                    VectorIcon {
+                        kind: "settings";
+                        icon-size: 17px;
+                        stroke-color: Theme.accent-blue;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: I18n.vi ? "Cài đặt" : "Settings";
+                        font-size: 16px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                    }
+                    Text {
+                        text: I18n.vi
+                            ? "Cấu hình hành vi Bridge V2, kết nối CLI, quy trình điều phối và không gian làm việc."
+                            : "Configure Bridge V2 behavior, connections, and workspace.";
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                    }
+                }
+            }
+
+            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.border-subtle; }
+        }
+
+        // 3-Column Original Layout (`05-settings-general.png` .. `10-settings-security.png`)
+        HorizontalLayout {
+            vertical-stretch: 1;
+            min-height: 0px;
+            min-width: 0px;
+            spacing: 0px;
+
+            // =====================================================
+            // COLUMN 1: 9-Category Left Rail (`05..10` exact order)
+            // =====================================================
+            Rectangle {
+                width: 186px;
+                horizontal-stretch: 0;
+                vertical-stretch: 1;
+                background: Theme.bg-surface;
+
+                HorizontalLayout {
+                    width: 100%;
+                    height: 100%;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        padding: 10px;
+                        spacing: 3px;
+                        alignment: start;
+
+                        for cat[idx] in root.categories: VerticalLayout {
+                            spacing: 2px;
+
+                            if idx == 0 || idx == 2 || idx == 6: Rectangle {
+                                height: 24px;
+                                background: transparent;
+                                Text {
+                                    x: 10px;
+                                    y: 8px;
+                                    text: idx == 0 ? (I18n.vi ? "1. TỔNG QUAN & THÔNG BÁO" : "1. GENERAL & NOTIFICATIONS")
+                                        : idx == 2 ? (I18n.vi ? "2. KHÔNG GIAN & 6 SLOT" : "2. WORKSPACE & 6 SLOTS")
+                                        : (I18n.vi ? "3. QUẢN TRỊ & CHẨN ĐOÁN" : "3. GOVERNANCE & DIAGNOSTICS");
+                                    font-size: 9.5px;
+                                    font-weight: 700;
+                                    color: Theme.text-subtle;
+                                }
+                            }
+
+                            Rectangle {
+                                property <bool> sel: idx == root.selected-category-index;
+                                height: 34px;
+                                border-radius: 8px;
+                                background: sel ? Theme.accent-blue-soft : (cat-ta.has-hover ? Theme.bg-hover : transparent);
+
+                                HorizontalLayout {
+                                    padding-left: 11px;
+                                    padding-right: 10px;
+                                    spacing: 9px;
+
+                                    VectorIcon {
+                                        kind: idx == 0 ? "settings"
+                                            : idx == 1 ? "link"
+                                            : idx == 2 ? "agents"
+                                            : idx == 3 ? "workflows"
+                                            : idx == 4 ? "artifacts"
+                                            : idx == 5 ? "folder"
+                                            : idx == 6 ? "play"
+                                            : idx == 7 ? "shield"
+                                            : "sliders";
+                                        icon-size: 15px;
+                                        stroke-color: sel ? Theme.accent-blue : Theme.text-secondary;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+
+                                    Text {
+                                        text: cat.label;
+                                        font-size: 12px;
+                                        font-weight: sel ? 600 : 500;
+                                        color: sel ? Theme.accent-blue : Theme.text-secondary;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                cat-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select-category(idx); }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { width: 1px; background: Theme.border-subtle; }
+                }
+            }
+
+            // =====================================================
+            // COLUMN 2: Center Scrollable Settings Cards + Bottom Action Bar
+            // =====================================================
+            VerticalLayout {
+                horizontal-stretch: 1;
+                vertical-stretch: 1;
+                min-width: 0px;
+                min-height: 0px;
+                spacing: 0px;
+
+                set-sv := ScrollView {
+                    vertical-stretch: 1;
+                    min-width: 0px;
+                    min-height: 0px;
+                    preferred-height: 0px;
+                    content-width: set-sv.visible-width;
+
+                    VerticalLayout {
+                        width: set-sv.visible-width - 10px;
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        padding-top: 16px;
+                        padding-bottom: 36px;
+                        spacing: 14px;
+                        alignment: start;
+
+                        // Category Title Row
+                        HorizontalLayout {
+                            spacing: 9px;
+                            alignment: start;
+                            VectorIcon {
+                                kind: root.selected-category-index == 0 ? "settings"
+                                    : root.selected-category-index == 1 ? "link"
+                                    : root.selected-category-index == 2 ? "agents"
+                                    : root.selected-category-index == 3 ? "workflows"
+                                    : root.selected-category-index == 4 ? "artifacts"
+                                    : root.selected-category-index == 5 ? "folder"
+                                    : root.selected-category-index == 6 ? "play"
+                                    : root.selected-category-index == 7 ? "shield"
+                                    : "sliders";
+                                icon-size: 18px;
+                                stroke-color: Theme.accent-blue;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Text {
+                                text: root.selected-category-title;
+                                font-size: 16.5px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if root.warning-text != "": Rectangle {
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: Theme.status-amber-border;
+                            background: Theme.status-amber-bg;
+                            HorizontalLayout {
+                                padding: 11px;
+                                spacing: 9px;
+                                alignment: start;
+                                VectorIcon {
+                                    kind: "alert";
+                                    icon-size: 15px;
+                                    stroke-color: Theme.status-amber;
+                                    y: 2px;
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 3px;
+                                    Text {
+                                        text: I18n.vi
+                                            ? "Lưu ý Rủi ro & Đánh đổi khi tùy chỉnh Hằng số Vận hành"
+                                            : "Operational Constant Trade-off & Risk Notice";
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        color: #92400e;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: root.warning-text;
+                                        font-size: 11.5px;
+                                        font-weight: 500;
+                                        color: #92400e;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.feedback-text != "": Rectangle {
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.status-green-border;
+                            background: Theme.status-green-bg;
+                            HorizontalLayout {
+                                padding: 9px;
+                                spacing: 7px;
+                                VectorIcon { kind: "check"; icon-size: 13px; stroke-color: Theme.status-green; y: (parent.height - self.height) / 2; }
+                                Text {
+                                    text: root.feedback-text;
+                                    font-size: 12px;
+                                    font-weight: 500;
+                                    color: Theme.status-green;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // -------------------------------------------------
+                        // 0: General (`05-settings-general.png`)
+                        // -------------------------------------------------
+                        if root.selected-category-index == 0: VerticalLayout {
+                            spacing: 14px;
+                            alignment: start;
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Ứng dụng" : "Application";
+                                card-icon: "sun";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Giao diện" : "Theme";
+                                    hint: I18n.vi ? "Giao diện Sáng (Light Theme) đồng nhất" : "Consistent native Light Theme";
+                                    SelectDropdown {
+                                        width: 220px;
+                                        popup-width: 230px;
+                                        locked: true;
+                                        options: root.theme-options;
+                                        selected-index: 0;
+                                        selected-label: I18n.vi ? "Sáng (Light)" : "Light";
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Ngôn ngữ (Language)" : "Language";
+                                    hint: I18n.vi ? "Đổi tức thời 0ms cho toàn bộ giao diện & yêu cầu ngôn ngữ đầu ra AI" : "Instant live switch for UI & AI output language";
+                                    SelectDropdown {
+                                        width: 220px;
+                                        popup-width: 240px;
+                                        options: root.language-options;
+                                        selected-index: root.language-index;
+                                        selected-label: root.language-index == 0 ? "English" : "Tiếng Việt";
+                                        selected(_idx, id) => { root.update-setting("language", id); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Khi khởi động ứng dụng" : "Startup behavior";
+                                    SelectDropdown {
+                                        width: 220px;
+                                        popup-width: 240px;
+                                        options: root.startup-options;
+                                        selected-index: root.startup-index;
+                                        selected-label: root.startup-index == 0 ? (I18n.vi ? "Khôi phục phiên trước" : "Restore last session")
+                                                      : root.startup-index == 1 ? (I18n.vi ? "Mở trang Tương tác" : "Open Interaction page")
+                                                      : (I18n.vi ? "Mở trang Quy trình" : "Open Workflows page");
+                                        selected(_idx, id) => { root.update-setting("startup_behavior", id); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Tự động lưu bố cục bảng điều khiển" : "Auto save panel layout";
+                                    LightSwitch {
+                                        checked <=> root.auto-save-layout;
+                                        toggled(v) => { root.update-setting("auto_save_layout", v ? "true" : "false"); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Hiển thị thẻ thông báo góc dưới phải" : "Show corner toast notifications";
+                                    hint: I18n.vi
+                                        ? "Báo ngay khi lượt chat AI xong hoặc quy trình hoàn tất / dừng chờ cổng phê duyệt"
+                                        : "Alerts when a direct AI reply finishes or a workflow completes / hits an attention gate";
+                                    LightSwitch {
+                                        checked <=> root.notifications-enabled;
+                                        toggled(v) => { root.update-setting("notifications_enabled", v ? "true" : "false"); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Phát âm thanh báo hiệu (Windows Chime)" : "Play audio chime on completion";
+                                    hint: I18n.vi
+                                        ? "Phát âm báo nhẹ của Windows không chặn giao diện khi Agent trả lời xong"
+                                        : "Plays non-blocking native Windows notification chime when an agent turn or workflow finishes";
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        LightActionButton {
+                                            icon: "bell";
+                                            text: I18n.vi ? "Thử âm thanh & thông báo" : "Test Chime & Toast";
+                                            clicked => { root.test-notification(); }
+                                        }
+                                        LightSwitch {
+                                            checked <=> root.sound-notifications-enabled;
+                                            toggled(v) => { root.update-setting("sound_notifications_enabled", v ? "true" : "false"); }
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Thời gian hiện thông báo góc phải (giây)" : "Corner toast display duration (seconds)";
+                                    hint: I18n.vi
+                                        ? "Mặc định: 6 giây (giới hạn an toàn 2 – 30 giây). Bấm Enter hoặc Áp dụng để lưu ngay."
+                                        : "Default: 6s (clamped 2 – 30s). Press Enter or click Apply to save.";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 84px;
+                                            height: 31px;
+                                            font-size: 12px;
+                                            text <=> root.toast-duration-input;
+                                            accepted(val) => { root.commit-tunable-constant("toast_duration_secs", val); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Áp dụng" : "Apply";
+                                            clicked => { root.commit-tunable-constant("toast_duration_secs", root.toast-duration-input); }
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Thời gian tự tắt phiên dịch Tiếng Việt ngầm (giây)" : "Vietnamese sidecar translator idle timeout (seconds)";
+                                    hint: I18n.vi
+                                        ? "Mặc định: 180 giây (giới hạn 30 – 1.800 giây). Tự giải phóng tiến trình dịch ngầm khi không dùng."
+                                        : "Default: 180s (clamped 30 – 1,800s). Automatically shuts down idle translation sidecar.";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 84px;
+                                            height: 31px;
+                                            font-size: 12px;
+                                            text <=> root.translator-timeout-input;
+                                            accepted(val) => { root.commit-tunable-constant("translator_idle_timeout_secs", val); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Áp dụng" : "Apply";
+                                            clicked => { root.commit-tunable-constant("translator_idle_timeout_secs", root.translator-timeout-input); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // PC Notification Center, Quiet Hours (`23:00-07:00`) & Level N0-N4 Toggles (`PC-NOTIF-08 / 09`)
+                            SettingsCard {
+                                card-title: I18n.vi ? "Trung tâm Thông báo & Giờ im lặng" : "Notification Center & Quiet Hours";
+                                card-icon: "bell";
+                                badge-text: root.quiet-hours-enabled
+                                    ? ((I18n.vi ? "Giờ im lặng " : "Quiet ") + root.quiet-hours-start + "–" + root.quiet-hours-end)
+                                    : (I18n.vi ? "Đang bật 24/7" : "Active 24/7");
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Hiện biểu ngữ nghiệp vụ trên PC (Banner góc phải trên)" : "Show desktop business banners";
+                                    hint: I18n.vi
+                                        ? "Tách riêng banner cần xử lý khỏi toast xác nhận thao tác ngắn (chép/lưu)."
+                                        : "Separates actionable business banners from short 2.5s confirmation toasts.";
+                                    LightSwitch {
+                                        checked <=> root.desktop-banner-enabled;
+                                        toggled(v) => { root.update-setting("desktop_banner_enabled", v ? "true" : "false"); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Bật Giờ im lặng (Quiet Hours)" : "Enable Quiet Hours";
+                                    hint: I18n.vi
+                                        ? "Tự động tắt chuông PC và đẩy ntfy cho mức N1–N3 trong khung giờ nghỉ (vẫn lưu trong Chuông)."
+                                        : "Mutes PC chimes & ntfy push for N1–N3 during quiet window while preserving inbox history.";
+                                    LightSwitch {
+                                        checked <=> root.quiet-hours-enabled;
+                                        toggled(v) => { root.update-setting("quiet_hours_enabled", v ? "true" : "false"); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Khung Giờ im lặng (HH:MM)" : "Quiet Hours Window (HH:MM)";
+                                    hint: I18n.vi ? "Mặc định 23:00 đến 07:00 hôm sau" : "Default 23:00 to 07:00";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 68px;
+                                            height: 30px;
+                                            font-size: 12px;
+                                            text <=> root.quiet-hours-start;
+                                            accepted(v) => { root.update-setting("quiet_hours_start", v); }
+                                        }
+                                        Text { text: "–"; color: Theme.text-muted; vertical-alignment: center; }
+                                        LineEdit {
+                                            width: 68px;
+                                            height: 30px;
+                                            font-size: 12px;
+                                            text <=> root.quiet-hours-end;
+                                            accepted(v) => { root.update-setting("quiet_hours_end", v); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Lưu giờ" : "Save";
+                                            clicked => {
+                                                root.update-setting("quiet_hours_start", root.quiet-hours-start);
+                                                root.update-setting("quiet_hours_end", root.quiet-hours-end);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Vẫn báo sự cố khẩn cấp N4 trong Giờ im lặng" : "Allow N4 critical alerts during Quiet Hours";
+                                    hint: I18n.vi ? "Ví dụ: Mất kết nối kéo dài, hết ngân sách hoặc lỗi dừng khẩn." : "Allows N4 alerts (outage, budget exhaustion) to bypass Quiet Hours.";
+                                    LightSwitch {
+                                        checked <=> root.quiet-hours-allow-n4;
+                                        toggled(v) => { root.update-setting("quiet_hours_allow_n4", v ? "true" : "false"); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Báo khi Agent trả lời trực tiếp (N2)" : "Notify on direct Agent reply (N2)";
+                                    LightSwitch {
+                                        checked <=> root.notify-agent-reply;
+                                        toggled(v) => { root.update-setting("notify_agent_reply", v ? "true" : "false"); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Báo khi có Kế hoạch mới cần duyệt (N3)" : "Notify when new Plan awaits review (N3)";
+                                    LightSwitch {
+                                        checked <=> root.notify-plan-ready;
+                                        toggled(v) => { root.update-setting("notify_plan_ready", v ? "true" : "false"); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Báo khi chờ Cấp quyền ghi / Mở rộng phạm vi (N3)" : "Notify on Write Access / Scope Expansion (N3)";
+                                    LightSwitch {
+                                        checked <=> root.notify-scope-expansion;
+                                        toggled(v) => {
+                                            root.update-setting("notify_scope_expansion", v ? "true" : "false");
+                                            root.update-setting("notify_permission_wait", v ? "true" : "false");
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Báo khi chờ Nghiệm thu cuối DA3 / Hoàn tất / Dừng (N2–N3)" : "Notify on DA3 Acceptance / Completed / Blocked";
+                                    LightSwitch {
+                                        checked <=> root.notify-user-acceptance;
+                                        toggled(v) => {
+                                            root.update-setting("notify_user_acceptance", v ? "true" : "false");
+                                            root.update-setting("notify_workflow_done_or_blocked", v ? "true" : "false");
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Lưu cập nhật nội bộ N0 vào Chuông (Im lặng)" : "Record internal N0 updates silently in Bell";
+                                    LightSwitch {
+                                        checked <=> root.notify-internal-n0;
+                                        toggled(v) => { root.update-setting("notify_internal_n0", v ? "true" : "false"); }
+                                    }
+                                }
+                            }
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Mặc định không gian làm việc" : "Workspace Defaults";
+                                card-icon: "folder";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Thư mục gốc mặc định" : "Default workspace path";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 184px;
+                                            height: 31px;
+                                            font-size: 11.5px;
+                                            text <=> root.default-workspace-path;
+                                            accepted(val) => { root.update-setting("default_workspace_path", val); }
+                                        }
+                                        Rectangle {
+                                            width: 31px;
+                                            height: 31px;
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: Theme.border-strong;
+                                            background: (!root.default-workspace-browsing && def-br-ta.has-hover) ? Theme.bg-hover : Theme.bg-surface;
+                                            opacity: root.default-workspace-browsing ? 0.52 : 1.0;
+                                            VectorIcon {
+                                                kind: "folder";
+                                                icon-size: 14px;
+                                                stroke-color: Theme.text-secondary;
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                            }
+                                            def-br-ta := TouchArea {
+                                                enabled: !root.default-workspace-browsing;
+                                                mouse-cursor: root.default-workspace-browsing ? default : pointer;
+                                                clicked => { root.browse-default-workspace(); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Dự án đang chọn / Mặc định" : "Active / Default project";
+                                    hint: I18n.vi ? "Đồng bộ 2 chiều với Thanh tiêu đề & Thanh bên" : "Synced 2-way with Header & Sidebar Projects";
+                                    SelectDropdown {
+                                        width: 220px;
+                                        popup-width: 250px;
+                                        options: root.project-options;
+                                        selected-index: root.selected-project-index;
+                                        selected-label: root.selected-project-name;
+                                        selected(idx, id) => { root.select-project(idx, id); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Thời hạn lưu nhật ký thực thi" : "Keep execution logs";
+                                    SelectDropdown {
+                                        width: 220px;
+                                        popup-width: 220px;
+                                        options: root.keep-logs-options;
+                                        selected-index: root.keep-logs-index;
+                                        selected-label: root.keep-logs-index == 0 ? (I18n.vi ? "7 ngày" : "7 days")
+                                                      : root.keep-logs-index == 1 ? (I18n.vi ? "30 ngày" : "30 days")
+                                                      : (I18n.vi ? "90 ngày" : "90 days");
+                                        selected(_idx, id) => { root.update-setting("keep_logs_days", id); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // -------------------------------------------------
+                        // 1: Connections
+                        // -------------------------------------------------
+                        if root.selected-category-index == 1: VerticalLayout {
+                            spacing: 14px;
+                            alignment: start;
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Môi trường CLI gốc" : "Native CLI Runtimes";
+                                card-icon: "link";
+
+                                SettingsRow {
+                                    label: "OpenAI Codex CLI";
+                                    hint: root.codex-cli-path != "" ? (root.codex-version + " · " + root.codex-cli-path) : (I18n.vi ? "Chưa phát hiện" : "Not detected yet");
+                                    PillBadge { text: root.codex-status-label; tone: root.codex-tone; show-dot: true; }
+                                }
+
+                                SettingsRow {
+                                    label: "Antigravity (AGY ACP)";
+                                    hint: root.agy-cli-path != "" ? (root.agy-version + " · " + root.agy-cli-path) : (I18n.vi ? "Chưa phát hiện" : "Not detected yet");
+                                    PillBadge { text: root.agy-status-label; tone: root.agy-tone; show-dot: true; }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 8px;
+                                    LightActionButton {
+                                        text: root.detecting
+                                            ? (I18n.vi ? "Đang dò..." : "Detecting...")
+                                            : (I18n.vi ? "Dò lại môi trường CLI" : "Re-detect Native Runtimes");
+                                        enabled: !root.detecting;
+                                        clicked => { root.detect-runtimes(); }
+                                    }
+                                    LightActionButton {
+                                        icon: "refresh";
+                                        text: root.quota-refreshing
+                                            ? (I18n.vi ? "Đang tải hạn mức..." : "Refreshing quotas...")
+                                            : (I18n.vi ? "Làm mới hạn mức ngay" : "Refresh Quotas Now");
+                                        primary: true;
+                                        enabled: !root.quota-refreshing;
+                                        clicked => { root.refresh-quotas(); }
+                                    }
+                                }
+                            }
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Hạn mức gói Trực tiếp (5 giờ & Hàng tuần)" : "Live Subscription Quotas (5-Hour & Weekly)";
+                                card-icon: "clock";
+
+                                SettingsRow {
+                                    label: "OpenAI Codex Pro (5h & Weekly)";
+                                    hint: root.codex-quota-summary != ""
+                                        ? root.codex-quota-summary
+                                        : (I18n.vi ? "Chưa ghi nhận — bấm Làm mới hạn mức ngay hoặc Dò lại CLI" : "Not probed yet — click Refresh Quotas Now");
+                                }
+
+                                SettingsRow {
+                                    label: "Google AI Ultra / AGY (5h & Weekly)";
+                                    hint: root.agy-quota-summary != ""
+                                        ? root.agy-quota-summary
+                                        : (I18n.vi ? "Chưa ghi nhận — đọc từ `agy usage --json`" : "Not probed yet — queried via `agy usage --json`");
+                                }
+                            }
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Đồng bộ Di động iPhone (Tailscale & Ghép đôi QR)" : "iPhone Mobile Sync (Tailscale & QR Pairing)";
+                                card-icon: "shield";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Bật máy chủ đồng bộ di động (Tailscale 100.64.0.0/10)" : "Enable Tailscale Mobile Sync Server";
+                                    hint: I18n.vi
+                                        ? "Mặc định Tắt an toàn · Chỉ chấp nhận mạng riêng Tailscale và 127.0.0.1 (chặn hoàn toàn Wi-Fi công cộng)"
+                                        : "Off by default · Accepts Tailscale CGNAT (100.64.0.0/10) and 127.0.0.1 only (public LAN/WAN blocked)";
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        PillBadge {
+                                            text: root.mobile-sync-status-label;
+                                            tone: root.mobile-sync-status-tone;
+                                            show-dot: true;
+                                        }
+                                        LightSwitch {
+                                            checked <=> root.mobile-sync-enabled;
+                                            toggled(v) => { root.update-setting("mobile_sync_enabled", v ? "true" : "false"); }
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Cổng đồng bộ TCP / WebSocket" : "Mobile Sync TCP / WebSocket Port";
+                                    hint: I18n.vi ? "Mặc định 47821 (hợp lệ: 1024 – 65535)" : "Default 47821 (range: 1024 – 65535)";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 96px;
+                                            height: 31px;
+                                            font-size: 12px;
+                                            text <=> root.mobile-sync-port-input;
+                                            accepted(val) => { root.commit-tunable-constant("mobile_sync_port", val); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Áp dụng" : "Apply";
+                                            clicked => { root.commit-tunable-constant("mobile_sync_port", root.mobile-sync-port-input); }
+                                        }
+                                    }
+                                }
+
+                                if root.mobile-sync-enabled: Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    background: Theme.bg-shell;
+
+                                    HorizontalLayout {
+                                        padding: 12px;
+                                        spacing: 14px;
+
+                                        Rectangle {
+                                            width: 144px;
+                                            height: 144px;
+                                            border-radius: 10px;
+                                            border-width: 1px;
+                                            border-color: Theme.border-strong;
+                                            background: #FFFFFF;
+
+                                            Image {
+                                                x: 6px;
+                                                y: 6px;
+                                                width: 132px;
+                                                height: 132px;
+                                                image-fit: contain;
+                                                source: root.mobile-qr-image;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            spacing: 8px;
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+
+                                            Text {
+                                                text: I18n.vi ? "Quét mã QR từ ứng dụng Bridge Mobile trên iPhone 13" : "Scan QR code in Bridge Mobile on iPhone 13";
+                                                font-size: 12.5px;
+                                                font-weight: 700;
+                                                color: Theme.text-primary;
+                                                wrap: word-wrap;
+                                            }
+
+                                            HorizontalLayout {
+                                                alignment: start;
+                                                spacing: 8px;
+                                                PillBadge {
+                                                    text: (I18n.vi ? "Mã PIN 1 lần: " : "One-Time PIN: ") + root.mobile-pin-display;
+                                                    tone: "blue";
+                                                }
+                                                Text {
+                                                    text: I18n.vi ? "Hiệu lực 5 phút · Khóa sau 5 lần sai" : "5-min TTL · Locks after 5 wrong tries";
+                                                    font-size: 11px;
+                                                    color: Theme.text-muted;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                alignment: start;
+                                                spacing: 8px;
+                                                LightActionButton {
+                                                    icon: "refresh";
+                                                    text: I18n.vi ? "Tạo mã QR / PIN mới" : "New QR / PIN";
+                                                    primary: true;
+                                                    clicked => { root.regenerate-mobile-pairing(); }
+                                                }
+                                                LightActionButton {
+                                                    icon: "copy";
+                                                    text: I18n.vi ? "Chép URI ghép đôi" : "Copy Pairing URI";
+                                                    clicked => { root.copy-text(root.mobile-pairing-uri); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Thiết bị iPhone đã ghép đôi (SHA-256 Token)" : "Paired iPhone Devices (SHA-256 Hashed Token)";
+                                    hint: root.mobile-paired-summary;
+                                    LightActionButton {
+                                        text: I18n.vi ? "Thu hồi tất cả thiết bị" : "Revoke All Devices";
+                                        enabled: root.mobile-paired-count > 0;
+                                        clicked => { root.revoke-mobile-devices(); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Thông báo đẩy màn hình khóa (< 0,5s qua ntfy APNs)" : "Instant Lock-Screen Push (< 0.5s via ntfy APNs)";
+                                    hint: I18n.vi
+                                        ? "Đánh thức iPhone ngay khi Agent trả lời xong, đề xuất kế hoạch hoặc dừng chờ duyệt"
+                                        : "Wakes iPhone Lock Screen when an agent finishes, proposes a plan, or hits an approval gate";
+                                    LightSwitch {
+                                        checked <=> root.mobile-ntfy-enabled;
+                                        toggled(v) => { root.update-setting("mobile_ntfy_enabled", v ? "true" : "false"); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Máy chủ ntfy" : "ntfy Server URL";
+                                    LineEdit {
+                                        width: 210px;
+                                        height: 31px;
+                                        font-size: 12px;
+                                        text <=> root.mobile-ntfy-server;
+                                        accepted(val) => { root.update-setting("mobile_ntfy_server", val); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Kênh riêng tư (Private Topic)" : "Private ntfy Topic";
+                                    hint: I18n.vi ? "Nhập chính xác Topic này vào ứng dụng ntfy trên iPhone để nhận chuông tức thì" : "Subscribe to this exact private topic in the iOS ntfy app";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 185px;
+                                            height: 31px;
+                                            font-size: 11.5px;
+                                            text <=> root.mobile-ntfy-topic;
+                                            accepted(val) => { root.update-setting("mobile_ntfy_topic", val); }
+                                        }
+                                        LightActionButton {
+                                            icon: "copy";
+                                            text: I18n.vi ? "Chép" : "Copy";
+                                            clicked => { root.copy-text(root.mobile-ntfy-topic); }
+                                        }
+                                        LightActionButton {
+                                            icon: "refresh";
+                                            text: I18n.vi ? "Đổi" : "Rotate";
+                                            clicked => { root.rotate-ntfy-topic(); }
+                                        }
+                                        LightActionButton {
+                                            icon: "bell";
+                                            text: I18n.vi ? "Gửi thử (< 0,5s)" : "Test Push";
+                                            primary: true;
+                                            clicked => { root.test-mobile-push(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // -------------------------------------------------
+                        // 2: Agents
+                        // -------------------------------------------------
+                        if root.selected-category-index == 2: SettingsCard {
+                            card-title: I18n.vi ? "Đội hình 6 Slot Đặc vụ (PAS01–PAS05 + Agent 6)" : "Agent Roster (PAS01–PAS05 + Agent 6)";
+                            card-icon: "agents";
+                            lock-label: I18n.vi ? "Khóa cứng PAS01–05" : "PAS01–05 Locked";
+
+                            for slot in root.agent-slots: SettingsRow {
+                                label: slot.slot-number + " · " + slot.name;
+                                hint: slot.provider-label + " · " + slot.model-label + " (" + slot.effort-label + ")";
+                                PillBadge { text: slot.connection-status; tone: slot.connection-tone; show-dot: true; }
+                            }
+                        }
+
+                        // -------------------------------------------------
+                        // 3: Workflow (`08-settings-workflow.png` in Light Theme)
+                        // -------------------------------------------------
+                        if root.selected-category-index == 3: VerticalLayout {
+                            spacing: 14px;
+                            alignment: start;
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Hành vi điều phối" : "Coordination Behavior";
+                                card-icon: "workflows";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Điều phối viên trưởng" : "Orchestration Coordinator";
+                                    hint: I18n.vi
+                                        ? "Slot 1 · Codex giữ thẩm quyền kỹ thuật, lập kế hoạch và nghiệm thu kỹ thuật bắt buộc cuối cùng"
+                                        : "Slot 1 · Codex Technical Authority frames tasks and performs mandatory final review";
+                                    PillBadge { text: I18n.vi ? "Codex (Giám sát)" : "Codex (Coordinator)"; tone: "blue"; }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Chính sách đồng thời trên thư mục" : "Workspace concurrency policy";
+                                    SelectDropdown {
+                                        width: 225px;
+                                        popup-width: 245px;
+                                        locked: true;
+                                        options: root.locked-single-writer-options;
+                                        selected-index: 0;
+                                        selected-label: I18n.vi ? "Tuần tự (1 Đặc vụ ghi duy nhất)" : "Sequential (1 Active Writer)";
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Kiểu bố cục sơ đồ quy trình" : "Workflow canvas layout style";
+                                    SelectDropdown {
+                                        width: 225px;
+                                        popup-width: 235px;
+                                        options: root.wf-style-options;
+                                        selected-index: root.wf-style-index;
+                                        selected-label: root.wf-style-index == 0
+                                            ? (I18n.vi ? "Thẻ tuần tự ngang" : "Horizontal sequential cards")
+                                            : (I18n.vi ? "Dạng đường ống thu gọn" : "Compact pipeline view");
+                                        selected(_idx, id) => { root.update-setting("workflow_layout_style", id); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Tự động tô sáng bước đang chạy" : "Highlight active step automatically";
+                                    LightSwitch {
+                                        checked <=> root.auto-sequence;
+                                        toggled(v) => { root.update-setting("auto_sequence_highlight", v ? "true" : "false"); }
+                                    }
+                                }
+                            }
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Phê duyệt & Bàn giao" : "Approval & Handoff";
+                                card-icon: "shield";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Yêu cầu phê duyệt tường minh trước khi ghi mã nguồn" : "Require explicit approval for workspace writes";
+                                    tag-text: I18n.vi ? "Bắt buộc bởi cổng HG-07" : "Enforced by HG-07";
+                                    LightSwitch { checked: true; enabled: false; }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Thông báo khi bàn giao & dừng chờ cổng kiểm soát" : "Notify on handoff & approval gates";
+                                    LightSwitch {
+                                        checked <=> root.notify-handoff;
+                                        toggled(v) => { root.update-setting("notify_on_handoff", v ? "true" : "false"); }
+                                    }
+                                }
+                            }
+
+                            SettingsCard {
+                                card-title: I18n.vi
+                                    ? "Ngưỡng Bàn giao Bằng chứng & Tái đánh giá (Tùy chỉnh bền vững)"
+                                    : "Evidence Handover & Reassessment Thresholds (Durable)";
+                                card-icon: "sliders";
+                                badge-text: I18n.vi ? "Lưu bền vững SQLite" : "SQLite Persisted";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Ngưỡng bàn giao bằng chứng giữa các bước (bytes)" : "Inter-step evidence handover cap (bytes)";
+                                    hint: I18n.vi
+                                        ? "Mặc định 3600 bytes (~850 token, phạm vi 600 – 24000). Báo cáo gốc trong khung chat luôn lưu đủ 100%; ngưỡng này áp dụng cho phần tóm tắt tự động đính kèm sang bước kế tiếp."
+                                        : "Default 3600 bytes (~850 tokens, range 600 – 24000). Full chat messages are always preserved 100%; this cap applies to structured evidence passed to downstream steps.";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 96px;
+                                            height: 31px;
+                                            font-size: 12px;
+                                            text <=> root.evidence-handover-bytes-input;
+                                            accepted(val) => { root.commit-tunable-constant("evidence_handover_max_bytes", val); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Áp dụng" : "Apply";
+                                            clicked => { root.commit-tunable-constant("evidence_handover_max_bytes", root.evidence-handover-bytes-input); }
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Số lần sửa đổi liên tiếp trước khi tạm dừng Tái đánh giá" : "Consecutive revision failures before mandatory Reassessment";
+                                    hint: I18n.vi
+                                        ? "Mặc định: 2 lần liên tiếp (phạm vi 1 – 6 lần). Tạm dừng an toàn để tránh Agent tự lặp hướng sửa sai gây đốt quota."
+                                        : "Default: 2 consecutive failures (range 1 – 6). Halts auto-looping so you can inspect root cause before burning more quota.";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 96px;
+                                            height: 31px;
+                                            font-size: 12px;
+                                            text <=> root.reassessment-threshold-input;
+                                            accepted(val) => { root.commit-tunable-constant("reassessment_failure_threshold", val); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Áp dụng" : "Apply";
+                                            clicked => { root.commit-tunable-constant("reassessment_failure_threshold", root.reassessment-threshold-input); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // -------------------------------------------------
+                        // 4: Artifacts (`04-artifacts.png` & `05..10` index 4 + Multi-Plan `.bridge` Storage!)
+                        // -------------------------------------------------
+                        if root.selected-category-index == 4: VerticalLayout {
+                            spacing: 14px;
+                            alignment: start;
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Hiển thị & Lưu trữ Thành phẩm" : "Work Product Presentation & Retention";
+                                card-icon: "artifacts";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Thời hạn lưu nhật ký và hồ sơ thành phẩm" : "Keep operational logs & work product records";
+                                    SelectDropdown {
+                                        width: 210px;
+                                        popup-width: 210px;
+                                        options: root.keep-logs-options;
+                                        selected-index: root.keep-logs-index;
+                                        selected-label: root.keep-logs-index == 0 ? (I18n.vi ? "7 ngày" : "7 days")
+                                                      : root.keep-logs-index == 1 ? (I18n.vi ? "30 ngày" : "30 days")
+                                                      : (I18n.vi ? "90 ngày" : "90 days");
+                                        selected(_idx, id) => { root.update-setting("keep_logs_days", id); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Xem trước Thành phẩm tại Bảng thông tin" : "Artifact Inspector preview";
+                                    hint: I18n.vi
+                                        ? "Hiển thị kế hoạch tác vụ, báo cáo thực thi, bằng chứng kiểm chứng độc lập và hồ sơ cấp quyền thực tế."
+                                        : "Displays verified runtime task plans, implementation reports, verification evidence, and governance grants in the Right Inspector.";
+                                    PillBadge { text: I18n.vi ? "Dữ liệu thực 100%" : "Live Records Only"; tone: "green"; show-dot: true; }
+                                }
+                            }
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Hồ sơ Đa Kế hoạch (.bridge) & .gitignore" : "Multi-Plan .bridge Storage & .gitignore";
+                                card-icon: "folder";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Tự động lưu hồ sơ đa kế hoạch vào thư mục dự án" : "Export multi-plan Markdown records to workspace";
+                                    hint: I18n.vi
+                                        ? "Mỗi quy trình được lưu vào thư mục con riêng biệt `plans/<YYYY-MM-DD>_<TASK-ID>_<slug>/` kèm danh mục tổng `INDEX.md`, không ghi đè lẫn nhau và không làm bẩn `docs/` chính thức."
+                                        : "Archives each workflow in its own `plans/<YYYY-MM-DD>_<TASK-ID>_<slug>/` folder with a master `INDEX.md` catalog without polluting official `docs/`.";
+                                    LightSwitch {
+                                        checked <=> root.bridge-docs-enabled;
+                                        toggled(v) => { root.update-setting("bridge_docs_enabled", v ? "true" : "false"); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Tên thư mục tương đối trong dự án" : "Relative folder inside active workspace";
+                                    hint: I18n.vi ? "Mặc định `.bridge` (tự động chặn mọi đường dẫn vượt ra ngoài dự án)" : "Default `.bridge` (path traversal strictly rejected)";
+                                    LineEdit {
+                                        width: 170px;
+                                        height: 31px;
+                                        font-size: 12px;
+                                        text <=> root.bridge-docs-folder;
+                                        accepted(val) => { root.update-setting("bridge_docs_folder", val); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Tự động thêm vào `.gitignore` của dự án" : "Automatically add folder to project `.gitignore`";
+                                    hint: root.bridge-exported-plans-label;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        PillBadge {
+                                            text: root.bridge-gitignore-status-label;
+                                            tone: root.bridge-gitignore-status-tone;
+                                            show-dot: true;
+                                        }
+                                        LightSwitch {
+                                            checked <=> root.bridge-docs-auto-gitignore;
+                                            toggled(v) => { root.update-setting("bridge_docs_auto_gitignore", v ? "true" : "false"); }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 8px;
+                                    LightActionButton {
+                                        text: I18n.vi ? "+ Thêm vào .gitignore" : "+ Add to .gitignore";
+                                        enabled: !root.settings-busy;
+                                        clicked => { root.ensure-bridge-gitignore(); }
+                                    }
+                                    LightActionButton {
+                                        icon: "refresh";
+                                        text: root.settings-busy-kind == "syncing_bridge_docs"
+                                            ? (I18n.vi ? "Đang đồng bộ..." : "Syncing...")
+                                            : (I18n.vi ? "Đồng bộ INDEX.md" : "Sync INDEX.md");
+                                        primary: true;
+                                        enabled: !root.settings-busy;
+                                        clicked => { root.sync-bridge-docs(); }
+                                    }
+                                    LightActionButton {
+                                        icon: "folder";
+                                        text: I18n.vi ? "Mở thư mục .bridge" : "Open .bridge Folder";
+                                        clicked => { root.open-bridge-docs-folder(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // -------------------------------------------------
+                        // 5: Workspace (`X.7` Real Registered Projects!)
+                        // -------------------------------------------------
+                        if root.selected-category-index == 5: VerticalLayout {
+                            spacing: 14px;
+                            alignment: start;
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Các dự án đã đăng ký" : "Registered Projects";
+                                card-icon: "folder";
+
+                                for proj in root.registered-projects: Rectangle {
+                                    border-radius: 9px;
+                                    border-width: 1px;
+                                    border-color: proj.is-selected ? Theme.accent-blue-border : Theme.border-subtle;
+                                    background: proj.is-selected ? Theme.accent-blue-soft : Theme.bg-subtle;
+
+                                    HorizontalLayout {
+                                        padding: 11px;
+                                        spacing: 10px;
+                                        alignment: space-between;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            spacing: 2px;
+
+                                            HorizontalLayout {
+                                                spacing: 7px;
+                                                alignment: start;
+                                                Text {
+                                                    text: proj.name;
+                                                    font-size: 12.5px;
+                                                    font-weight: 700;
+                                                    color: proj.is-selected ? Theme.accent-blue : Theme.text-primary;
+                                                    vertical-alignment: center;
+                                                }
+                                                PillBadge {
+                                                    text: proj.status-label;
+                                                    tone: (proj.status-label == "Git Repo" || proj.status-label == "Kho Git") ? "green"
+                                                        : (proj.status-label == "Local Folder" || proj.status-label == "Thư mục cục bộ") ? "blue"
+                                                        : "red";
+                                                }
+                                                if proj.is-selected: PillBadge {
+                                                    text: I18n.vi ? "Đang chọn" : "Active";
+                                                    tone: "blue";
+                                                }
+                                            }
+
+                                            Text {
+                                                text: proj.workspace-path;
+                                                font-family: "Consolas";
+                                                font-size: 11px;
+                                                color: Theme.text-secondary;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 0;
+                                            if !proj.is-selected: LightActionButton {
+                                                text: I18n.vi ? "Chọn" : "Select";
+                                                clicked => { root.select-project(-1, proj.id); }
+                                            }
+                                            if !proj.is-selected && root.registered-projects.length > 1: LightActionButton {
+                                                text: I18n.vi ? "Gỡ bỏ" : "Remove";
+                                                danger: true;
+                                                clicked => { root.remove-project(proj.id); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: start;
+                                    LightActionButton {
+                                        text: I18n.vi ? "+ Đăng ký dự án..." : "+ Register Project...";
+                                        primary: true;
+                                        clicked => { root.open-add-project(); }
+                                    }
+                                }
+                            }
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Kho trạng thái cục bộ & Cô lập đường dẫn" : "Local State & Path Containment";
+                                card-icon: "lock";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Kho trạng thái SQLite (WAL · schema v9)" : "SQLite State Store (WAL · schema v9)";
+                                    hint: root.state-db-path;
+                                }
+                                SettingsRow {
+                                    label: I18n.vi ? "Cô lập ranh giới thư mục dự án" : "Workspace Path Containment";
+                                    hint: I18n.vi
+                                        ? "Kiểm tra đường dẫn NTFS chuẩn hóa, chặn tuyệt đối junction, symlink và truy cập vượt ra ngoài thư mục dự án."
+                                        : "Canonical NTFS path checks block junctions, symlinks, and parent traversal outside the project folder.";
+                                    PillBadge { text: I18n.vi ? "Đang bảo vệ" : "Enforced"; tone: "green"; show-dot: true; }
+                                }
+                                SettingsRow {
+                                    label: I18n.vi ? "Kho hồ sơ đa kế hoạch dự án (" + root.bridge-docs-folder + "/)" : "Project Multi-Plan Directory (" + root.bridge-docs-folder + "/)";
+                                    hint: root.bridge-exported-plans-label;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        PillBadge {
+                                            text: root.bridge-gitignore-status-label;
+                                            tone: root.bridge-gitignore-status-tone;
+                                            show-dot: true;
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "+ .gitignore" : "+ .gitignore";
+                                            enabled: !root.settings-busy;
+                                            clicked => { root.ensure-bridge-gitignore(); }
+                                        }
+                                        LightActionButton {
+                                            icon: "folder";
+                                            text: I18n.vi ? "Mở" : "Open";
+                                            clicked => { root.open-bridge-docs-folder(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // -------------------------------------------------
+                        // 6: Execution (`09-settings-execution.png` in Light Theme, 2-way synced!)
+                        // -------------------------------------------------
+                        if root.selected-category-index == 6: VerticalLayout {
+                            spacing: 14px;
+                            alignment: start;
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Chế độ vận hành" : "Run Mode";
+                                card-icon: "neon";
+                                badge-text: I18n.vi ? "Đồng bộ 2 chiều với Quy trình" : "Synced 2-way with Workflows";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Chế độ thực thi mặc định" : "Default Execution Mode";
+                                    hint: I18n.vi ? "Chế độ điều phối mặc định cho các tác vụ đa đặc vụ." : "Default execution mode for orchestrated tasks.";
+                                    SelectDropdown {
+                                        width: 230px;
+                                        popup-width: 268px;
+                                        options: root.execution-mode-options;
+                                        selected-index: root.exec-mode-index;
+                                        selected-label: root.exec-mode-label;
+                                        selected(idx, id) => { root.select-execution-mode(idx, id); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Hành vi khởi động sau khi Tạm dừng thủ công" : "Startup behavior after manual Pause";
+                                    SelectDropdown {
+                                        width: 230px;
+                                        popup-width: 250px;
+                                        locked: true;
+                                        options: root.pause-startup-options;
+                                        selected-index: 0;
+                                        selected-label: I18n.vi ? "Luôn giữ Tạm dừng tới khi bấm Tiếp tục" : "Always stay Paused until resumed";
+                                    }
+                                }
+                            }
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Chính sách xác nhận" : "Confirmation Policy";
+                                card-icon: "shield";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Xác nhận trước khi ghi mã nguồn rủi ro cao" : "Confirm before high-risk source writes";
+                                    hint: I18n.vi ? "Quyền ghi phạm vi theo Tác vụ được bảo vệ bởi cổng quản trị tất định." : "Task-scoped write approval enforced by deterministic governance gate.";
+                                    LightSwitch { checked: true; enabled: false; }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Xác nhận trước khi thực thi lệnh ngoài" : "Confirm before external command execution";
+                                    hint: I18n.vi ? "VD: chạy lệnh terminal, cài gói, biên dịch" : "E.g., run command, install, build";
+                                    LightSwitch {
+                                        checked <=> root.confirm-commands;
+                                        toggled(v) => { root.update-setting("confirm_external_commands", v ? "true" : "false"); }
+                                    }
+                                }
+                            }
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Ngân sách thực thi dùng chung & Ngưỡng dừng lặp" : "Shared Execution Budgets & Loop Gate";
+                                card-icon: "artifacts";
+                                badge-text: I18n.vi ? "Trần hữu hạn 1 – 50 (Mặc định 5/5/3/3/2)" : "Finite Cap 1 – 50 (Default 5/5/3/3/2)";
+
+                                // Budget Trade-Off Warning Callout (`PC-04C`)
+                                Rectangle {
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: Theme.status-amber-border;
+                                    background: Theme.status-amber-bg;
+                                    HorizontalLayout {
+                                        padding: 9px;
+                                        spacing: 8px;
+                                        VectorIcon { kind: "alert"; icon-size: 14px; stroke-color: Theme.status-amber; y: 2px; }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: I18n.vi
+                                                ? "Lưu ý đánh đổi: Tăng trần ngân sách cho phép Agent tự thử lại nhiều vòng hơn khi gặp lỗi nhưng tiêu tốn nhiều token và thời gian hơn."
+                                                : "Trade-off notice: Raising budget limits allows more automatic retries on failures, increasing token usage and execution duration.";
+                                            font-size: 11.5px;
+                                            font-weight: 600;
+                                            color: Theme.status-amber;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    for b in root.shared-budgets: Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 60px;
+                                        border-radius: 9px;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+                                        background: Theme.bg-subtle;
+
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 3px;
+                                            alignment: center;
+                                            Text { text: b.label; font-size: 10.5px; color: Theme.text-muted; overflow: elide; }
+                                            Text { text: b.used + " / " + b.limit; font-size: 14px; font-weight: 700; color: Theme.text-primary; }
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Trần Sửa đổi Kế hoạch (planning_revision)" : "Planning Revision Cap (planning_revision)";
+                                    hint: I18n.vi ? "Mặc định: 5 (phạm vi 1 – 50)" : "Default: 5 (range 1 – 50)";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 78px;
+                                            height: 30px;
+                                            font-size: 12px;
+                                            text <=> root.budget-planning-rev-input;
+                                            accepted(val) => { root.commit-budget-limit("planning_revision", val); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Áp dụng" : "Apply";
+                                            clicked => { root.commit-budget-limit("planning_revision", root.budget-planning-rev-input); }
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Trần Sửa đổi Thực thi (implementation_revision)" : "Implementation Revision Cap (implementation_revision)";
+                                    hint: I18n.vi ? "Mặc định: 5 (phạm vi 1 – 50)" : "Default: 5 (range 1 – 50)";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 78px;
+                                            height: 30px;
+                                            font-size: 12px;
+                                            text <=> root.budget-impl-rev-input;
+                                            accepted(val) => { root.commit-budget-limit("implementation_revision", val); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Áp dụng" : "Apply";
+                                            clicked => { root.commit-budget-limit("implementation_revision", root.budget-impl-rev-input); }
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Trần Tái lập Kế hoạch (dynamic_replanning)" : "Dynamic Replanning Cap (dynamic_replanning)";
+                                    hint: I18n.vi ? "Mặc định: 3 (phạm vi 1 – 50)" : "Default: 3 (range 1 – 50)";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 78px;
+                                            height: 30px;
+                                            font-size: 12px;
+                                            text <=> root.budget-dyn-replan-input;
+                                            accepted(val) => { root.commit-budget-limit("dynamic_replanning", val); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Áp dụng" : "Apply";
+                                            clicked => { root.commit-budget-limit("dynamic_replanning", root.budget-dyn-replan-input); }
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Trần Thử lại Kết nối (transport_retry)" : "Transport Retry Cap (transport_retry)";
+                                    hint: I18n.vi ? "Mặc định: 3 (phạm vi 1 – 50)" : "Default: 3 (range 1 – 50)";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 78px;
+                                            height: 30px;
+                                            font-size: 12px;
+                                            text <=> root.budget-transport-retry-input;
+                                            accepted(val) => { root.commit-budget-limit("transport_retry", val); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Áp dụng" : "Apply";
+                                            clicked => { root.commit-budget-limit("transport_retry", root.budget-transport-retry-input); }
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Trần Tái đánh giá (reassessment)" : "Reassessment Cap (reassessment)";
+                                    hint: I18n.vi ? "Mặc định: 2 (phạm vi 1 – 50)" : "Default: 2 (range 1 – 50)";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 78px;
+                                            height: 30px;
+                                            font-size: 12px;
+                                            text <=> root.budget-reassessment-input;
+                                            accepted(val) => { root.commit-budget-limit("reassessment", val); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Áp dụng" : "Apply";
+                                            clicked => { root.commit-budget-limit("reassessment", root.budget-reassessment-input); }
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Ngưỡng dừng Tái đánh giá sau sửa lỗi liên tiếp" : "Consecutive failures before Reassessment pause";
+                                    hint: I18n.vi ? "Mặc định: 2 lần liên tiếp (phạm vi 1 – 6)" : "Default: 2 consecutive failures (range 1 – 6)";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 78px;
+                                            height: 30px;
+                                            font-size: 12px;
+                                            text <=> root.reassessment-threshold-input;
+                                            accepted(val) => { root.commit-tunable-constant("reassessment_failure_threshold", val); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Áp dụng" : "Apply";
+                                            clicked => { root.commit-tunable-constant("reassessment_failure_threshold", root.reassessment-threshold-input); }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 8px;
+                                    LightActionButton {
+                                        icon: "refresh";
+                                        text: I18n.vi ? "Đặt lại số lần đã dùng về 0" : "Reset Used Counters to 0";
+                                        enabled: root.can-reset-budgets-used;
+                                        clicked => { root.reset-budgets-used(); }
+                                    }
+                                    LightActionButton {
+                                        text: I18n.vi ? "Khôi phục trần 5/5/3/3/2" : "Restore 5/5/3/3/2 Caps";
+                                        clicked => { root.restore-default-budget-limits(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // -------------------------------------------------
+                        // 7: Security (`10-settings-security.png` in Light Theme)
+                        // -------------------------------------------------
+                        if root.selected-category-index == 7: VerticalLayout {
+                            spacing: 14px;
+                            alignment: start;
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Giới hạn truy cập & Tách biệt nhiệm vụ" : "Access Restriction & Separation of Duties";
+                                card-icon: "lock";
+                                lock-label: I18n.vi ? "Được bảo vệ" : "Protected";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Chỉ cho phép truy cập bên trong thư mục dự án" : "Restrict workspace access to project folder only";
+                                    LightSwitch { checked: true; enabled: false; }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Bắt buộc Kiểm chứng độc lập (SoD)" : "Independent Verifier Enforcement";
+                                    hint: I18n.vi ? "Slot và phiên tác giả bị chặn tuyệt đối không được tự kiểm chứng mã do chính mình sửa." : "Author slot & session are strictly blocked from self-verifying their own edits.";
+                                    PillBadge { text: I18n.vi ? "Đang bật" : "Active"; tone: "green"; show-dot: true; }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Cô lập tệp quy tắc vận hành (DEC-144)" : "Operational Rule File Isolation (DEC-144)";
+                                    hint: I18n.vi ? "Bridge V2 không bao giờ tự sửa các tệp AGENTS.md, CLAUDE.md hay skill toàn cục." : "Bridge V2 never mutates global AGENTS.md, CLAUDE.md, or skill files.";
+                                    PillBadge { text: I18n.vi ? "Được bảo vệ" : "Protected"; tone: "green"; show-dot: true; }
+                                }
+                            }
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Bảo vệ mã nguồn & VCP" : "Code Protection & VCP";
+                                card-icon: "shield";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Xác nhận trước khi thay đổi thư viện phụ thuộc / manifest" : "Confirm dependency & manifest changes";
+                                    LightSwitch {
+                                        checked <=> root.confirm-deps;
+                                        toggled(v) => { root.update-setting("confirm_dependency_changes", v ? "true" : "false"); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Cho phép VCP tạo commit cục bộ tại ranh giới sạch" : "Enable VCP local boundary commits";
+                                    hint: I18n.vi
+                                        ? "Mặc định Tắt — khi bật, cho phép tạo commit cục bộ sau khi Kiểm chứng độc lập PASS + Codex duyệt (tuyệt đối không git push hay reset)."
+                                        : "Default Off — when enabled, allows Verified Incremental Code Preservation after independent PASS + Codex review (never pushes or resets).";
+                                    LightSwitch {
+                                        checked <=> root.vcp-local-commit-enabled;
+                                        toggled(v) => { root.update-setting("vcp_local_commit_enabled", v ? "true" : "false"); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // -------------------------------------------------
+                        // 8: Advanced (`X.16`, `X.18`: Diagnostics, Recovery & Safe Task Cleanup)
+                        // -------------------------------------------------
+                        if root.selected-category-index == 8: VerticalLayout {
+                            spacing: 14px;
+                            alignment: start;
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Chẩn đoán & Phục hồi sự cố" : "Diagnostics & Recovery";
+                                card-icon: "sliders";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Mức độ chi tiết chẩn đoán" : "Diagnostics level";
+                                    SelectDropdown {
+                                        width: 220px;
+                                        popup-width: 230px;
+                                        options: root.diag-level-options;
+                                        selected-index: root.diag-level-index;
+                                        selected-label: root.diag-level-index == 0 ? (I18n.vi ? "Chỉ Lỗi & Cảnh báo" : "Errors & Warnings only")
+                                                      : root.diag-level-index == 1 ? (I18n.vi ? "Tiêu chuẩn (Khuyên dùng)" : "Standard (Recommended)")
+                                                      : (I18n.vi ? "Chi tiết toàn bộ luồng" : "Verbose runtime tracing");
+                                        selected(_idx, id) => { root.update-setting("diagnostics_level", id); }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Đối soát phục hồi sau sự cố tắt đột ngột" : "Crash recovery reconciliation";
+                                    hint: I18n.vi
+                                        ? "Tác vụ đang chạy dở sẽ chuyển sang OUTCOME_UNKNOWN khi mở lại — tuyệt đối không tự chạy lại mù quáng."
+                                        : "In-flight operations transition deterministically to OUTCOME_UNKNOWN on restart — zero blind auto-replay.";
+                                    PillBadge { text: I18n.vi ? "Tất định" : "Deterministic"; tone: "green"; show-dot: true; }
+                                }
+                            }
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Dọn dẹp Quy trình & Bảo dưỡng Kho dữ liệu" : "Workflow Cleanup & State Hygiene";
+                                card-icon: "workflows";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Dọn dẹp quy trình đã kết thúc & tác vụ nháp cũ" : "Clean up finished & cancelled workflows";
+                                    hint: I18n.vi
+                                        ? "Chỉ chạy khi hệ thống đang Sẵn sàng (Idle). Giữ nguyên 100% phiên kết nối 5 Slot, lịch sử chat, mục yêu thích, dự án và ngân sách 5/5/3/3/2."
+                                        : "Runs only when Idle. Preserves all 5 Agent Slot sessions, chat history, favorites, projects, and consumed 5/5/3/3/2 shared budgets.";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LightActionButton {
+                                            text: root.settings-busy-kind == "cleaning_tasks"
+                                                ? (I18n.vi ? "Đang dọn dẹp..." : "Cleaning...")
+                                                : (I18n.vi ? "Dọn tác vụ đã xong/hủy" : "Clean Finished");
+                                            enabled: !root.settings-busy;
+                                            clicked => { root.cleanup-finished-tasks(false); }
+                                        }
+                                        LightActionButton {
+                                            text: root.settings-busy-kind == "cleaning_tasks"
+                                                ? (I18n.vi ? "Đang dọn dẹp..." : "Cleaning...")
+                                                : (I18n.vi ? "Dọn cả tác vụ nháp chưa chạy" : "Clean Finished + Drafts");
+                                            primary: true;
+                                            enabled: !root.settings-busy;
+                                            clicked => { root.cleanup-finished-tasks(true); }
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Giới hạn tự động bảng nhật ký vận hành (slot_journal)" : "Bounded operational journal retention (slot_journal)";
+                                    hint: I18n.vi
+                                        ? "Mặc định: 2.000 dòng (phạm vi 200 – 20.000 dòng), giữ trọn vẹn hồ sơ Thành phẩm & VCP."
+                                        : "Default: 2,000 rows (range 200 – 20,000 rows) while preserving all Artifacts & VCP records.";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 96px;
+                                            height: 31px;
+                                            font-size: 12px;
+                                            text <=> root.max-journal-rows-input;
+                                            accepted(val) => { root.commit-tunable-constant("max_retained_journal_rows", val); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Áp dụng" : "Apply";
+                                            clicked => { root.commit-tunable-constant("max_retained_journal_rows", root.max-journal-rows-input); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            SettingsCard {
+                                card-title: I18n.vi
+                                    ? "Bảng tổng hợp Hằng số Vận hành (Tùy chỉnh) & Hằng số Bắt buộc (Khóa cứng)"
+                                    : "Tunable Operational Constants vs Locked Mandatory Safety Invariants";
+                                card-icon: "lock";
+                                lock-label: I18n.vi ? "Quản trị hai tầng" : "2-Tier Governance";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Ngưỡng bàn giao bằng chứng (evidence_handover_max_bytes)" : "Evidence handover cap (evidence_handover_max_bytes)";
+                                    hint: I18n.vi ? "Tùy chỉnh bền vững: Mặc định 3600 B (600 – 24000 B)" : "Tunable & durable: Default 3600 B (600 – 24000 B)";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 96px;
+                                            height: 31px;
+                                            font-size: 12px;
+                                            text <=> root.evidence-handover-bytes-input;
+                                            accepted(val) => { root.commit-tunable-constant("evidence_handover_max_bytes", val); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Áp dụng" : "Apply";
+                                            clicked => { root.commit-tunable-constant("evidence_handover_max_bytes", root.evidence-handover-bytes-input); }
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Thời gian tự tắt phiên dịch ngầm (translator_idle_timeout_secs)" : "Translator sidecar idle timeout (translator_idle_timeout_secs)";
+                                    hint: I18n.vi ? "Tùy chỉnh bền vững: Mặc định 180 giây (30 – 1800 giây)" : "Tunable & durable: Default 180s (30 – 1800s)";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 96px;
+                                            height: 31px;
+                                            font-size: 12px;
+                                            text <=> root.translator-timeout-input;
+                                            accepted(val) => { root.commit-tunable-constant("translator_idle_timeout_secs", val); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Áp dụng" : "Apply";
+                                            clicked => { root.commit-tunable-constant("translator_idle_timeout_secs", root.translator-timeout-input); }
+                                        }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "1. Khóa Ghi Duy Nhất & Tuần Tự Toàn Cục (GOV-G05 / RT-R31)" : "1. Single-Writer & Global Sequential Lock (GOV-G05 / RT-R31)";
+                                    hint: I18n.vi
+                                        ? "Tối đa 1 ExclusiveWriter và 1 lượt chạy tại một thời điểm để triệt tiêu xung đột ghi đè mã nguồn giữa 5 Agent."
+                                        : "At most 1 ExclusiveWriter and 1 active turn at a time to prevent concurrent file corruption.";
+                                    GovernanceLockTag { text: I18n.vi ? "Khóa cứng = 1" : "Locked = 1"; }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "2. Đội hình 5 Slot Bền vững & Ghim Gemini 4 (PAS01–PAS05)" : "2. 5 Persistent Agent Slots & Gemini 4 Pinning (PAS01–PAS05)";
+                                    hint: I18n.vi
+                                        ? "Codex (Giám sát), Hydrogen/Neon/Carbon (Gemini 4 cố định, chặn model Orchestrator nội bộ), Flexible (bắt buộc xóa ngữ cảnh)."
+                                        : "Codex, Hydrogen/Neon/Carbon (strict Gemini 4 lock), Flexible (mandatory context clear).";
+                                    GovernanceLockTag { text: I18n.vi ? "Khóa cứng · 5 Slot" : "Locked · 5 Slots"; }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "3. Tách biệt Nhiệm vụ (SoD), Blind-First & Codex Duyệt Cuối (HG-04 / CAP-P15 / DDS-P25)" : "3. Separation of Duties, Blind-First & Codex Final Review (HG-04 / CAP-P15 / DDS-P25)";
+                                    hint: I18n.vi
+                                        ? "Slot/phiên viết mã không bao giờ được tự kiểm chứng; Carbon kiểm chứng độc lập không xem lời tự thuật; Codex giữ quyền duyệt kỹ thuật cuối."
+                                        : "Author slot/session never self-verifies; Executor prose withheld in Blind-First check; Codex holds final technical review.";
+                                    GovernanceLockTag { text: I18n.vi ? "Khóa cứng · SoD" : "Locked · SoD"; }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "4. Cô lập Ranh giới NTFS, Chặn Lệnh Rủi ro DA4 & Tệp Quy tắc (GOV-G04 / DEC-144)" : "4. Canonical NTFS Containment, DA4 Hard Deny & Rule Isolation (GOV-G04 / DEC-144)";
+                                    hint: I18n.vi
+                                        ? "Chặn truy cập ngoài dự án, bảo vệ .env/.git/khóa bí mật, cấm AI tự git commit/push/reset và cô lập 100% tệp AGENTS.md / skill."
+                                        : "Canonical NTFS boundary check, .env/.git/secret protection, no AI git commit/push/reset, and 100% AGENTS.md isolation.";
+                                    GovernanceLockTag { text: I18n.vi ? "Khóa cứng · DA4" : "Locked · DA4"; }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "5. Cấm Quyền Vô Hạn allow_always & Chống Tự Chạy Lại Mù Quáng (GOV-G02 / OUTCOME_UNKNOWN)" : "5. Finite allow_once Only & Zero Blind Crash Auto-Replay (GOV-G02 / OUTCOME_UNKNOWN)";
+                                    hint: I18n.vi
+                                        ? "Chỉ cấp quyền đơn lẻ theo phạm vi Tác vụ (trần ngân sách hữu hạn 1–50); lượt gián đoạn khi mất điện chuyển sang OUTCOME_UNKNOWN và giữ nguyên Tạm dừng."
+                                        : "Single-use scoped grants only (finite 1–50 budget caps); interrupted turns mark OUTCOME_UNKNOWN with zero blind replay.";
+                                    GovernanceLockTag { text: I18n.vi ? "Khóa cứng · An toàn" : "Locked · Safety"; }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Bottom Action Bar (`05-settings-general.png`..`09-settings-execution.png`: Reset to Default + Save Changes)
+                Rectangle {
+                    height: 54px;
+                    vertical-stretch: 0;
+                    background: Theme.bg-surface;
+
+                    Rectangle { y: 0px; height: 1px; width: 100%; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        alignment: space-between;
+
+                        Text {
+                            text: I18n.vi
+                                ? "Mọi thay đổi được lưu bền vững vào SQLite (schema v9)."
+                                : "Changes are persisted durably in SQLite (schema v9).";
+                            font-size: 11.5px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LightActionButton {
+                                text: I18n.vi ? "Khôi phục mặc định" : "Reset to Default";
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.reset-defaults(); }
+                            }
+                            LightActionButton {
+                                icon: "check";
+                                text: I18n.vi ? "Lưu thay đổi" : "Save Changes";
+                                primary: true;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.save-changes(); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =====================================================
+            // COLUMN 3: Right `Current Configuration` Summary Panel (`05..10` in Light Theme!)
+            // =====================================================
+            Rectangle {
+                width: 274px;
+                horizontal-stretch: 0;
+                vertical-stretch: 1;
+                background: Theme.bg-surface;
+
+                HorizontalLayout {
+                    width: 100%;
+                    height: 100%;
+
+                    Rectangle { width: 1px; background: Theme.border-subtle; }
+
+                    sum-sv := ScrollView {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        min-height: 0px;
+                        preferred-height: 0px;
+                        content-width: sum-sv.visible-width;
+
+                        VerticalLayout {
+                            width: sum-sv.visible-width - 6px;
+                            padding: 16px;
+                            spacing: 14px;
+                            alignment: start;
+
+                            // Category Context Card
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                VectorIcon {
+                                    kind: "info";
+                                    icon-size: 16px;
+                                    stroke-color: Theme.accent-blue;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                Text {
+                                    text: root.selected-category-title;
+                                    font-size: 14.5px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Text {
+                                text: root.selected-category-description;
+                                font-size: 12px;
+                                color: Theme.text-secondary;
+                                wrap: word-wrap;
+                            }
+
+                            if root.selected-category-index == 7: Rectangle {
+                                border-radius: 10px;
+                                border-width: 1px;
+                                border-color: Theme.status-green-border;
+                                background: Theme.status-green-bg;
+
+                                HorizontalLayout {
+                                    padding: 12px;
+                                    spacing: 10px;
+                                    Rectangle {
+                                        width: 28px;
+                                        height: 28px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 14px;
+                                        background: Theme.status-green;
+                                        VectorIcon {
+                                            kind: "check";
+                                            icon-size: 13px;
+                                            stroke-color: #ffffff;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text {
+                                            text: I18n.vi ? "Được bảo vệ" : "Protected";
+                                            font-size: 13.5px;
+                                            font-weight: 700;
+                                            color: Theme.status-green;
+                                        }
+                                        Text {
+                                            text: I18n.vi ? "Cấu hình bảo mật và quản trị đang hoạt động." : "Current security configuration is active.";
+                                            font-size: 11px;
+                                            color: Theme.text-secondary;
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                            HorizontalLayout {
+                                spacing: 7px;
+                                alignment: start;
+                                VectorIcon {
+                                    kind: "sliders";
+                                    icon-size: 14px;
+                                    stroke-color: Theme.text-primary;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                Text {
+                                    text: I18n.vi ? "Cấu hình hiện tại" : "Current Configuration";
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 10px;
+                                alignment: start;
+
+                                for line in root.summary-lines: HorizontalLayout {
+                                    spacing: 9px;
+                                    alignment: start;
+
+                                    VectorIcon {
+                                        kind: line.icon-kind;
+                                        icon-size: 14px;
+                                        stroke-color: line.tone == "green" ? Theme.status-green
+                                                    : line.tone == "amber" ? Theme.status-amber
+                                                    : line.tone == "red" ? Theme.status-red
+                                                    : line.tone == "blue" ? Theme.accent-blue
+                                                    : Theme.text-muted;
+                                        y: 2px;
+                                    }
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: line.label + ": " + line.value;
+                                        font-size: 12px;
+                                        font-weight: 500;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,472 @@
+import { I18n, Theme, MdInlineRun, MdBlockModel } from "../theme.slint";
+import { VectorIcon } from "icons.slint";
+
+component InlineRunsView inherits VerticalLayout {
+    in property <[MdInlineRun]> runs;
+    in property <string> fallback-text: "";
+    in property <length> font-size: 13px;
+    in property <int> base-weight: 400;
+    in property <color> text-color: Theme.text-primary;
+
+    min-width: 0px;
+    spacing: 0px;
+
+    // Fast path: plain-only text renders as a single native Text widget
+    if root.runs.length == 0: Text {
+        width: 100%;
+        text: root.fallback-text;
+        font-size: root.font-size;
+        font-weight: root.base-weight;
+        color: root.text-color;
+        wrap: word-wrap;
+    }
+
+    // Native Slint 1.19.1 FlexboxLayout wrapping typed inline runs cleanly inside clipped cells.
+    // Long code spans (>20 chars) are pre-chunked in Rust (`push_chunked_inline_code`) so chips never overflow narrow columns.
+    if root.runs.length > 0: runs-box := Rectangle {
+        width: 100%;
+        preferred-width: 0px;
+        min-width: 0px;
+        height: fl.preferred-height;
+        background: transparent;
+        clip: true;
+
+        fl := FlexboxLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            alignment: start;
+            cross-axis-alignment: center;
+            spacing-horizontal: 0px;
+            spacing-vertical: 3px;
+
+            for run in root.runs: Rectangle {
+                border-radius: run.is-code ? 4px : 0px;
+                border-width: run.is-code ? 1px : 0px;
+                border-color: run.is-code ? #dbe4f0 : transparent;
+                background: run.is-code ? #eef2f7 : transparent;
+                clip: true;
+                width: run.is-code ? (run-txt.preferred-width + 10px) : run-txt.preferred-width;
+                height: run-txt.preferred-height + (run.is-code ? 3px : 0px);
+
+                run-txt := Text {
+                    x: run.is-code ? 5px : 0px;
+                    y: run.is-code ? 1.5px : 0px;
+                    text: run.text;
+                    font-family: run.is-code ? "Consolas" : "";
+                    font-size: run.is-code ? (root.font-size - 1px) : root.font-size;
+                    font-weight: run.is-bold ? 700 : root.base-weight;
+                    font-italic: run.is-italic;
+                    color: run.is-code ? #0f172a : root.text-color;
+                }
+            }
+        }
+    }
+}
+
+export component MarkdownMessageView inherits VerticalLayout {
+    in property <[MdBlockModel]> blocks;
+    in property <string> fallback-text: "";
+    in property <bool> is-error: false;
+    in property <bool> is-streaming: false;
+    in property <string> copied-notice-code: "";
+
+    callback copy-text(string);
+    callback open-link(string);
+
+    spacing: 6px;
+
+    if root.blocks.length == 0: Text {
+        text: root.fallback-text == "" && root.is-streaming ? (I18n.vi ? "Đang chờ luồng phản hồi..." : "Waiting for native stream...") : root.fallback-text;
+        font-size: 13px;
+        color: root.is-error ? Theme.status-red
+             : root.fallback-text == "" && root.is-streaming ? Theme.text-muted
+             : Theme.text-primary;
+        wrap: word-wrap;
+    }
+
+    for blk in root.blocks: VerticalLayout {
+        spacing: 0px;
+
+        // H1
+        if blk.kind == "h1": VerticalLayout {
+            padding-top: 4px;
+            padding-bottom: 2px;
+            Text {
+                text: blk.text;
+                font-size: 16px;
+                font-weight: 700;
+                color: Theme.text-primary;
+                wrap: word-wrap;
+            }
+        }
+
+        // H2
+        if blk.kind == "h2": VerticalLayout {
+            padding-top: 5px;
+            padding-bottom: 2px;
+            Text {
+                text: blk.text;
+                font-size: 14.5px;
+                font-weight: 700;
+                color: Theme.text-primary;
+                wrap: word-wrap;
+            }
+        }
+
+        // H3
+        if blk.kind == "h3": VerticalLayout {
+            padding-top: 3px;
+            padding-bottom: 1px;
+            Text {
+                text: blk.text;
+                font-size: 13.5px;
+                font-weight: 700;
+                color: #1e293b;
+                wrap: word-wrap;
+            }
+        }
+
+        // Paragraph (native inline bold, italic, bold+italic, and inline code runs)
+        if blk.kind == "p": InlineRunsView {
+            runs: blk.runs;
+            fallback-text: blk.lead-bold != "" && blk.text != "" ? (blk.lead-bold + " " + blk.text)
+                         : blk.lead-bold != "" ? blk.lead-bold
+                         : blk.text;
+            font-size: 13px;
+            base-weight: 400;
+            text-color: root.is-error ? Theme.status-red : Theme.text-primary;
+        }
+
+        // Unordered Bullet / Ordered List Item (supports inline formatting cleanly)
+        if blk.kind == "bullet" || blk.kind == "ordered": HorizontalLayout {
+            padding-left: (blk.indent-level * 14px) + 4px;
+            spacing: 7px;
+
+            Text {
+                text: blk.prefix;
+                width: blk.kind == "ordered" ? 20px : 10px;
+                font-size: 13px;
+                font-weight: 700;
+                color: Theme.accent-blue;
+                horizontal-stretch: 0;
+                vertical-alignment: top;
+            }
+
+            InlineRunsView {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                runs: blk.runs;
+                fallback-text: blk.lead-bold != "" && blk.text != "" ? (blk.lead-bold + " " + blk.text)
+                             : blk.lead-bold != "" ? blk.lead-bold
+                             : blk.text;
+                font-size: 13px;
+                base-weight: 400;
+                text-color: Theme.text-primary;
+            }
+        }
+
+        // Blockquote (supports inline formatting cleanly)
+        if blk.kind == "quote": Rectangle {
+            border-radius: 6px;
+            background: Theme.bg-subtle;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+
+            HorizontalLayout {
+                spacing: 0px;
+                Rectangle {
+                    width: 3px;
+                    background: Theme.accent-blue;
+                    border-top-left-radius: 6px;
+                    border-bottom-left-radius: 6px;
+                }
+                VerticalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    InlineRunsView {
+                        runs: blk.runs;
+                        fallback-text: blk.lead-bold != "" ? (blk.lead-bold + " " + blk.text) : blk.text;
+                        font-size: 12.5px;
+                        base-weight: 400;
+                        text-color: Theme.text-secondary;
+                    }
+                }
+            }
+        }
+
+        // Fenced Code Block with language header & Copy button
+        if blk.kind == "code": Rectangle {
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            background: Theme.bg-subtle;
+
+            VerticalLayout {
+                spacing: 0px;
+
+                Rectangle {
+                    height: 28px;
+                    background: Theme.bg-muted;
+                    border-top-left-radius: 8px;
+                    border-top-right-radius: 8px;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 8px;
+                        alignment: space-between;
+
+                        Text {
+                            text: blk.code-lang != "" ? blk.code-lang : "code";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            property <bool> just-copied: root.copied-notice-code != "" && root.copied-notice-code == blk.raw-code;
+                            height: 21px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: just-copied ? Theme.status-green-border : Theme.border-strong;
+                            background: just-copied ? Theme.status-green-bg : (cp-ta.has-hover ? Theme.bg-hover : Theme.bg-surface);
+
+                            HorizontalLayout {
+                                padding-left: 7px;
+                                padding-right: 7px;
+                                spacing: 4px;
+                                VectorIcon {
+                                    kind: just-copied ? "check" : "copy";
+                                    icon-size: 11px;
+                                    stroke-color: just-copied ? Theme.status-green : Theme.text-secondary;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                Text {
+                                    text: just-copied ? (I18n.vi ? "Đã chép" : "Copied") : (I18n.vi ? "Chép" : "Copy");
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                    color: just-copied ? Theme.status-green : Theme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            cp-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.copy-text(blk.raw-code); }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        width: 100%;
+                        background: Theme.border-subtle;
+                    }
+                }
+
+                VerticalLayout {
+                    padding: 10px;
+                    Text {
+                        text: blk.text;
+                        font-family: "Consolas";
+                        font-size: 12px;
+                        color: #1e293b;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        // Table Header Row (bounded clipped columns with proportional stretch + subtle column dividers)
+        if blk.kind == "table_header": Rectangle {
+            background: Theme.bg-muted;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            border-top-left-radius: 6px;
+            border-top-right-radius: 6px;
+            clip: true;
+
+            HorizontalLayout {
+                spacing: 0px;
+
+                Rectangle {
+                    horizontal-stretch: blk.col-count == 2 ? 42 : (blk.col-count == 3 ? 44 : (blk.col-count == 4 ? 25 : 100));
+                    preferred-width: 0px;
+                    min-width: 0px;
+                    clip: true;
+                    VerticalLayout {
+                        padding-left: 9px; padding-right: 9px; padding-top: 6px; padding-bottom: 6px;
+                        InlineRunsView { runs: blk.col1-runs; fallback-text: blk.col1; font-size: 12px; base-weight: 700; text-color: Theme.text-primary; }
+                    }
+                }
+                if blk.col-count >= 2: Rectangle { width: 1px; background: Theme.border-subtle; }
+                if blk.col-count >= 2: Rectangle {
+                    horizontal-stretch: blk.col-count == 2 ? 58 : (blk.col-count == 3 ? 42 : 25);
+                    preferred-width: 0px;
+                    min-width: 0px;
+                    clip: true;
+                    VerticalLayout {
+                        padding-left: 9px; padding-right: 9px; padding-top: 6px; padding-bottom: 6px;
+                        InlineRunsView { runs: blk.col2-runs; fallback-text: blk.col2; font-size: 12px; base-weight: 700; text-color: Theme.text-primary; }
+                    }
+                }
+                if blk.col-count >= 3: Rectangle { width: 1px; background: Theme.border-subtle; }
+                if blk.col-count >= 3: Rectangle {
+                    horizontal-stretch: blk.col-count == 3 ? 14 : 25;
+                    preferred-width: 0px;
+                    min-width: 0px;
+                    clip: true;
+                    VerticalLayout {
+                        padding-left: 9px; padding-right: 9px; padding-top: 6px; padding-bottom: 6px;
+                        InlineRunsView { runs: blk.col3-runs; fallback-text: blk.col3; font-size: 12px; base-weight: 700; text-color: Theme.text-primary; }
+                    }
+                }
+                if blk.col-count >= 4: Rectangle { width: 1px; background: Theme.border-subtle; }
+                if blk.col-count >= 4: Rectangle {
+                    horizontal-stretch: 25;
+                    preferred-width: 0px;
+                    min-width: 0px;
+                    clip: true;
+                    VerticalLayout {
+                        padding-left: 9px; padding-right: 9px; padding-top: 6px; padding-bottom: 6px;
+                        InlineRunsView { runs: blk.col4-runs; fallback-text: blk.col4; font-size: 12px; base-weight: 700; text-color: Theme.text-primary; }
+                    }
+                }
+            }
+        }
+
+        // Table Data Row (bounded clipped columns prevent horizontal overlap / overflow)
+        if blk.kind == "table_row": Rectangle {
+            background: Theme.bg-surface;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            clip: true;
+
+            HorizontalLayout {
+                spacing: 0px;
+
+                Rectangle {
+                    horizontal-stretch: blk.col-count == 2 ? 42 : (blk.col-count == 3 ? 44 : (blk.col-count == 4 ? 25 : 100));
+                    preferred-width: 0px;
+                    min-width: 0px;
+                    clip: true;
+                    VerticalLayout {
+                        padding-left: 9px; padding-right: 9px; padding-top: 6px; padding-bottom: 6px;
+                        InlineRunsView { runs: blk.col1-runs; fallback-text: blk.col1; font-size: 12px; base-weight: 600; text-color: Theme.text-primary; }
+                    }
+                }
+                if blk.col-count >= 2: Rectangle { width: 1px; background: Theme.border-subtle; }
+                if blk.col-count >= 2: Rectangle {
+                    horizontal-stretch: blk.col-count == 2 ? 58 : (blk.col-count == 3 ? 42 : 25);
+                    preferred-width: 0px;
+                    min-width: 0px;
+                    clip: true;
+                    VerticalLayout {
+                        padding-left: 9px; padding-right: 9px; padding-top: 6px; padding-bottom: 6px;
+                        InlineRunsView { runs: blk.col2-runs; fallback-text: blk.col2; font-size: 12px; base-weight: 400; text-color: Theme.text-secondary; }
+                    }
+                }
+                if blk.col-count >= 3: Rectangle { width: 1px; background: Theme.border-subtle; }
+                if blk.col-count >= 3: Rectangle {
+                    horizontal-stretch: blk.col-count == 3 ? 14 : 25;
+                    preferred-width: 0px;
+                    min-width: 0px;
+                    clip: true;
+                    VerticalLayout {
+                        padding-left: 9px; padding-right: 9px; padding-top: 6px; padding-bottom: 6px;
+                        InlineRunsView { runs: blk.col3-runs; fallback-text: blk.col3; font-size: 12px; base-weight: 400; text-color: Theme.text-secondary; }
+                    }
+                }
+                if blk.col-count >= 4: Rectangle { width: 1px; background: Theme.border-subtle; }
+                if blk.col-count >= 4: Rectangle {
+                    horizontal-stretch: 25;
+                    preferred-width: 0px;
+                    min-width: 0px;
+                    clip: true;
+                    VerticalLayout {
+                        padding-left: 9px; padding-right: 9px; padding-top: 6px; padding-bottom: 6px;
+                        InlineRunsView { runs: blk.col4-runs; fallback-text: blk.col4; font-size: 12px; base-weight: 400; text-color: Theme.text-secondary; }
+                    }
+                }
+            }
+        }
+
+        // Safe Clickable Link / Local File Reference Chip (explicit user click only)
+        if blk.kind == "link_row" && blk.link-target != "": HorizontalLayout {
+            padding-left: blk.indent-level * 14px;
+            padding-top: 2px;
+            spacing: 6px;
+            alignment: start;
+
+            Rectangle {
+                height: 25px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.accent-blue-border;
+                background: lnk-ta.has-hover ? #dbeafe : Theme.accent-blue-soft;
+                horizontal-stretch: 0;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 5px;
+                    VectorIcon { kind: "external-link"; icon-size: 12px; stroke-color: Theme.accent-blue; y: (parent.height - self.height) / 2; }
+                    Text {
+                        text: blk.link-label;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: Theme.accent-blue;
+                        vertical-alignment: center;
+                    }
+                }
+                lnk-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.open-link(blk.link-target); }
+                }
+            }
+
+            Rectangle {
+                height: 25px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                background: cp-lnk-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
+                horizontal-stretch: 0;
+
+                HorizontalLayout {
+                    padding-left: 7px;
+                    padding-right: 7px;
+                    spacing: 4px;
+                    VectorIcon { kind: "copy"; icon-size: 11px; stroke-color: Theme.text-muted; y: (parent.height - self.height) / 2; }
+                    Text {
+                        text: I18n.vi ? "Chép đường dẫn/URL" : "Copy Path/URL";
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                }
+                cp-lnk-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.copy-text(blk.link-target); }
+                }
+            }
+        }
+
+        // Horizontal Rule
+        if blk.kind == "hr": VerticalLayout {
+            padding-top: 4px;
+            padding-bottom: 4px;
+            Rectangle {
+                height: 1px;
+                background: Theme.border-subtle;
+            }
+        }
+    }
+}

@@ -1,0 +1,88 @@
+import { Theme } from "../theme.slint";
+
+export component VectorIcon inherits Rectangle {
+    in property <string> kind: "info";
+    in property <color> stroke-color: Theme.text-secondary;
+    in property <length> icon-size: 16px;
+    width: icon-size;
+    height: icon-size;
+    background: transparent;
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.stroke-color;
+        stroke-width: 1.85px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: root.kind == "star-filled" ? root.stroke-color : transparent;
+        commands: root.kind == "bridge" ? "M 12 2 L 20 6.5 L 20 17.5 L 12 22 L 4 17.5 L 4 6.5 Z M 12 12 L 20 6.5 M 12 12 L 12 22 M 12 12 L 4 6.5"
+                : root.kind == "interaction" ? "M 21 15 A 2 2 0 0 1 19 17 L 7 17 L 3 21 L 3 5 A 2 2 0 0 1 5 3 L 19 3 A 2 2 0 0 1 21 5 Z"
+                : root.kind == "workflows" ? "M 12 3 A 3 3 0 1 0 12 9 A 3 3 0 1 0 12 3 M 6 15 A 3 3 0 1 0 6 21 A 3 3 0 1 0 6 15 M 18 15 A 3 3 0 1 0 18 21 A 3 3 0 1 0 18 15 M 10.5 8.5 L 7.5 15.5 M 13.5 8.5 L 16.5 15.5"
+                : root.kind == "agents" ? "M 17 21 L 17 19 A 4 4 0 0 0 13 15 L 5 15 A 4 4 0 0 0 1 19 L 1 21 M 9 3 A 4 4 0 1 0 9 11 A 4 4 0 1 0 9 3 M 23 21 L 23 19 A 4 4 0 0 0 20 15.1 M 16 3.1 A 4 4 0 0 1 16 10.9"
+                : root.kind == "artifacts" ? "M 12 2 L 2 7 L 12 12 L 22 7 Z M 2 12 L 12 17 L 22 12 M 2 17 L 12 22 L 22 17"
+                : root.kind == "folder" ? "M 22 19 A 2 2 0 0 1 20 21 L 4 21 A 2 2 0 0 1 2 19 L 2 5 A 2 2 0 0 1 4 3 L 9 3 L 11 6 L 20 6 A 2 2 0 0 1 22 8 Z"
+                : root.kind == "settings" ? "M 12 9 A 3 3 0 1 0 12 15 A 3 3 0 1 0 12 9 M 12 2 L 12 5 M 12 19 L 12 22 M 4.9 4.9 L 7.1 7.1 M 16.9 16.9 L 19.1 19.1 M 2 12 L 5 12 M 19 12 L 22 12 M 4.9 19.1 L 7.1 16.9 M 16.9 7.1 L 19.1 4.9"
+                : root.kind == "codex" ? "M 12 8 A 4 4 0 1 0 12 16 A 4 4 0 1 0 12 8 M 12 2 L 12 6 M 12 18 L 12 22 M 4.9 4.9 L 7.8 7.8 M 16.2 16.2 L 19.1 19.1 M 2 12 L 6 12 M 18 12 L 22 12 M 4.9 19.1 L 7.8 16.2 M 16.2 7.8 L 19.1 4.9"
+                : root.kind == "hydrogen" ? "M 9 3 L 15 3 M 10 3 L 10 8 L 4.8 16.7 A 2 2 0 0 0 6.5 20 L 17.5 20 A 2 2 0 0 0 19.2 16.7 L 14 8 L 14 3"
+                : root.kind == "neon" ? "M 13 2 L 3 14 L 12 14 L 11 22 L 21 10 L 12 10 Z"
+                : root.kind == "carbon" ? "M 21 16 L 21 8 L 12 2.5 L 3 8 L 3 16 L 12 21.5 Z M 3.3 7 L 12 12 L 20.7 7 M 12 21.5 L 12 12"
+                : root.kind == "flexible" ? "M 17 2 L 21 6 L 17 10 M 3 11 L 3 9 A 4 4 0 0 1 7 5 L 21 5 M 7 22 L 3 18 L 7 14 M 21 13 L 21 15 A 4 4 0 0 1 17 19 L 3 19"
+                : root.kind == "agent6" ? "M 12 3 L 19 7 L 19 17 L 12 21 L 5 17 L 5 7 Z M 12 8 A 4 4 0 1 0 12 16"
+                : root.kind == "lock" ? "M 5 11 L 19 11 L 19 21 L 5 21 Z M 7 11 L 7 7 A 5 5 0 0 1 17 7 L 17 11"
+                : root.kind == "shield" ? "M 12 22 C 12 22 20 18 20 12 L 20 5 L 12 2 L 4 5 L 4 12 C 4 18 12 22 12 22 Z"
+                : root.kind == "link" ? "M 10 13 A 5 5 0 0 0 17.5 13.5 L 20.5 10.5 A 5 5 0 0 0 13.5 3.5 L 11.8 5.2 M 14 11 A 5 5 0 0 0 6.5 10.5 L 3.5 13.5 A 5 5 0 0 0 10.5 20.5 L 12.2 18.8"
+                : root.kind == "play" ? "M 6 4 L 20 12 L 6 20 Z"
+                : root.kind == "sliders" ? "M 4 21 L 4 14 M 4 10 L 4 3 M 12 21 L 12 12 M 12 8 L 12 3 M 20 21 L 20 16 M 20 12 L 20 3 M 2 14 L 6 14 M 10 8 L 14 8 M 18 16 L 22 16"
+                : root.kind == "search" ? "M 11 3 A 8 8 0 1 0 11 19 A 8 8 0 1 0 11 3 M 21 21 L 16.65 16.65"
+                : root.kind == "grid" ? "M 3 3 L 10 3 L 10 10 L 3 10 Z M 14 3 L 21 3 L 21 10 L 14 10 Z M 14 14 L 21 14 L 21 21 L 14 21 Z M 3 14 L 10 14 L 10 21 L 3 21 Z"
+                : root.kind == "list" ? "M 8 6 L 21 6 M 8 12 L 21 12 M 8 18 L 21 18 M 3 6 L 4 6 M 3 12 L 4 12 M 3 18 L 4 18"
+                : root.kind == "pointer" ? "M 4 3 L 10.5 19.5 L 13 12.5 L 20 10 Z"
+                : root.kind == "hand" ? "M 18 11 L 18 6 M 14 10 L 14 4 M 10 10.5 L 10 6 M 6 12 L 6 15 A 6 6 0 0 0 18 15 L 18 11"
+                : root.kind == "fit" ? "M 15 3 L 21 3 L 21 9 M 9 21 L 3 21 L 3 15 M 21 3 L 14 10 M 3 21 L 10 14"
+                : root.kind == "check" ? "M 20 6 L 9 17 L 4 12"
+                : root.kind == "chevron-down" ? "M 6 9 L 12 15 L 18 9"
+                : root.kind == "chevron-up" ? "M 6 15 L 12 9 L 18 15"
+                : root.kind == "chevron-right" ? "M 9 6 L 15 12 L 9 18"
+                : root.kind == "arrow-right" ? "M 5 12 L 19 12 M 13 6 L 19 12 L 13 18"
+                : root.kind == "copy" ? "M 9 9 L 20 9 L 20 20 L 9 20 Z M 5 15 L 4 15 L 4 4 L 15 4 L 15 5"
+                : root.kind == "expand" ? "M 15 3 L 21 3 L 21 9 M 9 21 L 3 21 L 3 15 M 21 3 L 14 10 M 3 21 L 10 14"
+                : root.kind == "collapse" ? "M 4 14 L 10 14 L 10 20 M 20 10 L 14 10 L 14 4 M 14 10 L 21 3 M 10 14 L 3 21"
+                : root.kind == "external-link" ? "M 18 13 L 18 19 A 2 2 0 0 1 16 21 L 5 21 A 2 2 0 0 1 3 19 L 3 8 A 2 2 0 0 1 5 6 L 11 6 M 15 3 L 21 3 L 21 9 M 10 14 L 21 3"
+                : root.kind == "power" ? "M 18.36 6.64 A 9 9 0 1 1 5.64 6.64 M 12 2 L 12 12"
+                : root.kind == "chevrons-left" ? "M 11 17 L 6 12 L 11 7 M 18 17 L 13 12 L 18 7"
+                : root.kind == "chevrons-right" ? "M 13 17 L 18 12 L 13 7 M 6 17 L 11 12 L 6 7"
+                : root.kind == "pause" ? "M 7 4 L 10 4 L 10 20 L 7 20 Z M 14 4 L 17 4 L 17 20 L 14 20 Z"
+                : root.kind == "stop" ? "M 5 5 L 19 5 L 19 19 L 5 19 Z"
+                : root.kind == "send" ? "M 22 2 L 11 13 M 22 2 L 15 22 L 11 13 L 2 9 Z"
+                : root.kind == "file" ? "M 14 2 L 6 2 A 2 2 0 0 0 4 4 L 4 20 A 2 2 0 0 0 6 22 L 18 22 A 2 2 0 0 0 20 20 L 20 8 Z M 14 2 L 14 8 L 20 8 M 16 13 L 8 13 M 16 17 L 8 17"
+                : root.kind == "user" ? "M 20 21 L 20 19 A 4 4 0 0 0 16 15 L 8 15 A 4 4 0 0 0 4 19 L 4 21 M 12 3 A 4 4 0 1 0 12 11 A 4 4 0 1 0 12 3"
+                : root.kind == "star" || root.kind == "star-filled" ? "M 12 2 L 15.09 8.26 L 22 9.27 L 17 14.14 L 18.18 21.02 L 12 17.77 L 5.82 21.02 L 7 14.14 L 2 9.27 L 8.91 8.26 Z"
+                : root.kind == "refresh" ? "M 21 12 A 9 9 0 1 1 18.36 5.64 L 21 8 M 21 3 L 21 8 L 16 8"
+                : root.kind == "plus" ? "M 12 5 L 12 19 M 5 12 L 19 12"
+                : root.kind == "clock" ? "M 12 2 A 10 10 0 1 0 12 22 A 10 10 0 1 0 12 2 M 12 6 L 12 12 L 16 14"
+                : root.kind == "alert" ? "M 10.29 3.86 L 1.82 18 A 2 2 0 0 0 3.54 21 L 20.46 21 A 2 2 0 0 0 22.18 18 L 13.71 3.86 A 2 2 0 0 0 10.29 3.86 Z M 12 9 L 12 13 M 12 17 L 12.01 17"
+                : root.kind == "win-min" ? "M 5 12 L 19 12"
+                : root.kind == "win-max" ? "M 5 5 L 19 5 L 19 19 L 5 19 Z"
+                : root.kind == "win-close" ? "M 6 6 L 18 18 M 18 6 L 6 18"
+                : root.kind == "plug" ? "M 12 22 L 12 17 M 9 8 L 9 2 M 15 8 L 15 2 M 7 8 L 17 8 L 17 12 A 5 5 0 0 1 7 12 Z"
+                : root.kind == "globe" ? "M 12 2 A 10 10 0 1 0 12 22 A 10 10 0 1 0 12 2 M 2 12 L 22 12 M 12 2 A 15.3 15.3 0 0 1 16 12 A 15.3 15.3 0 0 1 12 22 A 15.3 15.3 0 0 1 8 12 A 15.3 15.3 0 0 1 12 2"
+                : root.kind == "bell" ? "M 18 8 A 6 6 0 0 0 6 8 C 6 15 3 17 3 17 L 21 17 C 21 17 18 15 18 8 M 13.73 21 A 2 2 0 0 1 10.27 21"
+                : root.kind == "trash" ? "M 3 6 L 5 6 L 21 6 M 19 6 L 18 20 A 2 2 0 0 1 16 22 L 8 22 A 2 2 0 0 1 6 20 L 5 6 M 10 11 L 10 17 M 14 11 L 14 17 M 9 6 L 9 4 A 1 1 0 0 1 10 3 L 14 3 A 1 1 0 0 1 15 4 L 15 6"
+                : root.kind == "sun" ? "M 12 7 A 5 5 0 1 0 12 17 A 5 5 0 1 0 12 7 M 12 1 L 12 3 M 12 21 L 12 23 M 4.22 4.22 L 5.64 5.64 M 18.36 18.36 L 19.78 19.78 M 1 12 L 3 12 M 21 12 L 23 12 M 4.22 19.78 L 5.64 18.36 M 18.36 5.64 L 19.78 4.22"
+                : root.kind == "select-node" ? "M 4 4 L 9 4 M 15 4 L 20 4 L 20 9 M 4 4 L 4 9 M 4 15 L 4 20 L 9 20 M 14 13 L 21 16 L 17.5 17.5 L 16 21 Z"
+                : root.kind == "moon" ? "M 21 12.79 A 9 9 0 1 1 11.21 3 A 7 7 0 0 0 21 12.79 Z"
+                : root.kind == "x" ? "M 18 6 L 6 18 M 6 6 L 18 18"
+                : root.kind == "eye" ? "M 1 12 C 4 6 8 4 12 4 C 16 4 20 6 23 12 C 20 18 16 20 12 20 C 8 20 4 18 1 12 Z M 12 9 A 3 3 0 1 0 12 15 A 3 3 0 1 0 12 9"
+                : root.kind == "edit" ? "M 11 4 L 4 4 A 2 2 0 0 0 2 6 L 2 20 A 2 2 0 0 0 4 22 L 18 22 A 2 2 0 0 0 20 20 L 20 13 M 18.5 2.5 A 2.12 2.12 0 0 1 21.5 5.5 L 12 15 L 8 16 L 9 12 Z"
+                : root.kind == "smartphone" ? "M 7 2 L 17 2 A 2 2 0 0 1 19 4 L 19 20 A 2 2 0 0 1 17 22 L 7 22 A 2 2 0 0 1 5 20 L 5 4 A 2 2 0 0 1 7 2 Z M 12 18 L 12.01 18"
+                : root.kind == "qr" ? "M 3 3 L 9 3 L 9 9 L 3 9 Z M 15 3 L 21 3 L 21 9 L 15 9 Z M 3 15 L 9 15 L 9 21 L 3 21 Z M 15 15 L 17 15 M 19 15 L 21 15 M 15 19 L 19 19 M 21 19 L 21 21"
+                : root.kind == "sparkles" ? "M 12 3 L 13.8 8.2 L 19 10 L 13.8 11.8 L 12 17 L 10.2 11.8 L 5 10 L 10.2 8.2 Z M 19 3 L 19.7 5.3 L 22 6 L 19.7 6.7 L 19 9 L 18.3 6.7 L 16 6 L 18.3 5.3 Z"
+                : root.kind == "zap" ? "M 13 2 L 3 14 L 12 14 L 11 22 L 21 10 L 12 10 Z"
+                : "M 12 2 A 10 10 0 1 0 12 22 A 10 10 0 1 0 12 2 M 12 16 L 12 12 M 12 8 L 12 8.1";
+    }
+}

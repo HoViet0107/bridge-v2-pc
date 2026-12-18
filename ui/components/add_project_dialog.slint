@@ -1,0 +1,247 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { I18n, Theme } from "../theme.slint";
+import { VectorIcon } from "icons.slint";
+import { LightActionButton, PillBadge } from "common.slint";
+
+/// Compact, strictly height-bounded Light-Theme Register Project dialog (`X.7`, P0 modal fix):
+/// - Explicit bounded height `Math.min(310px, root.height - 56px)`
+/// - `VerticalLayout { alignment: start; ... }` inside scrollable body so labels/inputs NEVER stretch vertically or clip off-screen!
+export component AddProjectDialog inherits Rectangle {
+    in property <bool> open: false;
+    in-out property <string> project-name: "";
+    in-out property <string> folder-path: "";
+    in property <string> detected-status: "";
+    in property <bool> browsing: false;
+    in property <bool> registering: false;
+    in property <string> validation-error: "";
+
+    callback close-dialog();
+    callback path-edited(string);
+    callback browse-folder();
+    callback confirm-add(string, string);
+
+    width: 100%;
+    height: 100%;
+    background: #0f172a52;
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.close-dialog(); }
+    }
+
+    dialog-card := Rectangle {
+        width: Math.min(520px, root.width - 48px);
+        height: Math.min(root.validation-error != "" ? 344px : 310px, root.height - 56px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: 14px;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        background: Theme.bg-surface;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #0f172a28;
+        drop-shadow-offset-y: 8px;
+        clip: true;
+
+        TouchArea { width: 100%; height: 100%; }
+
+        VerticalLayout {
+            width: 100%;
+            height: 100%;
+            spacing: 0px;
+
+            // Fixed Header
+            Rectangle {
+                height: 54px;
+                vertical-stretch: 0;
+                background: Theme.bg-subtle;
+
+                HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 14px;
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        horizontal-stretch: 1;
+
+                        Rectangle {
+                            width: 30px;
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.accent-blue-border;
+                            background: Theme.accent-blue-soft;
+                            VectorIcon {
+                                kind: "folder";
+                                icon-size: 15px;
+                                stroke-color: Theme.accent-blue;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 1px;
+                            Text {
+                                text: I18n.vi ? "Đăng ký dự án cục bộ" : "Register Local Project";
+                                font-size: 14.5px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: I18n.vi ? "Thêm thư mục dự án sẵn có trên máy vào Bridge V2." : "Add an existing workspace directory to Bridge V2.";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                            }
+                        }
+                    }
+
+                    if root.detected-status != "": PillBadge {
+                        text: root.detected-status;
+                        tone: (root.detected-status == "Git Repo" || root.detected-status == "Kho Git") ? "green"
+                            : (root.detected-status == "Local Folder" || root.detected-status == "Thư mục cục bộ") ? "blue"
+                            : "red";
+                        show-dot: true;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 7px;
+                        background: cls-ta.has-hover ? Theme.bg-hover : transparent;
+                        VectorIcon {
+                            kind: "win-close";
+                            icon-size: 13px;
+                            stroke-color: Theme.text-secondary;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        cls-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.close-dialog(); }
+                        }
+                    }
+                }
+
+                Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.border-subtle; }
+            }
+
+            // Scrollable Body with strict `alignment: start` (zero vertical stretching!)
+            body-sv := ScrollView {
+                vertical-stretch: 1;
+                min-height: 0px;
+                preferred-height: 0px;
+                content-width: body-sv.visible-width;
+
+                VerticalLayout {
+                    width: body-sv.visible-width - 4px;
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    padding-top: 14px;
+                    padding-bottom: 12px;
+                    spacing: 12px;
+                    alignment: start;
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        alignment: start;
+                        Text {
+                            text: I18n.vi ? "Đường dẫn thư mục" : "Folder Path";
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.text-secondary;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                font-size: 12px;
+                                placeholder-text: "C:\\Users\\ADMIN\\Projects\\my-workspace";
+                                text <=> root.folder-path;
+                                edited(val) => { root.path-edited(val); }
+                            }
+                            LightActionButton {
+                                text: root.browsing ? (I18n.vi ? "Đang chọn..." : "Browsing...") : (I18n.vi ? "Chọn thư mục..." : "Browse...");
+                                enabled: !root.browsing;
+                                clicked => { root.browse-folder(); }
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        alignment: start;
+                        Text {
+                            text: I18n.vi ? "Tên dự án (Tùy chọn — tự lấy theo tên thư mục nếu bỏ trống)" : "Project Name (Optional — auto-derived from folder name)";
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.text-secondary;
+                        }
+                        LineEdit {
+                            height: 32px;
+                            font-size: 12px;
+                            placeholder-text: I18n.vi ? "VD: VidiSub" : "e.g., VidiSub";
+                            text <=> root.project-name;
+                        }
+                    }
+
+                    if root.validation-error != "": Rectangle {
+                        border-radius: 7px;
+                        border-width: 1px;
+                        border-color: Theme.status-red-border;
+                        background: Theme.status-red-bg;
+                        HorizontalLayout {
+                            padding: 8px;
+                            Text {
+                                text: root.validation-error;
+                                font-size: 11.5px;
+                                color: Theme.status-red;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fixed Footer
+            Rectangle {
+                height: 52px;
+                vertical-stretch: 0;
+                background: Theme.bg-subtle;
+
+                Rectangle { y: 0px; height: 1px; width: 100%; background: Theme.border-subtle; }
+
+                HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    alignment: end;
+                    spacing: 8px;
+
+                    LightActionButton {
+                        text: I18n.vi ? "Hủy" : "Cancel";
+                        enabled: !root.registering;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.close-dialog(); }
+                    }
+                    LightActionButton {
+                        text: root.registering
+                            ? (I18n.vi ? "Đang đăng ký..." : "Registering...")
+                            : (I18n.vi ? "Đăng ký dự án" : "Register Project");
+                        primary: true;
+                        enabled: root.folder-path != "" && !root.browsing && !root.registering;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.confirm-add(root.project-name, root.folder-path); }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,593 @@
+import { ScrollView } from "std-widgets.slint";
+import { I18n, Theme, PcNotificationModel } from "../theme.slint";
+import { VectorIcon } from "icons.slint";
+import { PillBadge, LightActionButton } from "common.slint";
+
+export component NotificationDrawer inherits Rectangle {
+    in property <bool> open: false;
+    in property <[PcNotificationModel]> notifications;
+    in property <string> active-filter: "all"; // all | action | unread
+    in property <int> unread-count: 0;
+    in property <int> action-count: 0;
+    in property <bool> quiet-hours-active: false;
+    in property <string> quiet-hours-range: "23:00–07:00";
+    in property <bool> has-selected-detail: false;
+    in property <PcNotificationModel> selected-detail;
+
+    callback close-drawer();
+    callback select-filter(string);
+    callback mark-all-read();
+    callback open-notification-settings();
+    callback open-detail(string);
+    callback back-to-list();
+    callback execute-notification-cta(string);
+
+    visible: root.open;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    // Scrim click closes drawer
+    TouchArea {
+        clicked => { root.close-drawer(); }
+    }
+
+    // 440px Right Slide-Over Panel (`PC-NOTIF-02..04` & `PC-NOTIF-10B`)
+    Rectangle {
+        x: parent.width - 440px;
+        y: 0px;
+        width: 440px;
+        height: parent.height;
+        background: Theme.bg-surface;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #10182824;
+        drop-shadow-offset-x: -4px;
+
+        // Absorb inner clicks so scrim doesn't close
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 0px;
+            spacing: 0px;
+            height: 100%;
+
+            // Drawer Header
+            Rectangle {
+                height: 54px;
+                background: Theme.bg-surface;
+
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+
+                        if root.has-selected-detail: Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 7px;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            background: back-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle;
+
+                            VectorIcon {
+                                kind: "chevrons-left";
+                                icon-size: 13px;
+                                stroke-color: Theme.text-secondary;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            back-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.back-to-list(); }
+                            }
+                        }
+
+                        VectorIcon {
+                            kind: root.quiet-hours-active ? "moon" : "bell";
+                            icon-size: 16px;
+                            stroke-color: root.quiet-hours-active ? Theme.status-amber : Theme.accent-blue;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        Text {
+                            text: root.has-selected-detail
+                                ? (I18n.vi ? "Chi tiết thông báo" : "Notification Detail")
+                                : (I18n.vi ? "Trung tâm thông báo" : "Notifications");
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+
+                        if !root.has-selected-detail && root.unread-count > 0: Rectangle {
+                            height: 26px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            background: mar-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle;
+
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Text {
+                                    text: I18n.vi ? "Đánh dấu đã đọc" : "Mark all read";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: Theme.accent-blue;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            mar-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.mark-all-read(); }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 7px;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            background: cfg-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle;
+
+                            VectorIcon {
+                                kind: "settings";
+                                icon-size: 13px;
+                                stroke-color: Theme.text-secondary;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            cfg-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.open-notification-settings(); }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 7px;
+                            background: close-ta.has-hover ? Theme.bg-hover : transparent;
+
+                            VectorIcon {
+                                kind: "x";
+                                icon-size: 14px;
+                                stroke-color: Theme.text-muted;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            close-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.close-drawer(); }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    width: 100%;
+                    background: Theme.border-subtle;
+                }
+            }
+
+            // Quiet Hours strip if active (`PC-NOTIF-09`)
+            if root.quiet-hours-active: Rectangle {
+                height: 30px;
+                background: Theme.status-amber-bg;
+
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 6px;
+
+                    VectorIcon {
+                        kind: "moon";
+                        icon-size: 12px;
+                        stroke-color: Theme.status-amber;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    Text {
+                        text: (I18n.vi ? "Giờ im lặng đang bật (" : "Quiet Hours active (")
+                            + root.quiet-hours-range
+                            + (I18n.vi ? ") · Chỉ báo N4" : ") · N4 only");
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.status-amber;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    width: 100%;
+                    background: Theme.status-amber-border;
+                }
+            }
+
+            // Filter Bar in List Mode (`Tất cả` | `Cần xử lý` | `Chưa đọc`)
+            if !root.has-selected-detail: Rectangle {
+                height: 44px;
+                background: Theme.bg-subtle;
+
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 6px;
+
+                    for tab in [
+                        { id: "all", label: I18n.vi ? "Tất cả" : "All", count: root.notifications.length },
+                        { id: "action", label: I18n.vi ? "Cần xử lý" : "Action Needed", count: root.action-count },
+                        { id: "unread", label: I18n.vi ? "Chưa đọc" : "Unread", count: root.unread-count },
+                    ]: Rectangle {
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 7px;
+                        border-width: 1px;
+                        background: tab.id == root.active-filter ? Theme.accent-blue-soft
+                                  : tab-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
+                        border-color: tab.id == root.active-filter ? Theme.accent-blue : Theme.border-subtle;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 5px;
+
+                            Text {
+                                text: tab.label;
+                                font-size: 11.5px;
+                                font-weight: tab.id == root.active-filter ? 700 : 500;
+                                color: tab.id == root.active-filter ? Theme.accent-blue : Theme.text-secondary;
+                                vertical-alignment: center;
+                            }
+
+                            if tab.count > 0: Rectangle {
+                                min-width: 16px;
+                                height: 16px;
+                                border-radius: 8px;
+                                y: (parent.height - self.height) / 2;
+                                background: tab.id == "action" ? Theme.status-amber-bg : Theme.bg-muted;
+
+                                Text {
+                                    text: tab.count;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    color: tab.id == "action" ? Theme.status-amber : Theme.text-secondary;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        tab-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.select-filter(tab.id); }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    width: 100%;
+                    background: Theme.border-subtle;
+                }
+            }
+
+            // Detail Pane (`PC-NOTIF-04` + Stale/Unavailable banner)
+            if root.has-selected-detail: ScrollView {
+                vertical-stretch: 1;
+                content-width: self.width;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: space-between;
+
+                        PillBadge {
+                            text: root.selected-detail.level;
+                            tone: root.selected-detail.level == "N4" ? "red"
+                                : root.selected-detail.level == "N3" ? "amber"
+                                : root.selected-detail.level == "N2" ? "blue"
+                                : "gray";
+                        }
+
+                        Text {
+                            text: root.selected-detail.timestamp-label;
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Text {
+                        text: root.selected-detail.title;
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: root.selected-detail.body;
+                        font-size: 12.5px;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+
+                    if root.selected-detail.resolution-label != "": Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: root.selected-detail.resolution-state == "unavailable" ? Theme.status-red-border
+                                    : root.selected-detail.resolution-state == "pending" ? Theme.status-amber-border
+                                    : Theme.status-green-border;
+                        background: root.selected-detail.resolution-state == "unavailable" ? Theme.status-red-bg
+                                  : root.selected-detail.resolution-state == "pending" ? Theme.status-amber-bg
+                                  : Theme.status-green-bg;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 4px;
+
+                            Text {
+                                text: root.selected-detail.resolution-label;
+                                font-size: 11.5px;
+                                font-weight: 700;
+                                color: root.selected-detail.resolution-state == "unavailable" ? Theme.status-red
+                                     : root.selected-detail.resolution-state == "pending" ? Theme.status-amber
+                                     : Theme.status-green;
+                                wrap: word-wrap;
+                            }
+
+                            if root.selected-detail.unavailable-reason != "": Text {
+                                text: root.selected-detail.unavailable-reason;
+                                font-size: 11.5px;
+                                color: Theme.text-secondary;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    if root.selected-detail.detail-md != "": Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        background: Theme.bg-subtle;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            Text {
+                                text: root.selected-detail.detail-md;
+                                font-size: 11.5px;
+                                color: Theme.text-primary;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    if root.selected-detail.cta-label != "" && root.selected-detail.resolution-state != "unavailable": LightActionButton {
+                        text: root.selected-detail.cta-label;
+                        primary: root.selected-detail.level == "N3" || root.selected-detail.level == "N4";
+                        clicked => { root.execute-notification-cta(root.selected-detail.id); }
+                    }
+                }
+            }
+
+            // Notification Card List (`PC-NOTIF-02 / 03` — Zero batch "Duyệt tất cả"!)
+            if !root.has-selected-detail: ScrollView {
+                vertical-stretch: 1;
+                content-width: self.width;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+
+                    if root.notifications.length == 0: Rectangle {
+                        height: 220px;
+                        background: transparent;
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 8px;
+
+                            VectorIcon {
+                                kind: "bell";
+                                icon-size: 28px;
+                                stroke-color: Theme.text-subtle;
+                                x: (parent.width - self.width) / 2;
+                            }
+
+                            Text {
+                                text: root.active-filter == "action"
+                                    ? (I18n.vi ? "Không còn yêu cầu nào chờ xử lý" : "No pending actions")
+                                    : root.active-filter == "unread"
+                                    ? (I18n.vi ? "Bạn đã đọc tất cả thông báo" : "All notifications read")
+                                    : (I18n.vi ? "Chưa có thông báo nào" : "No notifications yet");
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                color: Theme.text-muted;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+
+                    for item in root.notifications: Rectangle {
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: item.level == "N4" ? Theme.status-red-border
+                                    : item.resolution-state == "pending" ? Theme.status-amber-border
+                                    : !item.is-read ? Theme.accent-blue-border
+                                    : Theme.border-subtle;
+                        background: card-ta.has-hover ? Theme.bg-hover
+                                  : !item.is-read ? Theme.accent-blue-soft
+                                  : Theme.bg-surface;
+
+                        card-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-detail(item.id); }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 0px;
+
+                            // Left level color bar
+                            Rectangle {
+                                width: 4px;
+                                border-radius: 2px;
+                                background: item.level == "N4" ? Theme.status-red
+                                          : item.level == "N3" ? Theme.status-amber-dot
+                                          : item.level == "N2" ? Theme.accent-blue
+                                          : Theme.border-strong;
+                            }
+
+                            VerticalLayout {
+                                padding: 11px;
+                                spacing: 5px;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: space-between;
+
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+
+                                        if !item.is-read: Rectangle {
+                                            width: 7px;
+                                            height: 7px;
+                                            border-radius: 3.5px;
+                                            y: (parent.height - self.height) / 2;
+                                            background: Theme.accent-blue;
+                                        }
+
+                                        Text {
+                                            text: item.level;
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            color: item.level == "N4" ? Theme.status-red
+                                                 : item.level == "N3" ? Theme.status-amber
+                                                 : Theme.accent-blue;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Text {
+                                            text: item.title;
+                                            font-size: 12.5px;
+                                            font-weight: 700;
+                                            color: Theme.text-primary;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: item.timestamp-label;
+                                        font-size: 10.5px;
+                                        color: Theme.text-muted;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                Text {
+                                    text: item.body;
+                                    font-size: 11.5px;
+                                    color: Theme.text-secondary;
+                                    wrap: word-wrap;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: space-between;
+
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+
+                                        if item.resolution-label != "": PillBadge {
+                                            text: item.resolution-label;
+                                            tone: item.resolution-state == "unavailable" ? "red"
+                                                : item.resolution-state == "pending" ? "amber"
+                                                : "green";
+                                        }
+
+                                        if item.task-id != "": Text {
+                                            text: item.task-id;
+                                            font-size: 10.5px;
+                                            font-weight: 600;
+                                            color: Theme.text-muted;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    if item.cta-label != "" && item.resolution-state != "unavailable": Rectangle {
+                                        height: 24px;
+                                        border-radius: 6px;
+                                        border-width: 1px;
+                                        border-color: (item.level == "N3" || item.level == "N4")
+                                            ? Theme.accent-blue : Theme.border-strong;
+                                        background: cta-ta.has-hover ? Theme.accent-blue-hover
+                                                  : (item.level == "N3" || item.level == "N4") ? Theme.accent-blue
+                                                  : Theme.bg-surface;
+
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            Text {
+                                                text: item.cta-label;
+                                                font-size: 10.5px;
+                                                font-weight: 600;
+                                                color: (item.level == "N3" || item.level == "N4") ? #ffffff : Theme.text-primary;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        cta-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.execute-notification-cta(item.id); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

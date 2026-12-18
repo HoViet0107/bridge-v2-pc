@@ -1,0 +1,435 @@
+export global I18n {
+    in-out property <bool> vi: true;
+}
+
+export global Theme {
+    out property <color> bg-shell: #F6F7F9;
+    out property <color> bg-surface: #FFFFFF;
+    out property <color> bg-subtle: #FAFBFC;
+    out property <color> bg-muted: #F2F4F7;
+    out property <color> bg-hover: #EEF2F7;
+
+    out property <color> border-subtle: #EAECF0;
+    out property <color> border-strong: #D0D5DD;
+
+    out property <color> text-primary: #101828;
+    out property <color> text-secondary: #475467;
+    out property <color> text-muted: #667085;
+    out property <color> text-subtle: #98A2B3;
+
+    out property <color> accent-blue: #1D63ED;
+    out property <color> accent-blue-hover: #1752CC;
+    out property <color> accent-blue-soft: #EFF5FF;
+    out property <color> accent-blue-border: #B2DDFF;
+
+    out property <color> accent-purple: #6D28D9;
+    out property <color> accent-purple-bg: #F5F3FF;
+    out property <color> accent-purple-border: #DDD6FE;
+
+    out property <color> status-green: #12B76A;
+    out property <color> status-green-dot: #12B76A;
+    out property <color> status-green-bg: #ECFDF3;
+    out property <color> status-green-border: #A6F4C5;
+
+    out property <color> status-amber: #B45309;
+    out property <color> status-amber-dot: #F59E0B;
+    out property <color> status-amber-bg: #FFFAEB;
+    out property <color> status-amber-border: #FEDF89;
+
+    out property <color> status-red: #F04438;
+    out property <color> status-red-bg: #FEF3F2;
+    out property <color> status-red-border: #FECDCA;
+
+    out property <color> status-gray: #475467;
+    out property <color> status-gray-dot: #98A2B3;
+    out property <color> status-gray-bg: #F2F4F7;
+    out property <color> status-gray-border: #D0D5DD;
+}
+
+export struct DropdownOptionModel {
+    id: string,
+    label: string,
+    subtitle: string,
+    disabled: bool,
+}
+
+export struct ProjectModel {
+    id: string,
+    name: string,
+    workspace-path: string,
+    status-label: string,
+    is-selected: bool,
+}
+
+export struct SummaryLineModel {
+    icon-kind: string,
+    label: string,
+    value: string,
+    tone: string,
+}
+
+export struct PendingActionModel {
+    action-id: string,
+    kind: string,
+    title: string,
+    subtitle: string,
+    cta-label: string,
+}
+
+export struct BudgetModel {
+    label: string,
+    used: int,
+    limit: int,
+}
+
+export struct AgentSlotModel {
+    id: string,
+    slot-number: string,
+    name: string,
+    short-role: string,
+    approved-role: string,
+    provider-kind: string,
+    provider-label: string,
+    connection-status: string,
+    connection-tone: string,
+    is-connected: bool,
+    is-connecting: bool,
+    is-busy: bool,
+    is-unknown: bool,
+    can-connect: bool,
+    can-reconnect: bool,
+    can-unbind: bool,
+    can-clear-flexible: bool,
+    can-switch-provider: bool,
+    model-label: string,
+    model-detail: string,
+    effort-label: string,
+    session-id: string,
+    session-title: string,
+    session-status: string,
+    operation-label: string,
+    quota-badge: string,
+    quota-exhausted: bool,
+    error-text: string,
+    warning-text: string,
+    session-generation: int,
+    connected-age: string,
+    current-assignment: string,
+    authority-summary: string,
+    model-policy: string,
+    settings-role-label: string,
+    role-locked: bool,
+    model-locked: bool,
+    pending-approval-count: int,
+    adaptive-posture-label: string,
+    adaptive-rationale: string,
+}
+
+export struct SessionPickerRowModel {
+    session-id: string,
+    short-id: string,
+    title: string,
+    last-used: string,
+    availability-label: string,
+    availability-tone: string,
+    assigned-slot-label: string,
+    assigned-to-other: bool,
+    is-favorite: bool,
+    is-selectable: bool,
+    blocked-reason: string,
+}
+
+export struct MdInlineRun {
+    text: string,
+    is-bold: bool,
+    is-italic: bool,
+    is-code: bool,
+}
+
+export struct MdBlockModel {
+    kind: string,
+    text: string,
+    lead-bold: string,
+    runs: [MdInlineRun],
+    prefix: string,
+    indent-level: int,
+    code-lang: string,
+    raw-code: string,
+    link-label: string,
+    link-target: string,
+    col1: string,
+    col2: string,
+    col3: string,
+    col4: string,
+    col1-runs: [MdInlineRun],
+    col2-runs: [MdInlineRun],
+    col3-runs: [MdInlineRun],
+    col4-runs: [MdInlineRun],
+    col-count: int,
+}
+
+export struct ChatMessageModel {
+    slot-id: string,
+    sender-kind: string,
+    author: string,
+    model-badge: string,
+    timestamp: string,
+    body: string,
+    status-text: string,
+    provenance: string,
+    streaming: bool,
+    blocks: [MdBlockModel],
+    has-plan: bool,
+    plan-uid: string,
+    plan-title: string,
+    plan-objective: string,
+    plan-targets-label: string,
+    plan-pipeline-label: string,
+    plan-steps-text: string,
+    plan-is-valid: bool,
+    plan-warning: string,
+    plan-linked-task-id: string,
+    plan-approving: bool,
+    plan-complexity-badge: string,
+    plan-routing-rationale: string,
+    message-key: string,
+    can-translate: bool,
+    is-translating: bool,
+    show-translation: bool,
+    translated-vi: string,
+    translation-error: string,
+    translated-blocks: [MdBlockModel],
+    // Item 2B: Flowcard turn link & human-readable long report summary
+    flowcard-code: string,
+    flowcard-step-title: string,
+    flowcard-turn-label: string,
+    flowcard-executed-at: string,
+    flowcard-result-at: string,
+    flowcard-task-id: string,
+    flowcard-turn-id: string,
+    flowcard-status-label: string,
+    flowcard-status-tone: string,
+    flowcard-missing-note: string,
+    is-long-report: bool,
+    report-headline: string,
+    report-impact: string,
+    report-action: string,
+    report-verdict-label: string,
+    report-verdict-tone: string,
+}
+
+export struct WorkflowNodeModel {
+    id: string,
+    task-id: string,
+    title: string,
+    subtitle: string,
+    x: length,
+    y: length,
+    state-kind: string,
+    status-label: string,
+    status-tone: string,
+    agent-slot: string,
+    dependencies: string,
+    required-gate: string,
+    step-objective: string,
+    objective: string,
+    has-outcome: bool,
+    routing-badge: string,
+    routing-rationale: string,
+    evidence-key: string,
+    is-translating: bool,
+    show-translation: bool,
+    translated-vi: string,
+    assembly-badge: string,
+    assembly-tone: string,
+    is-blind-review: bool,
+    dispatched-prompt: string,
+}
+
+export struct WorkflowEdgeModel {
+    from-x: float,
+    from-y: float,
+    to-x: float,
+    to-y: float,
+}
+
+export struct ScopePathItemModel {
+    path: string,
+    is-added: bool,
+}
+
+export struct ScopeCandidateItemModel {
+    path: string,
+    selected: bool,
+    hint: string,
+}
+
+export struct ScopeExpansionUiModel {
+    has-value: bool,
+    approval-id: string,
+    task-id: string,
+    status: string,
+    status-label: string,
+    status-tone: string,
+    source-label: string,
+    proposer-label: string,
+    detected-step-label: string,
+    score-badge: string,
+    summary: string,
+    passed-summary: string,
+    failure-reason: string,
+    reason: string,
+    evidence-excerpt: string,
+    evidence-ref-label: string,
+    selection-mode: string,
+    next-step-note: string,
+    current-paths-text: string,
+    proposed-paths-text: string,
+    after-paths-text: string,
+    current-count: int,
+    proposed-count: int,
+    after-count: int,
+    can-approve-da3: bool,
+    can-run-repair: bool,
+    updated-at-label: string,
+    decision-note: string,
+    expected-base-paths-csv: string,
+}
+
+export struct ArtifactModel {
+    id: string,
+    name: string,
+    category: string,
+    artifact-type: string,
+    agent: string,
+    workflow-id: string,
+    task-id: string,
+    validity: string,
+    validity-tone: string,
+    location: string,
+    preview: string,
+    slot-index: int,
+}
+
+export struct SettingsCategoryModel {
+    id: string,
+    label: string,
+    subtitle: string,
+}
+
+export struct AuxRowModel {
+    code: string,
+    category: string,
+    message: string,
+    status: string,
+}
+
+export struct GovernanceRuleModel {
+    rule-id: string,
+    version: string,
+    layer-label: string,
+    effect-label: string,
+    effect-tone: string,
+    source-decisions: string,
+    summary: string,
+}
+
+export struct GovernanceApprovalModel {
+    approval-id: string,
+    action-kind: string,
+    target-slot: string,
+    scope-label: string,
+    status-label: string,
+    status-tone: string,
+    granted-by: string,
+    reason: string,
+    conditions-summary: string,
+    can-decide: bool,
+    can-revoke: bool,
+}
+
+export struct GovernanceEvaluationModel {
+    has-value: bool,
+    outcome-label: string,
+    outcome-tone: string,
+    authority-label: string,
+    boundary-label: string,
+    rule-refs: string,
+    explanation: string,
+}
+
+export struct HandoverGateModel {
+    gate-id: string,
+    title: string,
+    passed: bool,
+    detail: string,
+}
+
+export struct OrchestrationOpModel {
+    operation-id: string,
+    task-id: string,
+    kind-label: string,
+    slot-label: string,
+    state-label: string,
+    state-tone: string,
+    attempt-label: string,
+    retry-label: string,
+    blocker-text: string,
+    evidence-text: string,
+    snapshot-summary: string,
+}
+
+export struct ConversationChannelModel {
+    id: string,
+    index-badge: string,
+    title: string,
+    subtitle: string,
+    provider-label: string,
+    connection-tone: string,
+    unread-count: int,
+    has-draft: bool,
+    is-active: bool,
+    is-agent6: bool,
+}
+
+export struct WorkflowPopoverItemModel {
+    task-id: string,
+    title: string,
+    status-label: string,
+    status-tone: string,
+    progress-label: string,
+    blocker-text: string,
+    is-selected: bool,
+}
+
+export struct PcNotificationModel {
+    id: string,
+    level: string,
+    category: string,
+    title: string,
+    body: string,
+    detail-md: string,
+    timestamp-label: string,
+    project-label: string,
+    task-id: string,
+    step-number: int,
+    channel: string,
+    plan-uid: string,
+    cta-kind: string,
+    cta-label: string,
+    is-read: bool,
+    resolution-state: string,
+    resolution-label: string,
+    unavailable-reason: string,
+}
+
+export struct BusinessBannerModel {
+    visible: bool,
+    notification-id: string,
+    level: string,
+    title: string,
+    body: string,
+    cta-label: string,
+    cta-kind: string,
+    queue-count: int,
+}

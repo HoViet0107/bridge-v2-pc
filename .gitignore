@@ -1,0 +1,63 @@
+# Build & Release Outputs
+/target/
+/dist/
+*.exe
+*.pdb
+*.dll
+*.lib
+*.exp
+*.res
+*.ipa
+*.app
+*.dSYM/
+
+# Archives & Backups
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+*.bak
+*.old
+*.orig
+
+# Databases, Runtime State & Workflow Data
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.db
+*.db-*
+*-wal
+*-shm
+.bridge/
+/runtime/
+/self-test-runs/
+/manual-uat/
+/mock_test_tmp/
+
+# Credentials, Tokens & Local Config
+.env
+.env.*
+*.token
+*.key
+*.pem
+config.local.json
+
+# Logs, Screenshots & Temp Files
+*.log
+*.tmp
+*.temp
+*.bmp
+*.err
+/tmp/
+/scratch/
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
