@@ -5734,6 +5734,194 @@ impl StateStore {
             )
             .ok())
     }
+
+    pub fn v31_get_grant(
+        &self,
+        grant_id: &str,
+    ) -> Result<Option<crate::orchestration::v31_hardening::GrantRecord>, String> {
+        let conn = self.connect()?;
+        let row_opt = conn
+            .query_row(
+                "SELECT grant_id, host_id, workspace_root, workflow_id, stage_id, step_id, recovery_session_id,
+                        grantee_agent, grant_kind, file_scope_json, allowed_operations_json, command_spec,
+                        expires_at_ms, status, audit_history_json
+                 FROM v31_grants WHERE grant_id = ?1",
+                params![grant_id],
+                |r| {
+                    let kind_s: String = r.get(8)?;
+                    let scope_s: String = r.get(9)?;
+                    let ops_s: String = r.get(10)?;
+                    let status_s: String = r.get(13)?;
+                    let hist_s: String = r.get(14)?;
+                    Ok(crate::orchestration::v31_hardening::GrantRecord {
+                        grant_id: r.get(0)?,
+                        host_id: r.get(1)?,
+                        workspace_root: r.get(2)?,
+                        workflow_id: r.get(3)?,
+                        stage_id: r.get(4)?,
+                        step_id: r.get(5)?,
+                        recovery_session_id: r.get(6)?,
+                        grantee_agent: r.get(7)?,
+                        grant_kind: if kind_s == "orchestrator_temp_rescue" {
+                            crate::orchestration::v31_hardening::GrantKind::OrchestratorTempRescue
+                        } else {
+                            crate::orchestration::v31_hardening::GrantKind::StepNormalScope
+                        },
+                        file_scope: serde_json::from_str(&scope_s).unwrap_or_default(),
+                        allowed_operations: serde_json::from_str(&ops_s).unwrap_or_default(),
+                        command_spec: r.get(11)?,
+                        expires_at_ms: r.get(12)?,
+                        status: match status_s.as_str() {
+                            "expired" => crate::orchestration::v31_hardening::GrantStatus::Expired,
+                            "revoked" => crate::orchestration::v31_hardening::GrantStatus::Revoked,
+                            _ => crate::orchestration::v31_hardening::GrantStatus::Active,
+                        },
+                        audit_history: serde_json::from_str(&hist_s).unwrap_or_default(),
+                    })
+                },
+            )
+            .ok();
+        Ok(row_opt)
+    }
+
+    pub fn v31_upsert_open_defect(
+        &self,
+        workflow_id: &str,
+        step_id: &str,
+        defect: &crate::orchestration::v31_hardening::OpenDefectRecord,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO v31_open_defects
+             (defect_code, workflow_id, step_id, path, detected_at_sha, message, detected_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                defect.defect_code,
+                workflow_id,
+                step_id,
+                defect.path,
+                defect.detected_at_sha,
+                defect.message,
+                defect.detected_at_ms
+            ],
+        )
+        .map_err(|e| format!("Failed inserting v31_open_defects: {}", e))?;
+        Ok(())
+    }
+
+    pub fn v31_list_open_defects(
+        &self,
+        workflow_id: &str,
+        step_id: &str,
+    ) -> Result<Vec<crate::orchestration::v31_hardening::OpenDefectRecord>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT defect_code, path, detected_at_sha, message, detected_at_ms
+                 FROM v31_open_defects WHERE workflow_id = ?1 AND step_id = ?2",
+            )
+            .map_err(|e| format!("Failed querying v31_open_defects: {}", e))?;
+        let rows = stmt
+            .query_map(params![workflow_id, step_id], |r| {
+                Ok(crate::orchestration::v31_hardening::OpenDefectRecord {
+                    defect_code: r.get(0)?,
+                    path: r.get(1)?,
+                    detected_at_sha: r.get(2)?,
+                    message: r.get(3)?,
+                    detected_at_ms: r.get(4)?,
+                })
+            })
+            .map_err(|e| format!("Failed mapping v31_open_defects: {}", e))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn v31_list_evidence_for_step(
+        &self,
+        workflow_id: &str,
+        step_id: &str,
+    ) -> Result<Vec<crate::orchestration::v31_hardening::EvidenceLedgerRecord>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT evidence_id, workflow_id, stage_id, step_id, attempt_no, operation_id,
+                        agent, plan_version, kind, title, source_digests_json, content_ref, created_at_ms
+                 FROM v31_evidence_ledger WHERE workflow_id = ?1 AND step_id = ?2 ORDER BY created_at_ms ASC",
+            )
+            .map_err(|e| format!("Failed querying v31_evidence_ledger: {}", e))?;
+        let rows = stmt
+            .query_map(params![workflow_id, step_id], |r| {
+                let d_s: String = r.get(10)?;
+                Ok(crate::orchestration::v31_hardening::EvidenceLedgerRecord {
+                    evidence_id: r.get(0)?,
+                    workflow_id: r.get(1)?,
+                    stage_id: r.get(2)?,
+                    step_id: r.get(3)?,
+                    attempt_no: r.get::<_, i64>(4)? as u32,
+                    operation_id: r.get(5)?,
+                    agent: r.get(6)?,
+                    plan_version: r.get::<_, i64>(7)? as u32,
+                    kind: r.get(8)?,
+                    title: r.get(9)?,
+                    source_digests: serde_json::from_str(&d_s).unwrap_or_default(),
+                    content_ref: r.get(11)?,
+                    created_at_ms: r.get(12)?,
+                })
+            })
+            .map_err(|e| format!("Failed mapping v31_evidence_ledger: {}", e))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn v31_save_commit_candidate(
+        &self,
+        candidate_id: &str,
+        workflow_id: &str,
+        plan_version: u32,
+        acceptance_id: &str,
+        base_head_sha: &str,
+        commit_message: &str,
+        candidate_fingerprint: &str,
+        candidate_digest: &str,
+        payload_json: &str,
+        status: &str,
+        created_at_ms: i64,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO v31_commit_candidates
+             (candidate_id, workflow_id, plan_version, acceptance_id, base_head_sha, commit_message, candidate_fingerprint, candidate_digest, payload_json, status, created_at_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ON CONFLICT(candidate_id) DO UPDATE SET status = excluded.status",
+            params![
+                candidate_id,
+                workflow_id,
+                plan_version as i64,
+                acceptance_id,
+                base_head_sha,
+                commit_message,
+                candidate_fingerprint,
+                candidate_digest,
+                payload_json,
+                status,
+                created_at_ms
+            ],
+        )
+        .map_err(|e| format!("Failed saving v31_commit_candidates: {}", e))?;
+        Ok(())
+    }
+
+    pub fn v31_get_commit_candidate(
+        &self,
+        candidate_id: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        let conn = self.connect()?;
+        Ok(conn
+            .query_row(
+                "SELECT status, payload_json FROM v31_commit_candidates WHERE candidate_id = ?1",
+                params![candidate_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok())
+    }
 }
 
 #[cfg(test)]

@@ -392,7 +392,14 @@ pub fn check_grant_usable(
     {
         return Err("OPERATION_NOT_ALLOWED");
     }
-    if ctx.operation == "exec_command" && grant.command_spec.as_deref().unwrap_or("").is_empty() {
+    if ctx.operation == "exec_command"
+        && grant
+            .command_spec
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+    {
         return Err("COMMAND_SPEC_MISSING");
     }
     for req_path in ctx.paths {
@@ -716,8 +723,8 @@ pub fn evaluate_substantive_progress(
         return false;
     }
     if let Some(p) = prev {
-        // Strict substantive progress: fewer failing tests OR more passing tests without regressing failures.
-        if curr.tests_failed < p.tests_failed {
+        // Strict substantive progress: fewer failing tests without dropping passing tests, OR more passing tests without adding failures.
+        if curr.tests_failed < p.tests_failed && curr.tests_passed >= p.tests_passed {
             return true;
         }
         if curr.tests_passed > p.tests_passed && curr.tests_failed <= p.tests_failed {

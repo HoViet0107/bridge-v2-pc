@@ -3033,6 +3033,93 @@ fn part2_mobile_sync_send_message_call_subagent_and_mutex() {
         Some("REVISION_CONFLICT")
     );
 
+    // Phase 2: 9-dim GrantRecord approval, TTL cap (no always), immediate revocation, and read-only tools don't bump revision.
+    let g_bad = ctrl.execute_mobile_command(
+        "dev-mob",
+        "CMD-GRANT-BAD",
+        "v31_grant_decision",
+        &serde_json::json!({ "workflow_id": "WF-204", "step_id": "step-204-22", "decision": "pending" }),
+    );
+    assert!(!g_bad.ok && g_bad.message.contains("INVALID_GRANT_DECISION"));
+
+    let g_ok = ctrl.execute_mobile_command(
+        "dev-mob",
+        "CMD-GRANT-1",
+        "v31_grant_decision",
+        &serde_json::json!({
+            "workflow_id": "WF-204",
+            "step_id": "step-204-22",
+            "decision": "approve",
+            "ttl_minutes": 99999,
+            "grant_kind": "orchestrator_temp_rescue"
+        }),
+    );
+    assert!(g_ok.ok, "grant failed: {}", g_ok.message);
+    let gid = g_ok.data.as_ref().unwrap()["grant_id"].as_str().unwrap().to_string();
+    assert_eq!(g_ok.data.as_ref().unwrap()["isolated_temp_rescue"].as_bool(), Some(true));
+    assert_eq!(g_ok.data.as_ref().unwrap()["status"].as_str(), Some("ready_to_execute"));
+
+    let rev_before_ro = ctrl.store.v31_get_domain_revision("workflow").unwrap_or(1);
+    let ask_ro = ctrl.execute_mobile_command(
+        "dev-mob",
+        "CMD-ASK-1",
+        "v31_ask_codex_step",
+        &serde_json::json!({ "workflow_id": "WF-204", "step_id": "step-204-22", "question": "Status?" }),
+    );
+    assert!(ask_ro.ok);
+    assert_eq!(ctrl.store.v31_get_domain_revision("workflow").unwrap_or(1), rev_before_ro);
+
+    let revoked = ctrl.execute_mobile_command(
+        "dev-mob",
+        "CMD-REVOKE-1",
+        "v31_revoke_grant",
+        &serde_json::json!({ "grant_id": gid, "reason": "Test revoke" }),
+    );
+    assert!(revoked.ok);
+    assert_eq!(
+        ctrl.store.v31_get_grant(&gid).unwrap().unwrap().status,
+        crate::orchestration::v31_hardening::GrantStatus::Revoked
+    );
+
+    // Reconcile lock fails closed when confirmed_stopped=false
+    let lock_bad = ctrl.execute_mobile_command(
+        "dev-mob",
+        "CMD-LOCK-BAD",
+        "v31_reconcile_lock",
+        &serde_json::json!({ "confirmed_stopped": false }),
+    );
+    assert!(!lock_bad.ok);
+    assert!(lock_bad.message.contains("STOP_NOT_CONFIRMED"));
+
+    // Persistent open_defects survives repeated rechecks
+    ctrl.store
+        .v31_upsert_open_defect(
+            "WF-209",
+            "step-209-21",
+            &crate::orchestration::v31_hardening::OpenDefectRecord {
+                defect_code: "ASS_TIMECODE_99H".into(),
+                path: "src/main/export/assParser.ts".into(),
+                detected_at_sha: "sha1".into(),
+                message: "overflow > 99h".into(),
+                detected_at_ms: 1,
+            },
+        )
+        .unwrap();
+    let rc1 = ctrl.execute_mobile_command(
+        "dev-mob",
+        "CMD-RC-1",
+        "v31_recheck_step",
+        &serde_json::json!({ "workflow_id": "WF-209", "step_id": "step-209-21" }),
+    );
+    let rc2 = ctrl.execute_mobile_command(
+        "dev-mob",
+        "CMD-RC-2",
+        "v31_recheck_step",
+        &serde_json::json!({ "workflow_id": "WF-209", "step_id": "step-209-21" }),
+    );
+    assert_eq!(rc1.data.as_ref().unwrap()["verdict"].as_str(), Some("defect_persists"));
+    assert_eq!(rc2.data.as_ref().unwrap()["verdict"].as_str(), Some("defect_persists"));
+
     let _ = ws_str;
     ctrl.shutdown();
     rt.shutdown_all();

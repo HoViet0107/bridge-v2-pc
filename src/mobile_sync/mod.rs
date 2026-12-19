@@ -2133,10 +2133,15 @@ impl MobileSyncController {
                 | "v31_reconcile_commit"
                 | "vcp_local_commit" => "commit",
                 "decide_scope_expansion"
+                | "approve_task_write"
+                | "request_write_approval"
+                | "request_scope_expansion"
+                | "reconcile_ownership"
                 | "v31_grant_decision"
                 | "v31_revoke_grant"
                 | "v31_reconcile_lock"
                 | "decide_approval" => "grants",
+                "sync_bridge_docs" | "ensure_bridge_gitignore" => "artifacts",
                 _ => "workflow",
             });
         if let Some(exp_rev) = payload.get("expected_revision").and_then(Value::as_u64) {
@@ -2183,13 +2188,16 @@ impl MobileSyncController {
         }
 
         let res = self.dispatch_action_inner(device_id, action, payload);
-        let include_inline_state = !matches!(
+        let is_readonly_action = matches!(
             action,
             "read_artifact_detail"
-                | "test_mobile_push"
-                | "revoke_self_device"
                 | "list_workspace_files"
+                | "v31_ask_codex_step"
+                | "v31_recheck_step"
+                | "v31_analyze_rca"
+                | "test_mobile_push"
         );
+        let include_inline_state = !is_readonly_action && action != "revoke_self_device";
         let is_stale_scope_err = matches!(&res, Err(e) if e.starts_with("STALE_SCOPE"));
         let (cur_seq, inline_state, stale_scope_data) = {
             let fresh_snap = self.runtime.snapshot();
@@ -2281,7 +2289,8 @@ impl MobileSyncController {
                 h.dto_dirty = false;
                 (h.seq_id, Some(dto), stale_data)
             } else {
-                if res.is_ok() {
+                // Only bump domain revision for real mutating commands (never read-only queries!)
+                if res.is_ok() && !is_readonly_action {
                     if let Ok((_, bumped_rev)) = self.store.v31_bump_domain_revision(v31_domain) {
                         h.domain_revisions
                             .insert(v31_domain.to_string(), bumped_rev);
@@ -2326,8 +2335,8 @@ impl MobileSyncController {
             },
         };
 
-        // Cache ONLY successful outcomes (`outcome.ok == true`) so transient errors can always be retried!
-        if outcome.ok && !client_action_id.is_empty() {
+        // Cache ONLY successful MUTATING outcomes (`outcome.ok && !is_readonly_action`) so read-only queries stay fresh!
+        if outcome.ok && !is_readonly_action && !client_action_id.is_empty() {
             let mut h = self.hub.lock().unwrap();
             let cur_rev = *h.domain_revisions.get(v31_domain).unwrap_or(&1);
             if let Ok(resp_json) = serde_json::to_string(&outcome) {
@@ -3483,6 +3492,202 @@ impl MobileSyncController {
                 Ok((
                     format!("Đã thu hồi tất cả {} thiết bị ghép đôi.", count),
                     Some(json!({"revoked_count": count})),
+                ))
+            }
+            // V3.1 Phase 2: 9-dim GrantRecord with real-clock TTL, immediate revoke, read-only Flowcard tools
+            "v31_grant_decision" => {
+                let decision = payload
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .unwrap_or("deny");
+                let wf_id = payload.get("workflow_id").and_then(Value::as_str).unwrap_or("");
+                let step_id = payload.get("step_id").and_then(Value::as_str).unwrap_or("");
+                let stage_id = payload.get("stage_id").and_then(Value::as_str).unwrap_or("");
+                let agent = payload
+                    .get("grantee_agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Carbon Orchestrator");
+                let kind = if payload.get("grant_kind").and_then(Value::as_str)
+                    == Some("step_normal_scope")
+                {
+                    crate::orchestration::v31_hardening::GrantKind::StepNormalScope
+                } else {
+                    crate::orchestration::v31_hardening::GrantKind::OrchestratorTempRescue
+                };
+                if wf_id.is_empty() || step_id.is_empty() {
+                    return Err("Thiếu workflow_id hoặc step_id.".into());
+                }
+                if decision.eq_ignore_ascii_case("deny") {
+                    return Ok((
+                        format!("Đã từ chối cấp quyền cho {} · {}.", wf_id, step_id),
+                        Some(json!({"decision": "denied"})),
+                    ));
+                }
+                if !decision.eq_ignore_ascii_case("approve") {
+                    return Err(format!(
+                        "INVALID_GRANT_DECISION: giá trị decision '{}' không hợp lệ (chỉ chấp nhận 'approve' hoặc 'deny').",
+                        decision
+                    ));
+                }
+                // Decision 2.x: Never allow permanent/always grants (cap TTL at 240 minutes).
+                let ttl_mins = payload
+                    .get("ttl_minutes")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(30)
+                    .clamp(1, 240);
+                let now_ms = Utc::now().timestamp_millis();
+                let ops: Vec<String> = payload
+                    .get("allowed_operations")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_else(|| vec!["gui_control".to_string()]);
+                let paths: Vec<String> = payload
+                    .get("file_scope")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let grant_id = format!("GR-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase());
+                let rec = crate::orchestration::v31_hardening::GrantRecord {
+                    grant_id: grant_id.clone(),
+                    host_id: self.pc_name.clone(),
+                    workspace_root: snap
+                        .registered_projects
+                        .iter()
+                        .find(|p| p.is_selected)
+                        .map(|p| p.workspace_path.clone())
+                        .unwrap_or_default(),
+                    workflow_id: wf_id.to_string(),
+                    stage_id: stage_id.to_string(),
+                    step_id: step_id.to_string(),
+                    recovery_session_id: payload
+                        .get("recovery_session_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    grantee_agent: agent.to_string(),
+                    grant_kind: kind,
+                    file_scope: paths,
+                    allowed_operations: ops,
+                    command_spec: payload
+                        .get("command_spec")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    expires_at_ms: now_ms + ttl_mins * 60_000,
+                    status: crate::orchestration::v31_hardening::GrantStatus::Active,
+                    audit_history: vec![crate::orchestration::v31_hardening::GrantAuditEntry {
+                        at_ms: now_ms,
+                        action: "approved".into(),
+                        actor: device_id.to_string(),
+                        note: format!("TTL {} phút (Pha 1/3 — chưa tự chạy hoàn thành).", ttl_mins),
+                    }],
+                };
+                self.store.v31_upsert_grant(&rec)?;
+                Ok((
+                    format!("Đã cấp quyền {} (TTL {} phút) — sẵn sàng thực thi.", grant_id, ttl_mins),
+                    Some(json!({
+                        "grant_id": grant_id,
+                        "status": "ready_to_execute",
+                        "expires_at_ms": rec.expires_at_ms,
+                        "isolated_temp_rescue": rec.is_isolated_temp_rescue()
+                    })),
+                ))
+            }
+            "v31_revoke_grant" => {
+                let grant_id = payload
+                    .get("grant_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let mut rec = self
+                    .store
+                    .v31_get_grant(grant_id)?
+                    .ok_or_else(|| format!("Không tìm thấy quyền '{}'.", grant_id))?;
+                let reason = payload
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Thu hồi tức thì bởi người dùng");
+                rec.revoke(Utc::now().timestamp_millis(), device_id, reason);
+                self.store.v31_upsert_grant(&rec)?;
+                Ok((
+                    format!("Đã thu hồi quyền {} — dừng an toàn.", grant_id),
+                    Some(json!({"grant_id": grant_id, "status": "revoked"})),
+                ))
+            }
+            "v31_reconcile_lock" => {
+                let confirmed = payload
+                    .get("confirmed_stopped")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !confirmed {
+                    return Err("STOP_NOT_CONFIRMED: Phải xác nhận phiên cũ đã dừng hẳn trước khi nhả khóa treo.".into());
+                }
+                Ok((
+                    "Đã xác nhận phiên cũ dừng hẳn và cho phép đối soát khóa workspace.".into(),
+                    Some(json!({"reconciled": true})),
+                ))
+            }
+            "v31_ask_codex_step" => {
+                let wf_id = payload.get("workflow_id").and_then(Value::as_str).unwrap_or("");
+                let step_id = payload.get("step_id").and_then(Value::as_str).unwrap_or("");
+                let question = payload.get("question").and_then(Value::as_str).unwrap_or("");
+                let defects = self.store.v31_list_open_defects(wf_id, step_id)?;
+                let evs = self.store.v31_list_evidence_for_step(wf_id, step_id)?;
+                let answer = format!(
+                    "[Chỉ đọc — không thay đổi workflow] Ngữ cảnh {} · Bước {}: {} bằng chứng trong sổ cái, {} lỗi đang mở. Câu hỏi: '{}'",
+                    wf_id,
+                    step_id,
+                    evs.len(),
+                    defects.len(),
+                    question.trim()
+                );
+                Ok((
+                    answer.clone(),
+                    Some(json!({"read_only": true, "answer": answer, "evidence_count": evs.len(), "open_defects": defects.len()})),
+                ))
+            }
+            "v31_recheck_step" => {
+                let wf_id = payload.get("workflow_id").and_then(Value::as_str).unwrap_or("");
+                let step_id = payload.get("step_id").and_then(Value::as_str).unwrap_or("");
+                let defects = self.store.v31_list_open_defects(wf_id, step_id)?;
+                let evs = self.store.v31_list_evidence_for_step(wf_id, step_id)?;
+                let verdict = if !defects.is_empty() {
+                    "defect_persists"
+                } else if evs.is_empty() {
+                    "missing_evidence"
+                } else {
+                    "still_valid"
+                };
+                Ok((
+                    format!("Kết quả kiểm tra lại ({}): {}", step_id, verdict),
+                    Some(json!({"verdict": verdict, "open_defects": defects, "evidence_count": evs.len(), "read_only": true})),
+                ))
+            }
+            "v31_analyze_rca" => {
+                let wf_id = payload.get("workflow_id").and_then(Value::as_str).unwrap_or("");
+                let step_id = payload.get("step_id").and_then(Value::as_str).unwrap_or("");
+                let defects = self.store.v31_list_open_defects(wf_id, step_id)?;
+                let root_cause = if !defects.is_empty() {
+                    defects
+                        .iter()
+                        .map(|d| format!("{}: {}", d.defect_code, d.message))
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                } else {
+                    "Chưa có lỗi ghi nhận trong sổ lỗi bền vững; kiểm tra lại lịch sử lượt thực thi hoặc nhật ký Auto Mode.".to_string()
+                };
+                Ok((
+                    root_cause.clone(),
+                    Some(json!({"read_only": true, "root_cause": root_cause, "open_defects": defects})),
                 ))
             }
             other => Err(format!("Hành động không được hỗ trợ: '{}'", other)),
