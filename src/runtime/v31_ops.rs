@@ -841,11 +841,23 @@ impl RuntimeManager {
             } else {
                 g.snapshot.v31.grants.insert(0, rec.clone());
             }
+            let mut slots_to_cancel: Vec<SlotId> = Vec::new();
             for rs in g.snapshot.v31.recovery_sessions.iter_mut() {
                 if rs.grant_id == rec.grant_id && rs.status == "running" {
                     rs.status = "revoked".into();
                     rs.finished_at_ms = Some(now_ms);
                     rs.returned_summary = format!("Đã thu hồi quyền {}: {}", rec.grant_id, reason);
+                    let sid = if !rs.slot_id.is_empty() {
+                        resolve_orchestrator_slot(&rs.slot_id)
+                    } else {
+                        resolve_orchestrator_slot(&rs.orchestrator_agent)
+                    };
+                    slots_to_cancel.push(sid);
+                }
+            }
+            for sid in slots_to_cancel {
+                if let Some(tx) = g.cancels.remove(&sid) {
+                    let _ = tx.send(());
                 }
             }
             g.snapshot
@@ -1402,7 +1414,11 @@ impl RuntimeManager {
                 agent_bg, rs_id_bg, wf_id_bg, step_id_bg, matched.grant_id, req_op_bg, scope_bg, cmd_bg, reason_bg
             );
             let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(64);
-            let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            {
+                let mut g = inner.lock().unwrap();
+                g.cancels.insert(target_slot, cancel_tx);
+            }
 
             let inner_ev = Arc::clone(&inner);
             let on_ev = Arc::clone(&on_update);
@@ -1621,9 +1637,14 @@ impl RuntimeManager {
                         content_ref = pstr;
                     }
                 }
+                let ws_canon = Path::new(&ws_bg).canonicalize().ok();
                 for rel in &scope_bg {
                     let candidate = Path::new(&ws_bg).join(rel);
-                    if candidate.is_file() {
+                    let inside_ws = match (&ws_canon, candidate.canonicalize().ok()) {
+                        (Some(root_c), Some(cand_c)) => cand_c.starts_with(root_c),
+                        _ => !rel.contains(".."),
+                    };
+                    if inside_ws && candidate.is_file() {
                         if let Ok(d) = sha256_real_file(&candidate) {
                             let pstr = candidate.to_string_lossy().to_string();
                             digests.insert(pstr.clone(), d);
@@ -1729,6 +1750,10 @@ impl RuntimeManager {
                     "Blocked",
                 );
             }
+            {
+                let mut g = inner.lock().unwrap();
+                g.cancels.remove(&target_slot);
+            }
             let snap_final = inner.lock().unwrap().snapshot.clone();
             (on_update)(snap_final);
         });
@@ -1738,6 +1763,8 @@ impl RuntimeManager {
 
     /// Completes an Orchestrator recovery session ONLY with real artifact SHA-256 digests,
     /// enforcing anti-fabrication (`FABRICATED_EVIDENCE_REJECTED`), SoD, and active TTL grant.
+    /// Test-only helper (production recovery auto-finalizes strictly from live Orchestrator turn end).
+    #[cfg(test)]
     pub fn v31_complete_orchestrator_recovery(
         &self,
         recovery_session_id: &str,

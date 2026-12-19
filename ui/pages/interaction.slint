@@ -1020,9 +1020,13 @@ export component InteractionPage inherits Rectangle {
             VectorIcon { kind: "info"; icon-size: 13px; stroke-color: Theme.status-amber; y: (parent.height - self.height) / 2; }
             Text {
                 text: root.active-session-id != ""
-                    ? (I18n.vi
-                        ? (root.target-slot-name + " hiện đang ngắt kết nối — hiển thị lịch sử đã lưu. Hãy kết nối tại trang Đặc vụ để gửi tin mới.")
-                        : (root.target-slot-name + " is currently disconnected — showing persisted history. Connect in Agents to send new messages."))
+                    ? (root.active-channel-is-orchestrator
+                        ? (I18n.vi
+                            ? (root.target-slot-name + " đang ngắt kết nối — hiển thị lịch sử chỉ đọc. Hãy kết nối tại trang Đặc vụ để sẵn sàng phục hồi.")
+                            : (root.target-slot-name + " is disconnected — showing read-only history. Connect in Agents to enable recovery."))
+                        : (I18n.vi
+                            ? (root.target-slot-name + " hiện đang ngắt kết nối — hiển thị lịch sử đã lưu. Hãy kết nối tại trang Đặc vụ để gửi tin mới.")
+                            : (root.target-slot-name + " is currently disconnected — showing persisted history. Connect in Agents to send new messages.")))
                     : (I18n.vi
                         ? (root.target-slot-name + " chưa gắn phiên làm việc nào. Hãy chọn & kết nối phiên tại trang Đặc vụ.")
                         : (root.target-slot-name + " has no connected session yet. Select & connect a session on the Agents page."));

@@ -5443,9 +5443,17 @@ fn sync_runtime_projection(
             .recovery_sessions
             .iter()
             .find(|r| {
-                r.slot_id == target_slot_id.id_str()
-                    || crate::runtime::v31_ops::resolve_orchestrator_slot(&r.orchestrator_agent)
-                        == target_slot_id
+                r.status == "running"
+                    && (r.slot_id == target_slot_id.id_str()
+                        || crate::runtime::v31_ops::resolve_orchestrator_slot(&r.orchestrator_agent)
+                            == target_slot_id)
+            })
+            .or_else(|| {
+                snap.v31.recovery_sessions.iter().find(|r| {
+                    r.slot_id == target_slot_id.id_str()
+                        || crate::runtime::v31_ops::resolve_orchestrator_slot(&r.orchestrator_agent)
+                            == target_slot_id
+                })
             });
         if let Some(rs) = linked {
             ui.set_active_orchestrator_workflow_id(SharedString::from(rs.workflow_id.as_str()));
@@ -5513,7 +5521,7 @@ fn sync_runtime_projection(
             )
         } else {
             format!(
-                "Group Chat (All 6 Agents · Codex: {})",
+                "Group Chat (All 8 Agents · Codex: {})",
                 localized_connection_state(target_view.connection_state, false)
             )
         }));
@@ -11418,19 +11426,30 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
         ui.on_v31_start_recovery(move |agent| {
-            let tid = rt.snapshot().orchestration.control.active_task_id;
-            let _ = rt.v31_start_orchestrator_recovery(
+            let snap = rt.snapshot();
+            let tid = snap.orchestration.control.active_task_id.clone();
+            let scope = snap
+                .orchestration
+                .tasks
+                .iter()
+                .find(|t| t.task_id == tid)
+                .map(|t| t.target_paths.clone())
+                .unwrap_or_default();
+            let res = rt.v31_start_orchestrator_recovery(
                 &tid,
                 "",
                 "step-active",
                 agent.as_str(),
                 "gui_control",
-                &[],
+                &scope,
                 None,
                 "Phục hồi từ Inspector PC",
             );
             if let Some(ui) = ui_weak.upgrade() {
                 sync_v31_projection(&ui, &rt.snapshot());
+                if let Err(err) = res {
+                    ui.set_v31_flowcard_answer(SharedString::from(err));
+                }
             }
         });
     }
@@ -11438,7 +11457,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
         ui.on_v31_approve_permission_request(move |req_id, ttl| {
-            let _ = rt.v31_decide_permission_request(
+            let res = rt.v31_decide_permission_request(
                 req_id.as_str(),
                 "approve",
                 Some(ttl as i64),
@@ -11446,6 +11465,9 @@ fn main() -> Result<(), slint::PlatformError> {
             );
             if let Some(ui) = ui_weak.upgrade() {
                 sync_v31_projection(&ui, &rt.snapshot());
+                if let Err(err) = res {
+                    ui.set_v31_flowcard_answer(SharedString::from(err));
+                }
             }
         });
     }
@@ -11453,7 +11475,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
         ui.on_v31_deny_permission_request(move |req_id| {
-            let _ = rt.v31_decide_permission_request(
+            let res = rt.v31_decide_permission_request(
                 req_id.as_str(),
                 "deny",
                 None,
@@ -11461,6 +11483,9 @@ fn main() -> Result<(), slint::PlatformError> {
             );
             if let Some(ui) = ui_weak.upgrade() {
                 sync_v31_projection(&ui, &rt.snapshot());
+                if let Err(err) = res {
+                    ui.set_v31_flowcard_answer(SharedString::from(err));
+                }
             }
         });
     }

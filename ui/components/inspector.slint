@@ -1190,13 +1190,20 @@ export component InspectorPanel inherits Rectangle {
                                             HorizontalLayout {
                                                 alignment: space-between;
                                                 Text {
-                                                    text: pr.orchestrator-agent + " · TTL " + pr.ttl-minutes + "p";
+                                                    text: pr.orchestrator-agent;
                                                     font-size: 10.5px;
                                                     font-weight: 700;
                                                     color: Theme.text-primary;
                                                     overflow: elide;
                                                 }
                                                 PillBadge { text: pr.status-label; tone: pr.status-tone; }
+                                            }
+                                            Text {
+                                                text: (I18n.vi ? "Quyền tạm thời · TTL " : "Temp Grant · TTL ") + pr.ttl-minutes + (I18n.vi ? " phút · " : "m · ") + pr.gui-label;
+                                                font-size: 9.5px;
+                                                font-weight: 700;
+                                                color: #92400e;
+                                                wrap: word-wrap;
                                             }
                                             Text {
                                                 text: "Tệp: " + pr.file-scope-label;
@@ -1211,7 +1218,7 @@ export component InspectorPanel inherits Rectangle {
                                                 wrap: word-wrap;
                                             }
                                             Text {
-                                                text: pr.gui-label + " · " + pr.reason;
+                                                text: pr.reason;
                                                 font-size: 9.5px;
                                                 color: Theme.text-muted;
                                                 wrap: word-wrap;

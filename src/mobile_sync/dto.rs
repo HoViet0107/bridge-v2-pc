@@ -4673,9 +4673,51 @@ fn project_slot_dto(
         is_read_only: sid.is_read_only_channel(),
         supports_session_recovery: view.supports_session_recovery,
         runtime_capabilities_label: view.runtime_capabilities_label.clone(),
-        active_recovery_session_id: view.active_recovery_session_id.clone(),
-        active_recovery_workflow_id: view.active_recovery_workflow_id.clone(),
-        active_recovery_step_id: view.active_recovery_step_id.clone(),
+        active_recovery_session_id: if !view.active_recovery_session_id.is_empty() {
+            view.active_recovery_session_id.clone()
+        } else if sid.is_orchestrator_slot() {
+            view.messages
+                .iter()
+                .rev()
+                .find_map(|m| {
+                    m.meta.split('|').find_map(|p| {
+                        p.trim().strip_prefix("REC=").map(|v| v.trim().to_string())
+                    })
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        },
+        active_recovery_workflow_id: if !view.active_recovery_workflow_id.is_empty() {
+            view.active_recovery_workflow_id.clone()
+        } else if sid.is_orchestrator_slot() {
+            view.messages
+                .iter()
+                .rev()
+                .find_map(|m| {
+                    m.meta.split('|').find_map(|p| {
+                        p.trim().strip_prefix("WF=").map(|v| v.trim().to_string())
+                    })
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        },
+        active_recovery_step_id: if !view.active_recovery_step_id.is_empty() {
+            view.active_recovery_step_id.clone()
+        } else if sid.is_orchestrator_slot() {
+            view.messages
+                .iter()
+                .rev()
+                .find_map(|m| {
+                    m.meta.split('|').find_map(|p| {
+                        p.trim().strip_prefix("STEP=").map(|v| v.trim().to_string())
+                    })
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        },
         messages,
     }
 }
