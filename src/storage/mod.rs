@@ -1077,6 +1077,25 @@ impl StateStore {
                 revision INTEGER NOT NULL DEFAULT 1,
                 server_seq INTEGER NOT NULL DEFAULT 1
             );
+
+            CREATE TABLE IF NOT EXISTS v31_permission_requests (
+                request_id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                stage_id TEXT NOT NULL DEFAULT '',
+                step_id TEXT NOT NULL DEFAULT '',
+                orchestrator_slot_id TEXT NOT NULL,
+                orchestrator_agent TEXT NOT NULL,
+                required_op TEXT NOT NULL,
+                file_scope_json TEXT NOT NULL DEFAULT '[]',
+                command_spec TEXT NOT NULL DEFAULT '',
+                gui_required INTEGER NOT NULL DEFAULT 0,
+                ttl_minutes INTEGER NOT NULL DEFAULT 30,
+                reason TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                grant_id TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL,
+                decided_at_ms INTEGER
+            );
             ",
         )
         .map_err(|e| format!("Failed initializing Bridge V2 SQLite schema: {}", e))?;
@@ -1236,6 +1255,8 @@ impl StateStore {
             ("carbon", "agy", "gemini-4-carbon", "low", "Idle (Independent Review)"),
             ("flexible", "agy", "gemini-4-neon", "", "Idle (Mandatory Clear Policy)"),
             ("agent6", "agy", "gemini-4-hydrogen", "medium", "Idle (User/Codex Ad-hoc Only)"),
+            ("neon_orchestrator", "agy", "gemini-pro-orchestrator-neon", "", "Sẵn sàng phục hồi môi trường/build/triển khai"),
+            ("carbon_orchestrator", "agy", "gemini-pro-orchestrator", "", "Sẵn sàng kiểm chứng thực tế GUI/WAV/bằng chứng"),
         ];
         for (slot_id, provider, req_model, req_effort, assignment) in default_slots {
             tx.execute(
@@ -6219,6 +6240,88 @@ impl StateStore {
         Ok(())
     }
 
+    pub fn v31_upsert_permission_request(
+        &self,
+        req: &crate::runtime::v31_ops::V31PermissionRequest,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        let scope_json = serde_json::to_string(&req.file_scope).unwrap_or_else(|_| "[]".into());
+        conn.execute(
+            "INSERT INTO v31_permission_requests
+             (request_id, workflow_id, stage_id, step_id, orchestrator_slot_id, orchestrator_agent,
+              required_op, file_scope_json, command_spec, gui_required, ttl_minutes, reason, status,
+              grant_id, created_at_ms, decided_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(request_id) DO UPDATE SET
+               status = excluded.status,
+               ttl_minutes = excluded.ttl_minutes,
+               grant_id = excluded.grant_id,
+               reason = excluded.reason,
+               command_spec = excluded.command_spec,
+               file_scope_json = excluded.file_scope_json,
+               decided_at_ms = excluded.decided_at_ms",
+            params![
+                req.request_id,
+                req.workflow_id,
+                req.stage_id,
+                req.step_id,
+                req.orchestrator_slot_id,
+                req.orchestrator_agent,
+                req.required_op,
+                scope_json,
+                req.command_spec,
+                if req.gui_required { 1i64 } else { 0i64 },
+                req.ttl_minutes,
+                req.reason,
+                req.status,
+                req.grant_id,
+                req.created_at_ms,
+                req.decided_at_ms,
+            ],
+        )
+        .map_err(|e| format!("Failed upserting v31_permission_requests: {}", e))?;
+        Ok(())
+    }
+
+    pub fn v31_list_all_permission_requests(
+        &self,
+    ) -> Result<Vec<crate::runtime::v31_ops::V31PermissionRequest>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT request_id, workflow_id, stage_id, step_id, orchestrator_slot_id, orchestrator_agent,
+                        required_op, file_scope_json, command_spec, gui_required, ttl_minutes, reason, status,
+                        grant_id, created_at_ms, decided_at_ms
+                 FROM v31_permission_requests ORDER BY created_at_ms DESC",
+            )
+            .map_err(|e| format!("Failed querying v31_permission_requests: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let scope_s: String = r.get(7)?;
+                let gui_i: i64 = r.get(9)?;
+                Ok(crate::runtime::v31_ops::V31PermissionRequest {
+                    request_id: r.get(0)?,
+                    workflow_id: r.get(1)?,
+                    stage_id: r.get(2)?,
+                    step_id: r.get(3)?,
+                    orchestrator_slot_id: r.get(4)?,
+                    orchestrator_agent: r.get(5)?,
+                    required_op: r.get(6)?,
+                    file_scope: serde_json::from_str(&scope_s).unwrap_or_default(),
+                    command_spec: r.get(8)?,
+                    gui_required: gui_i != 0,
+                    ttl_minutes: r.get(10)?,
+                    reason: r.get(11)?,
+                    status: r.get(12)?,
+                    grant_id: r.get(13)?,
+                    created_at_ms: r.get(14)?,
+                    decided_at_ms: r.get(15)?,
+                })
+            })
+            .map_err(|e| format!("Failed mapping v31_permission_requests: {}", e))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
     pub fn v31_find_latest_commit_hash(&self, candidate_id: &str) -> Result<Option<String>, String> {
         let conn = self.connect()?;
         Ok(conn
@@ -6249,7 +6352,7 @@ mod tests {
         {
             let store = StateStore::open_at(path.clone()).expect("open store");
             let slots = store.load_slots().expect("load slots");
-            assert_eq!(slots.len(), 6);
+            assert_eq!(slots.len(), 8);
 
             let budgets = store.load_budgets().expect("load budgets");
             let limits: Vec<i32> = budgets.iter().map(|b| b.limit).collect();
@@ -6515,7 +6618,7 @@ mod tests {
             let store = StateStore::open_at(path.clone()).expect("migrate v2 -> v4");
             assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
             let slots = store.load_slots().unwrap();
-            assert_eq!(slots.len(), 6);
+            assert_eq!(slots.len(), 8);
             let codex = slots.iter().find(|s| s.slot_id == "codex").unwrap();
             assert_eq!(codex.selected_session_id, "01a00a59-sol");
             assert_eq!(codex.assigned_role, "");
@@ -6618,7 +6721,7 @@ mod tests {
             let store = StateStore::open_at(path.clone()).expect("migrate v3 -> v5");
             assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
             let slots = store.load_slots().unwrap();
-            assert_eq!(slots.len(), 6);
+            assert_eq!(slots.len(), 8);
             let mut carbon = slots.into_iter().find(|s| s.slot_id == "carbon").unwrap();
             assert_eq!(carbon.selected_session_id, "c8ac3229-carbon");
             assert_eq!(carbon.assigned_role, "");
@@ -6747,7 +6850,7 @@ mod tests {
             let store = StateStore::open_at(path.clone()).expect("migrate v4 -> v6");
             assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
             let slots = store.load_slots().unwrap();
-            assert_eq!(slots.len(), 6);
+            assert_eq!(slots.len(), 8);
             let codex = slots.iter().find(|s| s.slot_id == "codex").unwrap();
             assert_eq!(codex.selected_session_id, "01a00a59-sol");
             assert_eq!(codex.assigned_role, "chief_supervisor");

@@ -19,6 +19,7 @@ import {
     V31EvidenceUiItem,
     V31GrantUiItem,
     V31HunkUiItem,
+    V31PermissionRequestUiItem,
     V31RecoveryUiItem,
     ScopeCandidateItemModel,
     ScopeExpansionUiModel,
@@ -79,6 +80,7 @@ export {
     V31EvidenceUiItem,
     V31GrantUiItem,
     V31HunkUiItem,
+    V31PermissionRequestUiItem,
     V31RecoveryUiItem,
     ScopeCandidateItemModel,
     ScopeExpansionUiModel,
@@ -507,6 +509,7 @@ export component MainWindow inherits Window {
     in-out property <string> v31-ask-question: "";
     in-out property <string> v31-flowcard-answer: "";
     in-out property <[V31GrantUiItem]> v31-grants;
+    in-out property <[V31PermissionRequestUiItem]> v31-permission-requests;
     in-out property <[V31RecoveryUiItem]> v31-recovery-sessions;
     in-out property <[V31EvidenceUiItem]> v31-evidence-items;
     in-out property <[V31DefectUiItem]> v31-open-defects;
@@ -526,8 +529,15 @@ export component MainWindow inherits Window {
     callback v31-grant-deny();
     callback v31-grant-revoke(string);
     callback v31-reconcile-lock();
+    in-out property <bool> active-channel-is-orchestrator: false;
+    in-out property <string> active-orchestrator-workflow-id: "";
+    in-out property <string> active-orchestrator-step-id: "";
+    in-out property <string> active-orchestrator-recovery-id: "";
     callback v31-start-recovery(string);
-    callback v31-complete-recovery(string);
+    callback v31-approve-permission-request(string, int);
+    callback v31-deny-permission-request(string);
+    callback v31-open-orchestrator-history(string);
+    callback open-orchestrator-flowcard(string, string);
     callback v31-prepare-commit();
     callback v31-toggle-hunk(string);
     callback v31-approve-commit();
@@ -856,8 +866,13 @@ export component MainWindow inherits Window {
                         ask-plan-mode <=> root.interaction-ask-plan-mode;
                         chat-mode <=> root.interaction-chat-mode;
                         mode-suggestion: root.interaction-mode-suggestion;
+                        active-channel-is-orchestrator: root.active-channel-is-orchestrator;
+                        active-orchestrator-workflow-id: root.active-orchestrator-workflow-id;
+                        active-orchestrator-step-id: root.active-orchestrator-step-id;
+                        active-orchestrator-recovery-id: root.active-orchestrator-recovery-id;
                         accept-mode-suggestion(m) => { root.accept-mode-suggestion(m); }
                         dismiss-mode-suggestion => { root.dismiss-mode-suggestion(); }
+                        open-orchestrator-flowcard(wf, st) => { root.open-orchestrator-flowcard(wf, st); }
                         draft-text <=> root.interaction-draft;
                         select-target-slot(idx) => { root.select-target-slot(idx); }
                         select-target-slot-option(idx, id) => { root.select-target-slot-option(idx, id); }
@@ -1000,6 +1015,7 @@ export component MainWindow inherits Window {
                         gov-reject-request(id) => { root.gov-reject-request(id); }
                         gov-revoke-request(id) => { root.gov-revoke-request(id); }
                         gov-reconcile-ownership(idx, note) => { root.gov-reconcile-ownership(idx, note); }
+                        open-orchestrator-flowcard(wf, st) => { root.open-orchestrator-flowcard(wf, st); }
                     }
 
                     if root.active-page == 3: ArtifactsPage {
@@ -1201,6 +1217,7 @@ export component MainWindow inherits Window {
                 v31-ask-question <=> root.v31-ask-question;
                 v31-flowcard-answer: root.v31-flowcard-answer;
                 v31-grants: root.v31-grants;
+                v31-permission-requests: root.v31-permission-requests;
                 v31-recovery-sessions: root.v31-recovery-sessions;
                 v31-evidence-items: root.v31-evidence-items;
                 v31-open-defects: root.v31-open-defects;
@@ -1219,7 +1236,9 @@ export component MainWindow inherits Window {
                 v31-grant-revoke(gid) => { root.v31-grant-revoke(gid); }
                 v31-reconcile-lock => { root.v31-reconcile-lock(); }
                 v31-start-recovery(agent) => { root.v31-start-recovery(agent); }
-                v31-complete-recovery(rid) => { root.v31-complete-recovery(rid); }
+                v31-approve-permission-request(rid, ttl) => { root.v31-approve-permission-request(rid, ttl); }
+                v31-deny-permission-request(rid) => { root.v31-deny-permission-request(rid); }
+                v31-open-orchestrator-history(sid) => { root.v31-open-orchestrator-history(sid); }
                 v31-prepare-commit => { root.v31-prepare-commit(); }
                 v31-toggle-hunk(hid) => { root.v31-toggle-hunk(hid); }
                 v31-approve-commit => { root.v31-approve-commit(); }

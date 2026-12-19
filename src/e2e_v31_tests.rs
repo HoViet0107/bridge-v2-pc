@@ -88,45 +88,86 @@ fn seed_task(rt: &RuntimeManager, store: &StateStore, ws: &Path, task_id: &str, 
 fn e2e_1_gui_limit_grant_orchestrator_recovery_and_checkpoint_resume() {
     let (dir, _db, store, rt, ctrl) = setup_e2e("gui_rec");
     let tid = "TASK-E2E-GUI";
+    let target_file = dir.join("app.ts");
+    std::fs::write(&target_file, "export const colorOk = true;\n").unwrap();
     seed_task(&rt, &store, &dir, tid, TaskState::InProgress, vec!["app.ts".into()], false, false);
 
-    // 1. GUI blocker raises pending request & saves checkpoint WITHOUT burning MAX_NO_PROGRESS_ATTEMPTS
+    // 1. GUI blocker raises structured Flowcard permission request & saves checkpoint
+    //    WITHOUT burning MAX_NO_PROGRESS_ATTEMPTS
     let cp = rt.v31_raise_blocker_and_checkpoint(
         tid,
         "STG-1",
         "step-active",
         "op-1",
         crate::orchestration::v31_hardening::BlockerCategory::ToolGapGui,
-        "Cần thao tác GUI Windows thật",
+        "Cần thao tác GUI Windows thật để chụp ảnh kiểm chứng",
     );
     assert_eq!(cp.attempt_no, 0, "GUI tool gap must NEVER count as failed code attempt");
+    let prms = rt.snapshot().v31.permission_requests;
+    assert_eq!(prms.len(), 1, "Blocker must auto-create structured Flowcard permission request");
+    assert_eq!(prms[0].orchestrator_slot_id, "carbon_orchestrator");
+    assert!(prms[0].gui_required);
+    assert_eq!(prms[0].status, "pending");
+    let prm_id = prms[0].request_id.clone();
 
-    // 2. Starting recovery before grant fails closed
+    // 2. Starting recovery before grant fails closed AND keeps permission request pending
     let no_grant = ctrl.execute_mobile_command(
         "iphone-13",
         "e2e1-start-nogrant",
         "v31_start_orchestrator_recovery",
         &json!({
             "workflow_id": tid, "stage_id": "STG-1", "step_id": "step-active",
-            "orchestrator_agent": "Carbon Orchestrator", "required_op": "gui_control"
+            "orchestrator_agent": "Carbon Orchestrator", "required_op": "gui_control",
+            "file_scope": ["app.ts"]
         }),
     );
-    assert!(!no_grant.ok, "Recovery without valid grant must fail closed");
+    assert!(!no_grant.ok && no_grant.message.contains("MISSING_OR_EXPIRED_GRANT"));
 
-    // 3. Approve 30-min TTL grant via Mobile command
+    // 3. Approve Flowcard permission request (atomically creates 30-min TTL grant)
     let gr = ctrl.execute_mobile_command(
         "iphone-13",
-        "e2e1-grant-ok",
-        "v31_grant_decision",
+        "e2e1-perm-ok",
+        "v31_decide_permission_request",
         &json!({
-            "workflow_id": tid, "stage_id": "STG-1", "step_id": "step-active",
-            "grantee_agent": "Carbon Orchestrator", "decision": "approve",
-            "ttl_minutes": 30, "allowed_operations": ["gui_control"]
+            "request_id": prm_id, "decision": "approve", "ttl_minutes": 30
         }),
     );
-    assert!(gr.ok, "grant approve failed: {}", gr.message);
+    assert!(gr.ok, "permission request approve failed: {}", gr.message);
 
-    // 4. Start recovery session
+    // 4. Starting recovery while Carbon Orchestrator is OFFLINE must fail closed (NEVER fake running!)
+    let offline = ctrl.execute_mobile_command(
+        "iphone-13",
+        "e2e1-start-offline",
+        "v31_start_orchestrator_recovery",
+        &json!({
+            "workflow_id": tid, "stage_id": "STG-1", "step_id": "step-active",
+            "orchestrator_agent": "Carbon Orchestrator", "required_op": "gui_control",
+            "file_scope": ["app.ts"]
+        }),
+    );
+    assert!(!offline.ok && offline.message.contains("ORCHESTRATOR_OFFLINE"));
+    assert!(rt.snapshot().v31.recovery_sessions.is_empty());
+
+    // 5. Connect Carbon Orchestrator (isolated slot 08, NOT normal Carbon slot 04!) and dispatch REAL turn
+    rt.set_slot_connected_for_test(SlotId::CarbonOrchestrator, "carbon-orch-sess-e2e1");
+    rt.set_test_live_turn_fn(Arc::new(|slot, _op, _prompt, tx| {
+        assert_eq!(slot, SlotId::CarbonOrchestrator);
+        let _ = tx.try_send(adapters::TurnEvent::TurnStarted { turn_id: "orch-turn-1".into() });
+        let _ = tx.try_send(adapters::TurnEvent::TextDelta { text: "Đã mở GUI và xác minh app.ts đạt chuẩn.".into() });
+        adapters::TurnOutcome {
+            turn_id: "orch-turn-1".into(),
+            end_kind: adapters::TurnEndKind::Completed,
+            final_text: "Đã mở GUI và xác minh app.ts đạt chuẩn.".into(),
+            model_observed: Some("gemini-pro-orchestrator".into()),
+            effort_observed: None,
+            quota_snapshot: None,
+            error_detail: None,
+            uncertain_dispatch: false,
+            process_exited: false,
+            reused_connection: true,
+        }
+    }));
+
     let rs = ctrl.execute_mobile_command(
         "iphone-13",
         "e2e1-start-ok",
@@ -134,34 +175,48 @@ fn e2e_1_gui_limit_grant_orchestrator_recovery_and_checkpoint_resume() {
         &json!({
             "workflow_id": tid, "stage_id": "STG-1", "step_id": "step-active",
             "orchestrator_agent": "Carbon Orchestrator", "required_op": "gui_control",
+            "file_scope": ["app.ts"],
             "reason": "Kiểm tra giao diện thật"
         }),
     );
     assert!(rs.ok, "recovery start failed: {}", rs.message);
     let rs_id = rs.data.unwrap()["recovery_session_id"].as_str().unwrap().to_string();
 
-    // 5. Complete recovery returning SHA-256 evidence -> clears blocker & resumes workflow
-    let sha = sha256_bytes(b"captured-screenshot-bytes");
-    let mut digests = BTreeMap::new();
-    digests.insert("screen.png".to_string(), sha);
-    let done = ctrl.execute_mobile_command(
+    // 6. Wait for real async Orchestrator turn completion -> REAL on-disk artifact + SHA-256 evidence!
+    let mut completed = false;
+    for _ in 0..50 {
+        if rt.snapshot().v31.recovery_sessions.iter().any(|r| r.recovery_session_id == rs_id && r.status == "completed") {
+            completed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    assert!(completed, "Carbon Orchestrator turn should auto-complete recovery with real artifact evidence");
+
+    // 7. Verify strict isolation: messages landed ONLY in CarbonOrchestrator, NOT normal Carbon!
+    let snap = rt.snapshot();
+    assert!(snap.slot(SlotId::Carbon).messages.is_empty(), "Normal Carbon history MUST stay isolated");
+    assert!(snap.slot(SlotId::CarbonOrchestrator).messages.len() >= 2, "Orchestrator channel must record dispatch + reply");
+    assert_eq!(snap.v31.evidence_ledger.len(), 1);
+    let ev = &snap.v31.evidence_ledger[0];
+    assert!(ev.content_ref.ends_with(".md") && Path::new(&ev.content_ref).is_file(), "Evidence must point to real file on disk");
+    let fake_hash = sha256_bytes(rs_id.as_bytes());
+    assert!(!ev.source_digests.values().any(|d| d == &fake_hash), "Evidence MUST NEVER hash recovery_session_id");
+    assert!(snap.v31.pending_requests.is_empty());
+
+    // 8. External Mobile API manual completion MUST be forbidden!
+    let manual_err = ctrl.execute_mobile_command(
         "iphone-13",
-        "e2e1-complete-ok",
+        "e2e1-manual-forbid",
         "v31_complete_orchestrator_recovery",
         &json!({
             "recovery_session_id": rs_id,
-            "summary": "Đã xác minh GUI thật thành công",
-            "source_digests": digests,
+            "summary": "Fake manual complete",
+            "source_digests": {"fake.txt": sha256_bytes(b"fake")},
             "verifier_agent": "Carbon"
         }),
     );
-    assert!(done.ok, "recovery complete failed: {}", done.message);
-
-    // 6. Verify DTO projection carries evidence & cleared pending blockers
-    let state_dto = done.state.expect("inline state");
-    assert_eq!(state_dto.workflows.v31_evidence.len(), 1);
-    assert_eq!(state_dto.workflows.v31_recovery_sessions[0].status, "completed");
-    assert!(rt.snapshot().v31.pending_requests.is_empty());
+    assert!(!manual_err.ok && manual_err.message.contains("MANUAL_RECOVERY_COMPLETION_FORBIDDEN"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -182,7 +237,19 @@ fn e2e_2_scope_denial_and_immediate_grant_revoke_blocks_completion() {
     assert!(deny.ok);
     assert!(rt.snapshot().v31.grants.is_empty());
 
-    // Approve -> Start recovery -> Revoke mid-flight -> Completion MUST fail!
+    // Approve -> Connect Orchestrator -> Start recovery (slow turn) -> Revoke mid-flight -> Completion MUST fail!
+    rt.set_slot_connected_for_test(SlotId::CarbonOrchestrator, "carbon-orch-rev");
+    rt.set_test_live_turn_fn(Arc::new(|_slot, _op, _prompt, _tx| {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        adapters::TurnOutcome {
+            turn_id: "t-rev".into(),
+            end_kind: adapters::TurnEndKind::Completed,
+            final_text: "Late result after revoke".into(),
+            model_observed: None, effort_observed: None, quota_snapshot: None,
+            error_detail: None, uncertain_dispatch: false, process_exited: false, reused_connection: true,
+        }
+    }));
+
     let gr = ctrl.execute_mobile_command(
         "iphone-13",
         "e2e2-approve",
@@ -202,6 +269,7 @@ fn e2e_2_scope_denial_and_immediate_grant_revoke_blocks_completion() {
             "orchestrator_agent": "Carbon Orchestrator", "required_op": "gui_control"
         }),
     );
+    assert!(rs.ok, "start failed: {}", rs.message);
     let rs_id = rs.data.unwrap()["recovery_session_id"].as_str().unwrap().to_string();
 
     let rev = ctrl.execute_mobile_command(
@@ -212,18 +280,20 @@ fn e2e_2_scope_denial_and_immediate_grant_revoke_blocks_completion() {
     );
     assert!(rev.ok);
 
-    let comp = ctrl.execute_mobile_command(
-        "iphone-13",
-        "e2e2-complete-fail",
-        "v31_complete_orchestrator_recovery",
-        &json!({
-            "recovery_session_id": rs_id, "summary": "Should fail",
-            "source_digests": {"f.txt": sha256_bytes(b"x")}
-        }),
-    );
-    assert!(!comp.ok && comp.message.contains("GRANT_REVOKED"));
+    let comp_err = rt.v31_complete_orchestrator_recovery(
+        &rs_id, "Should fail", BTreeMap::from([("real.txt".into(), sha256_bytes(b"real"))]), "Carbon"
+    ).expect_err("revoked grant must block completion");
+    assert!(comp_err.contains("GRANT_REVOKED"));
 
-    // Verify DTO shows revoked badge
+    // Anti-fabrication: hashing recovery_session_id MUST be rejected!
+    let fab_err = rt.v31_complete_orchestrator_recovery(
+        &rs_id, "Fake hash", BTreeMap::from([("fake.md".into(), sha256_bytes(rs_id.as_bytes()))]), "Carbon"
+    ).expect_err("fabricated digest must be rejected");
+    assert!(fab_err.contains("FABRICATED_EVIDENCE_REJECTED"));
+
+    // Wait for slow turn to settle -> MUST stay revoked, zero evidence recorded!
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    assert!(rt.snapshot().v31.evidence_ledger.is_empty());
     assert_eq!(rev.state.unwrap().workflows.v31_grants[0].status, "revoked");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -402,6 +472,18 @@ fn e2e_6_disconnect_lost_ack_recovery_and_commit_reconciliation() {
     seed_task(&rt, &store, &dir, tid, TaskState::InProgress, vec!["x.txt".into()], false, false);
 
     // Mid-recovery interrupt keeps lock; reconcile requires confirmed_stopped=true
+    rt.set_slot_connected_for_test(SlotId::NeonOrchestrator, "neon-orch-lost");
+    rt.set_test_live_turn_fn(Arc::new(|_s, _op, _p, _tx| {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        adapters::TurnOutcome {
+            turn_id: "t-lost".into(),
+            end_kind: adapters::TurnEndKind::Interrupted,
+            final_text: String::new(),
+            model_observed: None, effort_observed: None, quota_snapshot: None,
+            error_detail: Some("Mất kết nối giữa chừng".into()),
+            uncertain_dispatch: true, process_exited: false, reused_connection: true,
+        }
+    }));
     let _ = rt.v31_decide_grant(
         tid, "", "step-active", "Neon Orchestrator",
         crate::orchestration::v31_hardening::GrantKind::OrchestratorTempRescue,
@@ -507,6 +589,97 @@ fn e2e_8_projection_latency_and_v10_schema_integrity() {
     }
     let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
     assert!(avg_ms < 100.0, "Expected fast local-view projection, got {:.2}ms avg", avg_ms);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_9_rc3_orchestrator_channels_isolation_and_readonly() {
+    let (dir, _db, store, rt, ctrl) = setup_e2e("rc3_channels");
+    let slots = store.load_slots().unwrap();
+    assert_eq!(slots.len(), 8, "SQLite must auto-seed all 8 slots including both Orchestrators");
+    let ids: Vec<&str> = slots.iter().map(|s| s.slot_id.as_str()).collect();
+    assert!(ids.contains(&"neon_orchestrator"));
+    assert!(ids.contains(&"carbon_orchestrator"));
+
+    // Both Orchestrator channels are STRICTLY read-only for user input on PC & Mobile
+    for ch in ["neon_orchestrator", "carbon_orchestrator"] {
+        let err = rt.v31_send_general_chat(ch, "exchange", "Test".into(), None, &dir.to_string_lossy())
+            .expect_err("Orchestrator channel must be read-only");
+        assert!(err.contains("READ_ONLY_CHANNEL"), "got: {}", err);
+
+        let mob = ctrl.execute_mobile_command(
+            "iphone-13", &format!("ro-{}", ch), "send_message",
+            &json!({"slot_id": ch, "text": "Try write"})
+        );
+        assert!(!mob.ok && mob.message.contains("READ_ONLY_CHANNEL"), "mobile ro failed for {}: {}", ch, mob.message);
+    }
+
+    // Model policy isolation: normal slots still block Orchestrator models; Orchestrators allow ONLY theirs
+    assert!(!SlotId::Neon.allows_model("gemini-pro-orchestrator-neon"));
+    assert!(!SlotId::Carbon.allows_model("gemini-pro-orchestrator"));
+    assert!(SlotId::NeonOrchestrator.allows_model("gemini-pro-orchestrator-neon"));
+    assert!(!SlotId::NeonOrchestrator.allows_model("gemini-4-neon"));
+    assert!(SlotId::CarbonOrchestrator.allows_model("gemini-pro-orchestrator"));
+    assert!(!SlotId::CarbonOrchestrator.allows_model("gemini-4-carbon"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_10_rc3_orchestrator_failed_turn_never_marks_completed() {
+    let (dir, _db, store, rt, ctrl) = setup_e2e("rc3_fail");
+    let tid = "TASK-RC3-FAIL";
+    seed_task(&rt, &store, &dir, tid, TaskState::InProgress, vec!["x.ts".into()], false, false);
+
+    let gr = ctrl.execute_mobile_command(
+        "iphone-13", "rc3f-grant", "v31_grant_decision",
+        &json!({
+            "workflow_id": tid, "step_id": "step-active", "grantee_agent": "Neon Orchestrator",
+            "decision": "approve", "ttl_minutes": 15, "allowed_operations": ["gui_control"]
+        }),
+    );
+    assert!(gr.ok);
+
+    rt.set_slot_connected_for_test(SlotId::NeonOrchestrator, "neon-orch-fail-sess");
+    rt.set_test_live_turn_fn(Arc::new(|slot, _op, _prompt, _tx| {
+        assert_eq!(slot, SlotId::NeonOrchestrator);
+        adapters::TurnOutcome {
+            turn_id: "t-fail".into(),
+            end_kind: adapters::TurnEndKind::Failed,
+            final_text: String::new(),
+            model_observed: None, effort_observed: None, quota_snapshot: None,
+            error_detail: Some("Build thất bại: exit code 1".into()),
+            uncertain_dispatch: false, process_exited: false, reused_connection: true,
+        }
+    }));
+
+    let rs = ctrl.execute_mobile_command(
+        "iphone-13", "rc3f-start", "v31_start_orchestrator_recovery",
+        &json!({
+            "workflow_id": tid, "step_id": "step-active",
+            "orchestrator_agent": "Neon Orchestrator", "required_op": "gui_control"
+        }),
+    );
+    assert!(rs.ok);
+    let rs_id = rs.data.unwrap()["recovery_session_id"].as_str().unwrap().to_string();
+
+    let mut failed = false;
+    for _ in 0..50 {
+        if rt.snapshot().v31.recovery_sessions.iter().any(|r| r.recovery_session_id == rs_id && r.status == "failed") {
+            failed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    assert!(failed, "Failed Orchestrator turn MUST mark recovery session 'failed', never 'completed'");
+    assert!(rt.snapshot().v31.evidence_ledger.is_empty(), "No fake evidence on failed recovery");
+    assert_eq!(
+        rt.snapshot().v31.business_status.get(tid).copied(),
+        Some(crate::orchestration::v31_hardening::BusinessStatus::WaitingAction)
+    );
+    assert!(rt.snapshot().slot(SlotId::Neon).messages.is_empty(), "Normal Neon history MUST stay untouched");
+    assert!(rt.snapshot().slot(SlotId::NeonOrchestrator).messages.len() >= 2);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

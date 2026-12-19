@@ -4,11 +4,13 @@
 //! directly into live `RuntimeManager` execution paths shared identically by Windows Slint UI
 //! and Mobile SwiftUI (`mobile_sync`).
 
-use super::{RuntimeManager, RuntimeSnapshot};
+use super::{LiveMessage, RuntimeManager, RuntimeSnapshot, SlotHandle, SlotId};
+use crate::adapters::agy::NativeTurnPermissionPolicy;
+use crate::adapters::{SlotConnectionState, SlotOperationState, TurnEndKind, TurnEvent, TurnOutcome};
 use crate::orchestration::v31_hardening::{
     authorize_transition, check_agent_write_sod, check_grant_usable, classify_auto_mode_step,
     evaluate_evidence_validity, evaluate_step_recheck, evaluate_substantive_progress,
-    is_writable_chat_channel, norm_agent_id, suggested_mode_switch_for_text,
+    is_writable_chat_channel, suggested_mode_switch_for_text,
     validate_plan_patch_origin, verify_independent_verifier, AcceptanceHistoryRecord,
     AttemptMetrics, AutoModeOutcome, BlockerCategory, BusinessStatus, CodePreservationStatus,
     EvidenceLedgerRecord, EvidenceValidity, GeneralChatMode, GrantAuditEntry, GrantCheckContext,
@@ -16,18 +18,21 @@ use crate::orchestration::v31_hardening::{
     PlanVersionRecord, ResumeCheckpoint, TransitionAuthContext, WorkflowStageRecord,
     WorkspaceLockTable, WriteFileCategory,
 };
+use crate::orchestration::workspace::sha256_bytes;
 use crate::orchestration::TaskState;
 use crate::runtime::commit_luna::{
     approve_commit_candidate, create_commit_candidate, execute_local_commit, git_staged_paths,
     parse_git_diff_hunks, reconcile_commit_after_disconnect, CommitApproval, CommitCandidate,
     CommitExecutionResult, CreateCandidateInput, DiffHunk,
 };
-use crate::storage::StateStore;
+use crate::storage::{PersistedMessageRecord, StateStore};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 #[cfg(windows)]
@@ -36,20 +41,59 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V31PermissionRequest {
+    pub request_id: String,
+    pub workflow_id: String,
+    pub stage_id: String,
+    pub step_id: String,
+    pub orchestrator_slot_id: String, // "neon_orchestrator" | "carbon_orchestrator"
+    pub orchestrator_agent: String,   // "Neon Orchestrator" | "Carbon Orchestrator"
+    pub required_op: String,
+    pub file_scope: Vec<String>,
+    pub command_spec: String,
+    pub gui_required: bool,
+    pub ttl_minutes: i64,
+    pub reason: String,
+    pub status: String, // "pending" | "approved" | "denied"
+    pub grant_id: String,
+    pub created_at_ms: i64,
+    pub decided_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct V31RecoverySession {
     pub recovery_session_id: String,
     pub workflow_id: String,
     pub stage_id: String,
     pub step_id: String,
+    #[serde(default)]
+    pub slot_id: String, // "neon_orchestrator" | "carbon_orchestrator"
     pub orchestrator_agent: String,
     pub required_op: String,
     pub reason: String,
     pub grant_id: String,
-    pub status: String, // "running" | "completed" | "interrupted" | "revoked"
+    #[serde(default)]
+    pub native_session_id: String,
+    #[serde(default)]
+    pub native_turn_id: String,
+    #[serde(default)]
+    pub progress_summary: String,
+    #[serde(default)]
+    pub artifact_paths: Vec<String>,
+    pub status: String, // "running" | "completed" | "failed" | "interrupted" | "revoked"
     pub returned_summary: String,
     pub returned_evidence_id: String,
     pub started_at_ms: i64,
     pub finished_at_ms: Option<i64>,
+}
+
+pub fn resolve_orchestrator_slot(agent_or_id: &str) -> SlotId {
+    let low = agent_or_id.trim().to_ascii_lowercase();
+    if low.contains("neon") {
+        SlotId::NeonOrchestrator
+    } else {
+        SlotId::CarbonOrchestrator
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,7 +138,9 @@ pub struct V31RuntimeState {
     pub plan_versions: HashMap<String, Vec<PlanVersionRecord>>,
     pub acceptance_history: HashMap<String, Vec<AcceptanceHistoryRecord>>,
     pub grants: Vec<GrantRecord>,
+    pub permission_requests: Vec<V31PermissionRequest>,
     pub recovery_sessions: Vec<V31RecoverySession>,
+    pub commit_approvals: HashMap<String, CommitApproval>,
     pub evidence_ledger: Vec<EvidenceLedgerRecord>,
     pub explicitly_invalidated_evidence: BTreeSet<String>,
     pub open_defects: Vec<V31OpenDefectItem>,
@@ -140,6 +186,9 @@ impl V31RuntimeState {
                 g.refresh_expiry(now_ms);
             }
             s.grants = grants;
+        }
+        if let Ok(reqs) = store.v31_list_all_permission_requests() {
+            s.permission_requests = reqs;
         }
         if let Ok(evs) = store.v31_list_all_evidence() {
             s.evidence_ledger = evs;
@@ -360,6 +409,125 @@ fn hunk_matches_task_targets(hunk_path: &str, target_paths: &[String]) -> bool {
                 || hp.to_lowercase().ends_with(&format!("/{}", nt.to_lowercase()))
                 || hp.to_lowercase().starts_with(&format!("{}/", nt.trim_end_matches('/').to_lowercase())))
     })
+}
+
+fn sha256_real_file(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Không đọc được metadata tệp '{}': {}", path.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!("Đường dẫn '{}' không phải tệp thường.", path.display()));
+    }
+    if meta.len() > 64 * 1024 * 1024 {
+        return Err(format!("Tệp '{}' vượt giới hạn 64 MiB.", path.display()));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("Không đọc được tệp '{}': {}", path.display(), e))?;
+    Ok(sha256_bytes(&bytes))
+}
+
+fn default_orchestrator_for_blocker(category: BlockerCategory, detail: &str) -> SlotId {
+    let low = detail.to_ascii_lowercase();
+    if matches!(category, BlockerCategory::ToolGapGui)
+        || low.contains("gui")
+        || low.contains("screenshot")
+        || low.contains("wav")
+        || low.contains("kiểm chứng")
+        || low.contains("verify")
+        || low.contains("ảnh")
+    {
+        SlotId::CarbonOrchestrator
+    } else {
+        SlotId::NeonOrchestrator
+    }
+}
+
+fn record_orchestrator_channel_msg(
+    g: &mut super::RuntimeInner,
+    store: &StateStore,
+    slot_id: SlotId,
+    sender_kind: &str,
+    author: &str,
+    op_id: &str,
+    meta: &str,
+    body: &str,
+    status: &str,
+    streaming: bool,
+) -> (u64, PersistedMessageRecord) {
+    let now_ms = Utc::now().timestamp_millis();
+    let msg_id = g.next_msg_id;
+    g.next_msg_id += 1;
+    let prov = slot_id.default_provider();
+    let sid = {
+        let s = g.snapshot.slot(slot_id);
+        if !s.active_session_id.is_empty() {
+            s.active_session_id.clone()
+        } else if !s.selected_session_id.is_empty() {
+            s.selected_session_id.clone()
+        } else {
+            format!("orch-{}", slot_id.id_str())
+        }
+    };
+    let key = (prov.as_str().to_string(), sid.clone());
+    let seq = {
+        let entry = g.next_seq_by_session.entry(key).or_insert(1);
+        let cur = *entry;
+        *entry += 1;
+        cur
+    };
+    let uid = format!("orch-{}-{}", slot_id.id_str(), Uuid::new_v4().simple());
+    let lm = LiveMessage {
+        id: msg_id,
+        message_uid: uid.clone(),
+        native_turn_id: String::new(),
+        native_item_id: String::new(),
+        slot_id: slot_id.id_str().to_string(),
+        sender_kind: sender_kind.to_string(),
+        author: author.to_string(),
+        model_badge: slot_id
+            .expected_fixed_model()
+            .unwrap_or("orchestrator")
+            .to_string(),
+        meta: meta.to_string(),
+        body: body.to_string(),
+        provenance: "bridge_local".to_string(),
+        status: status.to_string(),
+        status_text: if streaming {
+            format!("{} đang thực thi phục hồi...", slot_id.display_name())
+        } else {
+            String::new()
+        },
+        streaming,
+        seq_order: seq,
+        created_at_ms: now_ms,
+    };
+    g.snapshot.slot_mut(slot_id).messages.push(lm);
+    let rec = PersistedMessageRecord {
+        provider: prov.as_str().to_string(),
+        native_session_id: sid,
+        slot_id: slot_id.id_str().to_string(),
+        message_uid: uid,
+        native_turn_id: String::new(),
+        native_item_id: String::new(),
+        operation_id: op_id.to_string(),
+        role: if sender_kind == "agent" {
+            "assistant".to_string()
+        } else if sender_kind == "error" {
+            "error".to_string()
+        } else {
+            "bridge".to_string()
+        },
+        author: author.to_string(),
+        meta: meta.to_string(),
+        content_md: body.to_string(),
+        seq_order: seq,
+        status: status.to_string(),
+        provenance: "bridge_local".to_string(),
+        created_at: chrono::DateTime::from_timestamp_millis(now_ms)
+            .unwrap_or_else(Utc::now)
+            .to_rfc3339(),
+    };
+    let _ = store.upsert_conversation_message(&rec);
+    (msg_id, rec)
 }
 
 impl RuntimeManager {
@@ -695,8 +863,136 @@ impl RuntimeManager {
         Ok(rec)
     }
 
+    /// Creates and persists a structured Flowcard permission request (never silent!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn v31_create_permission_request(
+        &self,
+        workflow_id: &str,
+        stage_id: &str,
+        step_id: &str,
+        orchestrator_agent: &str,
+        required_op: &str,
+        file_scope: Vec<String>,
+        command_spec: &str,
+        gui_required: bool,
+        ttl_minutes: i64,
+        reason: &str,
+    ) -> Result<V31PermissionRequest, String> {
+        let slot = resolve_orchestrator_slot(orchestrator_agent);
+        let now_ms = Utc::now().timestamp_millis();
+        let req = V31PermissionRequest {
+            request_id: format!("PRM-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase()),
+            workflow_id: workflow_id.to_string(),
+            stage_id: stage_id.to_string(),
+            step_id: step_id.to_string(),
+            orchestrator_slot_id: slot.id_str().to_string(),
+            orchestrator_agent: slot.display_name().to_string(),
+            required_op: required_op.to_string(),
+            file_scope,
+            command_spec: command_spec.to_string(),
+            gui_required,
+            ttl_minutes: ttl_minutes.clamp(1, 240),
+            reason: reason.trim().to_string(),
+            status: "pending".to_string(),
+            grant_id: String::new(),
+            created_at_ms: now_ms,
+            decided_at_ms: None,
+        };
+        self.store.v31_upsert_permission_request(&req)?;
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.snapshot
+                .v31
+                .permission_requests
+                .retain(|r| r.request_id != req.request_id);
+            g.snapshot.v31.permission_requests.insert(0, req.clone());
+            g.push_event(
+                "V31-PERM-REQ",
+                slot.display_name(),
+                format!(
+                    "Yêu cầu quyền {} tại {} · {} (TTL {}p): {}",
+                    req.request_id, req.workflow_id, req.step_id, req.ttl_minutes, req.reason
+                ),
+                "Pending",
+            );
+        }
+        self.emit();
+        Ok(req)
+    }
+
+    /// Approves or denies a structured Flowcard permission request atomically creating a TTL `GrantRecord`.
+    pub fn v31_decide_permission_request(
+        &self,
+        request_id: &str,
+        decision: &str,
+        ttl_override: Option<i64>,
+        actor: &str,
+    ) -> Result<(V31PermissionRequest, Option<GrantRecord>), String> {
+        let mut req = {
+            let g = self.inner.lock().unwrap();
+            g.snapshot
+                .v31
+                .permission_requests
+                .iter()
+                .find(|r| r.request_id == request_id)
+                .cloned()
+                .ok_or_else(|| format!("Không tìm thấy yêu cầu quyền '{}'.", request_id))?
+        };
+        let ttl = ttl_override.unwrap_or(req.ttl_minutes).clamp(1, 240);
+        let ops = if req.gui_required && req.required_op != "gui_control" {
+            vec![req.required_op.clone(), "gui_control".to_string()]
+        } else {
+            vec![req.required_op.clone()]
+        };
+        let grant_opt = self.v31_decide_grant(
+            &req.workflow_id,
+            &req.stage_id,
+            &req.step_id,
+            &req.orchestrator_agent,
+            GrantKind::OrchestratorTempRescue,
+            decision,
+            ttl,
+            ops,
+            req.file_scope.clone(),
+            if req.command_spec.trim().is_empty() {
+                None
+            } else {
+                Some(req.command_spec.clone())
+            },
+            "",
+            actor,
+        )?;
+        let now_ms = Utc::now().timestamp_millis();
+        req.ttl_minutes = ttl;
+        req.decided_at_ms = Some(now_ms);
+        if decision.eq_ignore_ascii_case("approve") {
+            req.status = "approved".to_string();
+            if let Some(ref gr) = grant_opt {
+                req.grant_id = gr.grant_id.clone();
+            }
+        } else {
+            req.status = "denied".to_string();
+        }
+        self.store.v31_upsert_permission_request(&req)?;
+        {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(existing) = g
+                .snapshot
+                .v31
+                .permission_requests
+                .iter_mut()
+                .find(|r| r.request_id == req.request_id)
+            {
+                *existing = req.clone();
+            }
+        }
+        self.emit();
+        Ok((req, grant_opt))
+    }
+
     /// Records a blocker (e.g. GUI tool gap / permission limit), saves a resume checkpoint,
-    /// creates a pending approval request, and NEVER burns `MAX_NO_PROGRESS_ATTEMPTS = 3` for non-code blockers.
+    /// creates a structured Flowcard permission request, and NEVER burns `MAX_NO_PROGRESS_ATTEMPTS = 3`
+    /// for non-code blockers.
     pub fn v31_raise_blocker_and_checkpoint(
         &self,
         workflow_id: &str,
@@ -707,70 +1003,111 @@ impl RuntimeManager {
         detail: &str,
     ) -> ResumeCheckpoint {
         let now_ms = Utc::now().timestamp_millis();
-        let mut g = self.inner.lock().unwrap();
-        let cp = ResumeCheckpoint {
-            workflow_id: workflow_id.to_string(),
-            stage_id: stage_id.to_string(),
-            step_id: step_id.to_string(),
-            operation_id: operation_id.to_string(),
-            attempt_no: *g.snapshot.v31.no_progress_counts.get(workflow_id).unwrap_or(&0),
-            recovery_session_id: String::new(),
-            completed_parts: vec!["pre_blocker_state".to_string()],
-            saved_at_ms: now_ms,
-        };
-        g.snapshot
-            .v31
-            .checkpoints
-            .insert(workflow_id.to_string(), cp.clone());
-        g.snapshot.v31.business_status.insert(
-            workflow_id.to_string(),
-            if category == BlockerCategory::Cancelled {
-                BusinessStatus::Cancelled
-            } else {
-                BusinessStatus::WaitingAction
-            },
-        );
-        if matches!(
-            category,
-            BlockerCategory::ToolGapGui | BlockerCategory::WaitingPermission | BlockerCategory::OutOfScope
-        ) {
-            let req_id = format!("REQ-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase());
-            let cur_att = *g.snapshot.v31.no_progress_counts.get(workflow_id).unwrap_or(&0);
-            g.snapshot.v31.pending_requests.push(V31PendingBlocker {
+        let (cp, created_perm_opt) = {
+            let mut g = self.inner.lock().unwrap();
+            let cp = ResumeCheckpoint {
                 workflow_id: workflow_id.to_string(),
+                stage_id: stage_id.to_string(),
                 step_id: step_id.to_string(),
-                blocking: true,
-                req: PendingRequestRef {
-                    request_id: req_id,
-                    request_version: 1,
-                    kind: format!("{:?}", category),
-                    recovery_session_id: String::new(),
-                    attempt_no: cur_att,
-                    is_pending: true,
-                },
-            });
-        }
-        if category.counts_as_failed_attempt() {
-            let cnt = g
-                .snapshot
+                operation_id: operation_id.to_string(),
+                attempt_no: *g.snapshot.v31.no_progress_counts.get(workflow_id).unwrap_or(&0),
+                recovery_session_id: String::new(),
+                completed_parts: vec!["pre_blocker_state".to_string()],
+                saved_at_ms: now_ms,
+            };
+            g.snapshot
                 .v31
-                .no_progress_counts
-                .entry(workflow_id.to_string())
-                .or_insert(0);
-            *cnt += 1;
+                .checkpoints
+                .insert(workflow_id.to_string(), cp.clone());
+            g.snapshot.v31.business_status.insert(
+                workflow_id.to_string(),
+                if category == BlockerCategory::Cancelled {
+                    BusinessStatus::Cancelled
+                } else {
+                    BusinessStatus::WaitingAction
+                },
+            );
+            let mut created_perm: Option<V31PermissionRequest> = None;
+            if matches!(
+                category,
+                BlockerCategory::ToolGapGui | BlockerCategory::WaitingPermission | BlockerCategory::OutOfScope
+            ) {
+                let req_id = format!("REQ-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase());
+                let cur_att = *g.snapshot.v31.no_progress_counts.get(workflow_id).unwrap_or(&0);
+                g.snapshot.v31.pending_requests.push(V31PendingBlocker {
+                    workflow_id: workflow_id.to_string(),
+                    step_id: step_id.to_string(),
+                    blocking: true,
+                    req: PendingRequestRef {
+                        request_id: req_id,
+                        request_version: 1,
+                        kind: format!("{:?}", category),
+                        recovery_session_id: String::new(),
+                        attempt_no: cur_att,
+                        is_pending: true,
+                    },
+                });
+                let target_slot = default_orchestrator_for_blocker(category, detail);
+                let file_scope = g
+                    .orchestration
+                    .task(workflow_id)
+                    .map(|t| t.target_paths.clone())
+                    .unwrap_or_default();
+                let gui_req = matches!(category, BlockerCategory::ToolGapGui)
+                    || target_slot == SlotId::CarbonOrchestrator;
+                let required_op = if gui_req {
+                    "gui_control".to_string()
+                } else {
+                    "write_source".to_string()
+                };
+                let prm = V31PermissionRequest {
+                    request_id: format!("PRM-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase()),
+                    workflow_id: workflow_id.to_string(),
+                    stage_id: stage_id.to_string(),
+                    step_id: step_id.to_string(),
+                    orchestrator_slot_id: target_slot.id_str().to_string(),
+                    orchestrator_agent: target_slot.display_name().to_string(),
+                    required_op,
+                    file_scope,
+                    command_spec: String::new(),
+                    gui_required: gui_req,
+                    ttl_minutes: 30,
+                    reason: detail.trim().to_string(),
+                    status: "pending".to_string(),
+                    grant_id: String::new(),
+                    created_at_ms: now_ms,
+                    decided_at_ms: None,
+                };
+                g.snapshot.v31.permission_requests.insert(0, prm.clone());
+                created_perm = Some(prm);
+            }
+            if category.counts_as_failed_attempt() {
+                let cnt = g
+                    .snapshot
+                    .v31
+                    .no_progress_counts
+                    .entry(workflow_id.to_string())
+                    .or_insert(0);
+                *cnt += 1;
+            }
+            g.push_event(
+                "V31-BLOCKER",
+                "Runtime",
+                format!("[{}] {} · {}: {}", category.label_vi(), workflow_id, step_id, detail),
+                category.label_vi(),
+            );
+            (cp, created_perm)
+        };
+        if let Some(ref prm) = created_perm_opt {
+            let _ = self.store.v31_upsert_permission_request(prm);
         }
-        g.push_event(
-            "V31-BLOCKER",
-            "Runtime",
-            format!("[{}] {} · {}: {}", category.label_vi(), workflow_id, step_id, detail),
-            category.label_vi(),
-        );
-        drop(g);
         self.emit();
         cp
     }
 
-    /// Starts a scoped Neon/Carbon Orchestrator recovery session verified through `check_grant_usable` & Single-Writer lock.
+    /// Starts a REAL scoped Neon/Carbon Orchestrator recovery turn verified through `check_grant_usable`,
+    /// live Orchestrator runtime availability, and Single-Writer lock.
+    /// NEVER creates a fake `"running"` record when offline or lacking grant, and NEVER fabricates evidence!
     #[allow(clippy::too_many_arguments)]
     pub fn v31_start_orchestrator_recovery(
         &self,
@@ -780,15 +1117,19 @@ impl RuntimeManager {
         orchestrator_agent: &str,
         required_op: &str,
         file_scope: &[String],
-        _command_spec: Option<&str>,
+        command_spec: Option<&str>,
         reason: &str,
     ) -> Result<V31RecoverySession, String> {
         let now_ms = Utc::now().timestamp_millis();
         let host_id = self.v31_host_id();
+        let target_slot = resolve_orchestrator_slot(orchestrator_agent);
+        let canonical_agent = target_slot.display_name().to_string();
         let rs_id = format!("REC-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase());
+        let cmd_str = command_spec.unwrap_or("").trim().to_string();
 
-        // Enforce 9-dimension TTL grant check & Single-Writer lock atomically.
-        let rec = {
+        // Step 1: Check grant validity BEFORE lock/dispatch. If missing/expired, persist a structured
+        // permission request directly at the exact Flowcard!
+        let (ws_root, grant_check) = {
             let mut g = self.inner.lock().unwrap();
             let ws_root = g
                 .orchestration
@@ -802,7 +1143,6 @@ impl RuntimeManager {
                         .map(|p| p.workspace_path.clone())
                 })
                 .unwrap_or_default();
-
             for gr in &mut g.snapshot.v31.grants {
                 gr.refresh_expiry(now_ms);
             }
@@ -813,30 +1153,79 @@ impl RuntimeManager {
                 stage_id,
                 step_id,
                 recovery_session_id: "",
-                agent: orchestrator_agent,
+                agent: &canonical_agent,
                 operation: required_op,
                 paths: file_scope,
             };
-            let matched = g
-                .snapshot
-                .v31
-                .grants
-                .iter_mut()
-                .find_map(|gr| {
-                    if check_grant_usable(gr, now_ms, &ctx).is_ok() {
-                        Some(gr.clone())
+            let matched = g.snapshot.v31.grants.iter_mut().find_map(|gr| {
+                if check_grant_usable(gr, now_ms, &ctx).is_ok() {
+                    Some(gr.clone())
+                } else {
+                    None
+                }
+            });
+            (ws_root, matched)
+        };
+        let matched = match grant_check {
+            Some(gr) => gr,
+            None => {
+                let _ = self.v31_create_permission_request(
+                    workflow_id,
+                    stage_id,
+                    step_id,
+                    &canonical_agent,
+                    required_op,
+                    file_scope.to_vec(),
+                    &cmd_str,
+                    required_op == "gui_control" || target_slot == SlotId::CarbonOrchestrator,
+                    30,
+                    if reason.trim().is_empty() {
+                        "Cần cấp quyền TTL trước khi giao nhiệm vụ cho Orchestrator."
                     } else {
-                        None
-                    }
-                })
-                .ok_or_else(|| {
-                    "MISSING_OR_EXPIRED_GRANT: Cần cấp quyền hợp lệ (còn hạn TTL, chưa thu hồi) trước khi chạy Orchestrator phục hồi."
-                        .to_string()
-                })?;
+                        reason
+                    },
+                );
+                return Err(format!(
+                    "MISSING_OR_EXPIRED_GRANT: Đã tạo yêu cầu cấp quyền cho {} tại Flowcard {}. Hãy duyệt quyền (TTL) rồi chạy lại.",
+                    canonical_agent, step_id
+                ));
+            }
+        };
 
-            // Check SoD if Carbon Orchestrator requests ProductSource writes
-            let norm_orch = norm_agent_id(orchestrator_agent);
-            if norm_orch == "carbon_orch" && required_op == "write_source" {
+        // Step 2: Enforce target Orchestrator runtime online/available BEFORE creating any `"running"` record!
+        let runtime_online = {
+            let g = self.inner.lock().unwrap();
+            let slot_conn = g.snapshot.slot(target_slot).connection_state;
+            #[cfg(test)]
+            let has_test_fn = self.test_live_turn_fn.lock().unwrap().is_some();
+            #[cfg(not(test))]
+            let has_test_fn = false;
+            slot_conn == SlotConnectionState::Connected || has_test_fn
+        };
+        if !runtime_online {
+            let mut g = self.inner.lock().unwrap();
+            g.push_event(
+                "V31-ORCH-OFFLINE",
+                &canonical_agent,
+                format!(
+                    "Chưa thể giao {} cho {} vì runtime Antigravity đang ngoại tuyến.",
+                    workflow_id, canonical_agent
+                ),
+                "Offline",
+            );
+            drop(g);
+            self.emit();
+            return Err(format!(
+                "ORCHESTRATOR_OFFLINE: {} chưa kết nối runtime Antigravity. Vui lòng kết nối tại trang Đặc vụ rồi thử lại.",
+                canonical_agent
+            ));
+        }
+
+        // Step 3: Enforce SoD, acquire Single-Writer lock, create recovery record, and post dispatch prompt
+        // directly into the Orchestrator's OWN dedicated read-only conversation channel!
+        let (rec, asst_msg_id, asst_uid, asst_seq, asst_created_ms, native_sid, lang_vi) = {
+            let mut g = self.inner.lock().unwrap();
+            if target_slot == SlotId::CarbonOrchestrator && required_op == "write_source" {
                 let authors = g
                     .snapshot
                     .v31
@@ -844,7 +1233,7 @@ impl RuntimeManager {
                     .entry(workflow_id.to_string())
                     .or_default();
                 let _ = check_agent_write_sod(
-                    orchestrator_agent,
+                    &canonical_agent,
                     WriteFileCategory::ProductSource,
                     true,
                     authors,
@@ -852,7 +1241,6 @@ impl RuntimeManager {
                 .map_err(|e| e.to_string())?;
             }
 
-            // Acquire workspace Single-Writer lock if write/GUI operation
             let _ = g
                 .snapshot
                 .v31
@@ -861,7 +1249,7 @@ impl RuntimeManager {
                     workspace_root: ws_root.clone(),
                     workflow_id: workflow_id.to_string(),
                     step_id: step_id.to_string(),
-                    agent: orchestrator_agent.to_string(),
+                    agent: canonical_agent.clone(),
                     operation_id: rs_id.clone(),
                     lock_kind: required_op.to_string(),
                     paths: file_scope.to_vec(),
@@ -870,6 +1258,16 @@ impl RuntimeManager {
                 })
                 .map_err(|e| format!("{}: Workspace đang bị phiên khác giữ khóa ghi.", e))?;
 
+            let native_sid = {
+                let s = g.snapshot.slot(target_slot);
+                if !s.active_session_id.is_empty() {
+                    s.active_session_id.clone()
+                } else if !s.selected_session_id.is_empty() {
+                    s.selected_session_id.clone()
+                } else {
+                    format!("orch-{}", target_slot.id_str())
+                }
+            };
             let cp = g
                 .snapshot
                 .v31
@@ -887,15 +1285,63 @@ impl RuntimeManager {
                 });
             cp.recovery_session_id = rs_id.clone();
 
+            let scope_txt = if file_scope.is_empty() {
+                "(theo ngữ cảnh bước)".to_string()
+            } else {
+                file_scope.join(", ")
+            };
+            let meta_tag = format!("WF={} | STEP={} | REC={}", workflow_id, step_id, rs_id);
+            let dispatch_prompt = format!(
+                "[Giao nhiệm vụ phục hồi {}]\n- Workflow: {}\n- Giai đoạn: {}\n- Bước: {}\n- Quyền TTL: {} (op: {})\n- Phạm vi tệp: {}\n- Lệnh: {}\n- Lý do: {}\n\nYêu cầu: Thực hiện đúng phạm vi được cấp phép, trả về tóm tắt kết quả và đường dẫn hiện vật kiểm chứng thực tế.",
+                rs_id,
+                workflow_id,
+                stage_id,
+                step_id,
+                matched.grant_id,
+                required_op,
+                scope_txt,
+                if cmd_str.is_empty() { "không chỉ định" } else { &cmd_str },
+                reason.trim(),
+            );
+            record_orchestrator_channel_msg(
+                &mut g,
+                &self.store,
+                target_slot,
+                "bridge",
+                "Bridge V2 · Điều phối",
+                &rs_id,
+                &meta_tag,
+                &dispatch_prompt,
+                "completed",
+                false,
+            );
+            let (asst_msg_id, asst_rec) = record_orchestrator_channel_msg(
+                &mut g,
+                &self.store,
+                target_slot,
+                "agent",
+                &canonical_agent,
+                &rs_id,
+                &meta_tag,
+                "",
+                "streaming",
+                true,
+            );
+
             let rs = V31RecoverySession {
                 recovery_session_id: rs_id.clone(),
                 workflow_id: workflow_id.to_string(),
                 stage_id: stage_id.to_string(),
                 step_id: step_id.to_string(),
-                orchestrator_agent: orchestrator_agent.to_string(),
+                slot_id: target_slot.id_str().to_string(),
+                orchestrator_agent: canonical_agent.clone(),
                 required_op: required_op.to_string(),
                 reason: reason.to_string(),
-                grant_id: matched.grant_id,
+                grant_id: matched.grant_id.clone(),
+                native_session_id: native_sid.clone(),
+                native_turn_id: String::new(),
+                progress_summary: format!("Đang giao nhiệm vụ tới runtime {}...", canonical_agent),
+                artifact_paths: Vec::new(),
                 status: "running".into(),
                 returned_summary: String::new(),
                 returned_evidence_id: String::new(),
@@ -903,24 +1349,395 @@ impl RuntimeManager {
                 finished_at_ms: None,
             };
             g.snapshot.v31.recovery_sessions.insert(0, rs.clone());
+            {
+                let sv = g.snapshot.slot_mut(target_slot);
+                sv.operation_state = SlotOperationState::Sending;
+                sv.last_operation_id = rs_id.clone();
+                sv.current_assignment = format!("Phục hồi {} · {}", workflow_id, step_id);
+                sv.active_recovery_session_id = rs_id.clone();
+                sv.active_recovery_workflow_id = workflow_id.to_string();
+                sv.active_recovery_step_id = step_id.to_string();
+            }
             g.snapshot
                 .v31
                 .business_status
                 .insert(workflow_id.to_string(), BusinessStatus::Running);
             g.push_event(
-                "V31-ORCH-START",
-                orchestrator_agent,
-                format!("Bắt đầu phiên phục hồi {} cho {} · {}.", rs_id, workflow_id, step_id),
+                "V31-ORCH-DISPATCH",
+                &canonical_agent,
+                format!("Đã giao phiên phục hồi {} tới runtime {} ({} · {}).", rs_id, canonical_agent, workflow_id, step_id),
                 "Running",
             );
-            rs
+            let lang_vi = g
+                .snapshot
+                .app_settings
+                .language
+                .trim()
+                .eq_ignore_ascii_case("vi");
+            (rs, asst_msg_id, asst_rec.message_uid, asst_rec.seq_order, now_ms, native_sid, lang_vi)
         };
         self.emit();
+
+        // Step 4: Spawn REAL Orchestrator turn asynchronously and auto-finalize ONLY on real turn end!
+        let inner = Arc::clone(&self.inner);
+        let store = self.store.clone();
+        let on_update = Arc::clone(&self.on_update);
+        let handle_slot = Arc::clone(self.handles.get(&target_slot).expect("orchestrator slot handle"));
+        #[cfg(test)]
+        let test_turn_fn = self.test_live_turn_fn.lock().unwrap().clone();
+        let rs_id_bg = rec.recovery_session_id.clone();
+        let wf_id_bg = workflow_id.to_string();
+        let step_id_bg = step_id.to_string();
+        let ws_bg = ws_root.clone();
+        let scope_bg = file_scope.to_vec();
+        let req_op_bg = required_op.to_string();
+        let reason_bg = reason.to_string();
+        let cmd_bg = cmd_str.clone();
+        let stage_id_bg = rec.stage_id.clone();
+        let agent_bg = canonical_agent.clone();
+
+        self.tokio_rt.spawn(async move {
+            let prompt_for_runtime = format!(
+                "Bạn là {} thực hiện phiên phục hồi {} cho Workflow {} / Bước {}.\nQuyền: {} (op: {})\nPhạm vi tệp: {:?}\nLệnh: {}\nLý do chặn: {}\nHãy thực thi nhiệm vụ trong phạm vi được cấp quyền và trả về báo cáo kết quả ngắn gọn bằng tiếng Việt.",
+                agent_bg, rs_id_bg, wf_id_bg, step_id_bg, matched.grant_id, req_op_bg, scope_bg, cmd_bg, reason_bg
+            );
+            let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(64);
+            let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let inner_ev = Arc::clone(&inner);
+            let on_ev = Arc::clone(&on_update);
+            let rs_ev = rs_id_bg.clone();
+            let pump = tokio::spawn(async move {
+                while let Some(ev) = ev_rx.recv().await {
+                    let snap_opt = {
+                        let mut g = inner_ev.lock().unwrap();
+                        let mut rs_turn_update: Option<String> = None;
+                        let mut rs_progress_update: Option<String> = None;
+                        {
+                            let s = g.snapshot.slot_mut(target_slot);
+                            if let Some(m) = s.messages.iter_mut().find(|m| m.id == asst_msg_id) {
+                                match ev {
+                                    TurnEvent::TurnStarted { turn_id } => {
+                                        m.native_turn_id = turn_id.clone();
+                                        rs_turn_update = Some(turn_id);
+                                        rs_progress_update = Some(format!("{} đã nhận lượt thực thi...", agent_bg));
+                                    }
+                                    TurnEvent::TextDelta { text } => {
+                                        m.body.push_str(&text);
+                                        m.status_text.clear();
+                                        rs_progress_update = Some(m.body.chars().take(120).collect());
+                                    }
+                                    TurnEvent::ToolActivity { summary } => {
+                                        m.status_text = summary.clone();
+                                        rs_progress_update = Some(summary);
+                                    }
+                                    TurnEvent::ApprovalDeclinedSafely { detail, .. } => {
+                                        m.status_text = detail.clone();
+                                        rs_progress_update = Some(detail);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if rs_turn_update.is_some() || rs_progress_update.is_some() {
+                            if let Some(rs) = g.snapshot.v31.recovery_sessions.iter_mut().find(|r| r.recovery_session_id == rs_ev) {
+                                if let Some(tid) = rs_turn_update {
+                                    rs.native_turn_id = tid;
+                                }
+                                if let Some(ps) = rs_progress_update {
+                                    rs.progress_summary = ps;
+                                }
+                            }
+                        }
+                        Some(g.snapshot.clone())
+                    };
+                    if let Some(sn) = snap_opt {
+                        (on_ev)(sn);
+                    }
+                }
+            });
+
+            let outcome = {
+                #[cfg(test)]
+                if let Some(tf) = test_turn_fn {
+                    tf(target_slot, &prompt_for_runtime, &ws_bg, ev_tx)
+                } else {
+                    let mut guard = handle_slot.lock().await;
+                    match guard.as_mut() {
+                        Some(SlotHandle::Agy(conn)) => {
+                            let policy = if req_op_bg == "write_source" && !scope_bg.is_empty() {
+                                NativeTurnPermissionPolicy::authorized_scoped_write(
+                                    &ws_bg,
+                                    scope_bg.clone(),
+                                    "OrchestratorRecovery",
+                                    lang_vi,
+                                )
+                            } else {
+                                NativeTurnPermissionPolicy::read_only_in_workspace(
+                                    &ws_bg,
+                                    "OrchestratorRecovery",
+                                    lang_vi,
+                                )
+                            };
+                            conn.send_message(&prompt_for_runtime, None, &policy, None, ev_tx, cancel_rx).await
+                        }
+                        _ => {
+                            drop(ev_tx);
+                            TurnOutcome {
+                                turn_id: String::new(),
+                                end_kind: TurnEndKind::Failed,
+                                final_text: String::new(),
+                                model_observed: None,
+                                effort_observed: None,
+                                quota_snapshot: None,
+                                error_detail: Some(format!("{} runtime handle không còn kết nối.", target_slot.display_name())),
+                                uncertain_dispatch: false,
+                                process_exited: true,
+                                reused_connection: false,
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    let mut guard = handle_slot.lock().await;
+                    match guard.as_mut() {
+                        Some(SlotHandle::Agy(conn)) => {
+                            let policy = if req_op_bg == "write_source" && !scope_bg.is_empty() {
+                                NativeTurnPermissionPolicy::authorized_scoped_write(
+                                    &ws_bg,
+                                    scope_bg.clone(),
+                                    "OrchestratorRecovery",
+                                    lang_vi,
+                                )
+                            } else {
+                                NativeTurnPermissionPolicy::read_only_in_workspace(
+                                    &ws_bg,
+                                    "OrchestratorRecovery",
+                                    lang_vi,
+                                )
+                            };
+                            conn.send_message(&prompt_for_runtime, None, &policy, None, ev_tx, cancel_rx).await
+                        }
+                        _ => {
+                            drop(ev_tx);
+                            TurnOutcome {
+                                turn_id: String::new(),
+                                end_kind: TurnEndKind::Failed,
+                                final_text: String::new(),
+                                model_observed: None,
+                                effort_observed: None,
+                                quota_snapshot: None,
+                                error_detail: Some(format!("{} runtime handle không còn kết nối.", target_slot.display_name())),
+                                uncertain_dispatch: false,
+                                process_exited: true,
+                                reused_connection: false,
+                            }
+                        }
+                    }
+                }
+            };
+            let _ = pump.await;
+
+            // Update dedicated Orchestrator channel message with real final result
+            let final_text = if !outcome.final_text.trim().is_empty() {
+                outcome.final_text.trim().to_string()
+            } else {
+                outcome.error_detail.clone().unwrap_or_default()
+            };
+            let status_key = match outcome.end_kind {
+                TurnEndKind::Completed => "completed",
+                TurnEndKind::Cancelled => "cancelled",
+                TurnEndKind::Interrupted => "interrupted",
+                _ => "failed",
+            };
+            let meta_tag = format!("WF={} | STEP={} | REC={}", wf_id_bg, step_id_bg, rs_id_bg);
+            {
+                let mut g = inner.lock().unwrap();
+                let s = g.snapshot.slot_mut(target_slot);
+                s.operation_state = SlotOperationState::Idle;
+                if outcome.process_exited {
+                    s.active_session_id.clear();
+                    s.connection_state = SlotConnectionState::ConnectionFailed;
+                }
+                if let Some(m) = s.messages.iter_mut().find(|m| m.id == asst_msg_id) {
+                    m.streaming = false;
+                    m.status_text.clear();
+                    m.status = status_key.to_string();
+                    m.native_turn_id = outcome.turn_id.clone();
+                    if !final_text.is_empty() {
+                        m.body = final_text.clone();
+                    }
+                    if outcome.end_kind != TurnEndKind::Completed {
+                        m.sender_kind = "error".to_string();
+                    }
+                }
+            }
+            let _ = store.upsert_conversation_message(&PersistedMessageRecord {
+                provider: target_slot.default_provider().as_str().to_string(),
+                native_session_id: native_sid,
+                slot_id: target_slot.id_str().to_string(),
+                message_uid: asst_uid,
+                native_turn_id: outcome.turn_id.clone(),
+                native_item_id: String::new(),
+                operation_id: rs_id_bg.clone(),
+                role: if outcome.end_kind == TurnEndKind::Completed { "assistant".into() } else { "error".into() },
+                author: target_slot.display_name().to_string(),
+                meta: meta_tag,
+                content_md: final_text.clone(),
+                seq_order: asst_seq,
+                status: status_key.to_string(),
+                provenance: "bridge_local".to_string(),
+                created_at: chrono::DateTime::from_timestamp_millis(asst_created_ms)
+                    .unwrap_or_else(Utc::now)
+                    .to_rfc3339(),
+            });
+
+            // Auto-finalize ONLY from real turn outcome (NEVER fake completion on error/cancel/disconnect!)
+            let fin_now = Utc::now().timestamp_millis();
+            if outcome.end_kind == TurnEndKind::Completed && !final_text.trim().is_empty() {
+                // Write real execution transcript artifact inside `<workspace>/.bridge/recovery/<rs_id>.md`
+                let rec_dir = Path::new(&ws_bg).join(".bridge").join("recovery");
+                let _ = std::fs::create_dir_all(&rec_dir);
+                let transcript_path = rec_dir.join(format!("{}.md", rs_id_bg));
+                let transcript_body = format!(
+                    "# Báo cáo phục hồi {}\n- Agent: {}\n- Workflow: {} · Bước: {}\n- Native Turn: {}\n- Hoàn tất lúc: {}\n\n{}\n",
+                    rs_id_bg,
+                    target_slot.display_name(),
+                    wf_id_bg,
+                    step_id_bg,
+                    outcome.turn_id,
+                    chrono::DateTime::from_timestamp_millis(fin_now).unwrap_or_else(Utc::now).to_rfc3339(),
+                    final_text
+                );
+                let mut digests = BTreeMap::new();
+                let mut artifacts = Vec::new();
+                let mut content_ref = String::new();
+                if std::fs::write(&transcript_path, transcript_body.as_bytes()).is_ok() {
+                    if let Ok(d) = sha256_real_file(&transcript_path) {
+                        let pstr = transcript_path.to_string_lossy().to_string();
+                        digests.insert(pstr.clone(), d);
+                        artifacts.push(pstr.clone());
+                        content_ref = pstr;
+                    }
+                }
+                for rel in &scope_bg {
+                    let candidate = Path::new(&ws_bg).join(rel);
+                    if candidate.is_file() {
+                        if let Ok(d) = sha256_real_file(&candidate) {
+                            let pstr = candidate.to_string_lossy().to_string();
+                            digests.insert(pstr.clone(), d);
+                            artifacts.push(pstr);
+                        }
+                    }
+                }
+                let ev_id = format!("EV-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase());
+                let fabricated_id_hash = sha256_bytes(rs_id_bg.as_bytes());
+                let grant_still_ok = {
+                    let mut g = inner.lock().unwrap();
+                    let rs_status = g.snapshot.v31.recovery_sessions.iter()
+                        .find(|r| r.recovery_session_id == rs_id_bg)
+                        .map(|r| r.status.clone())
+                        .unwrap_or_default();
+                    let gr_ok = g.snapshot.v31.grants.iter_mut().any(|gr| {
+                        gr.refresh_expiry(fin_now);
+                        gr.grant_id == matched.grant_id && gr.status == GrantStatus::Active
+                    });
+                    rs_status == "running" && gr_ok
+                };
+                if grant_still_ok && !digests.is_empty() && !digests.values().any(|d| d == &fabricated_id_hash) {
+                    let plan_ver = { inner.lock().unwrap().snapshot.v31.current_plan_version(&wf_id_bg) };
+                    let summary_short: String = final_text.chars().take(180).collect();
+                    let ev = EvidenceLedgerRecord {
+                        evidence_id: ev_id.clone(),
+                        workflow_id: wf_id_bg.clone(),
+                        stage_id: stage_id_bg.clone(),
+                        step_id: step_id_bg.clone(),
+                        attempt_no: 1,
+                        operation_id: rs_id_bg.clone(),
+                        agent: target_slot.display_name().to_string(),
+                        plan_version: plan_ver,
+                        kind: "orchestrator_recovery".into(),
+                        title: summary_short.clone(),
+                        source_digests: digests.clone(),
+                        content_ref,
+                        created_at_ms: fin_now,
+                    };
+                    if store.v31_append_evidence(&ev).is_ok() {
+                        let mut g = inner.lock().unwrap();
+                        g.snapshot.v31.evidence_ledger.push(ev);
+                        if let Some(rs) = g.snapshot.v31.recovery_sessions.iter_mut().find(|r| r.recovery_session_id == rs_id_bg) {
+                            rs.status = "completed".into();
+                            rs.finished_at_ms = Some(fin_now);
+                            rs.returned_summary = summary_short;
+                            rs.returned_evidence_id = ev_id.clone();
+                            rs.progress_summary = format!("Đã trả bằng chứng thực tế ({} tệp SHA-256).", artifacts.len());
+                            rs.artifact_paths = artifacts;
+                        }
+                        let _ = g.snapshot.v31.locks.release(&ws_bg, &rs_id_bg);
+                        g.snapshot.v31.pending_requests.retain(|p| !(p.workflow_id == wf_id_bg && p.step_id == step_id_bg));
+                        g.snapshot.v31.business_status.insert(wf_id_bg.clone(), BusinessStatus::Running);
+                        g.push_event(
+                            "V31-ORCH-DONE",
+                            target_slot.display_name(),
+                            format!("Phiên phục hồi {} hoàn tất với bằng chứng thực tế {} — tiếp tục {}.", rs_id_bg, ev_id, step_id_bg),
+                            "Completed",
+                        );
+                    }
+                } else {
+                    let mut g = inner.lock().unwrap();
+                    if let Some(rs) = g.snapshot.v31.recovery_sessions.iter_mut().find(|r| r.recovery_session_id == rs_id_bg) {
+                        if rs.status == "running" {
+                            rs.status = if !grant_still_ok { "revoked".into() } else { "failed".into() };
+                            rs.finished_at_ms = Some(fin_now);
+                            rs.returned_summary = if !grant_still_ok {
+                                "Quyền đã hết hạn hoặc bị thu hồi trong lúc Orchestrator đang chạy.".into()
+                            } else {
+                                "Không tạo được bằng chứng SHA-256 hợp lệ từ hiện vật thực tế trên đĩa.".into()
+                            };
+                        }
+                    }
+                    let _ = g.snapshot.v31.locks.release(&ws_bg, &rs_id_bg);
+                    g.snapshot.v31.business_status.insert(wf_id_bg.clone(), BusinessStatus::WaitingAction);
+                }
+            } else {
+                let mut g = inner.lock().unwrap();
+                if let Some(rs) = g.snapshot.v31.recovery_sessions.iter_mut().find(|r| r.recovery_session_id == rs_id_bg) {
+                    if rs.status == "running" {
+                        rs.status = if outcome.uncertain_dispatch || outcome.end_kind == TurnEndKind::Interrupted {
+                            "interrupted".into()
+                        } else {
+                            "failed".into()
+                        };
+                        rs.finished_at_ms = Some(fin_now);
+                        rs.returned_summary = outcome
+                            .error_detail
+                            .unwrap_or_else(|| format!("Orchestrator kết thúc không thành công ({:?}).", outcome.end_kind));
+                        rs.progress_summary = rs.returned_summary.clone();
+                    }
+                }
+                if outcome.uncertain_dispatch {
+                    g.snapshot.v31.locks.mark_interrupted(&ws_bg);
+                } else {
+                    let _ = g.snapshot.v31.locks.release(&ws_bg, &rs_id_bg);
+                }
+                g.snapshot.v31.business_status.insert(wf_id_bg.clone(), BusinessStatus::WaitingAction);
+                g.push_event(
+                    "V31-ORCH-FAIL",
+                    target_slot.display_name(),
+                    format!("Phiên phục hồi {} thất bại/ngắt quãng — giữ trạng thái chờ xử lý.", rs_id_bg),
+                    "Blocked",
+                );
+            }
+            let snap_final = inner.lock().unwrap().snapshot.clone();
+            (on_update)(snap_final);
+        });
+
         Ok(rec)
     }
 
-    /// Completes an Orchestrator recovery session, appends immutable evidence to SQLite, verifies SoD,
-    /// releases workspace lock, and resumes the workflow at its exact `ResumeCheckpoint`.
+    /// Completes an Orchestrator recovery session ONLY with real artifact SHA-256 digests,
+    /// enforcing anti-fabrication (`FABRICATED_EVIDENCE_REJECTED`), SoD, and active TTL grant.
     pub fn v31_complete_orchestrator_recovery(
         &self,
         recovery_session_id: &str,
@@ -929,7 +1746,11 @@ impl RuntimeManager {
         verifier_agent: &str,
     ) -> Result<EvidenceLedgerRecord, String> {
         if source_digests.is_empty() {
-            return Err("MISSING_SOURCE_DIGESTS: Bằng chứng phục hồi bắt buộc có SHA-256 nguồn.".into());
+            return Err("MISSING_SOURCE_DIGESTS: Bằng chứng phục hồi bắt buộc có SHA-256 nguồn từ hiện vật thực tế.".into());
+        }
+        let fabricated_hash = sha256_bytes(recovery_session_id.as_bytes());
+        if source_digests.values().any(|d| d.eq_ignore_ascii_case(&fabricated_hash)) {
+            return Err("FABRICATED_EVIDENCE_REJECTED: Không được phép tạo bằng chứng bằng cách băm recovery_session_id.".into());
         }
         let now_ms = Utc::now().timestamp_millis();
         let ev_id = format!("EV-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase());
@@ -946,7 +1767,9 @@ impl RuntimeManager {
             if rs.status == "revoked" {
                 return Err("GRANT_REVOKED: Phiên phục hồi đã bị thu hồi quyền — không thể hoàn tất.".into());
             }
-            // Enforce grant STILL active & unexpired at completion
+            if rs.status != "running" {
+                return Err(format!("INVALID_RECOVERY_STATE: Phiên đang ở trạng thái '{}'.", rs.status));
+            }
             let grant_ok = g.snapshot.v31.grants.iter_mut().any(|gr| {
                 gr.refresh_expiry(now_ms);
                 gr.grant_id == rs.grant_id && gr.status == GrantStatus::Active
@@ -954,7 +1777,6 @@ impl RuntimeManager {
             if !grant_ok {
                 return Err("GRANT_EXPIRED_OR_REVOKED: Quyền đã hết hạn hoặc bị thu hồi giữa chừng.".into());
             }
-            // Enforce SoD against self-verification
             if !verifier_agent.trim().is_empty() {
                 let authors = g
                     .snapshot
@@ -978,6 +1800,14 @@ impl RuntimeManager {
                         .map(|p| p.workspace_path.clone())
                 })
                 .unwrap_or_default();
+            let first_real_path = source_digests
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or_default();
+            if first_real_path.is_empty() || first_real_path.starts_with("recovery://") {
+                return Err("INVALID_ARTIFACT_PATH: Bằng chứng phải tham chiếu tệp hiện vật thực tế trên đĩa.".into());
+            }
             let ev = EvidenceLedgerRecord {
                 evidence_id: ev_id.clone(),
                 workflow_id: rs.workflow_id.clone(),
@@ -990,13 +1820,12 @@ impl RuntimeManager {
                 kind: "orchestrator_recovery".into(),
                 title: summary.trim().to_string(),
                 source_digests: source_digests.clone(),
-                content_ref: format!("recovery://{}", recovery_session_id),
+                content_ref: first_real_path,
                 created_at_ms: now_ms,
             };
             (ev, ws_root, rs.workflow_id)
         };
 
-        // Persist immutable evidence in append-only SQLite ledger first!
         self.store.v31_append_evidence(&ev)?;
 
         {
@@ -1021,6 +1850,7 @@ impl RuntimeManager {
                 rs.finished_at_ms = Some(now_ms);
                 rs.returned_summary = summary.trim().to_string();
                 rs.returned_evidence_id = ev_id.clone();
+                rs.artifact_paths = source_digests.keys().cloned().collect();
             }
             let _ = g.snapshot
                 .v31
@@ -1469,7 +2299,7 @@ impl RuntimeManager {
         luna_available: bool,
         origin: &str,
     ) -> Result<V31CommitCandidateEntry, String> {
-        let (ws_path, existing) = {
+        let (ws_path, existing, evidence_all_valid) = {
             let g = self.inner.lock().unwrap();
             let ws = g
                 .orchestration
@@ -1483,7 +2313,13 @@ impl RuntimeManager {
                 .get(task_id)
                 .cloned()
                 .ok_or_else(|| "Chưa có commit candidate — hãy phân tích diff trước.".to_string())?;
-            (ws, ent)
+            let has_open_defects = g
+                .snapshot
+                .v31
+                .open_defects
+                .iter()
+                .any(|d| d.workflow_id == task_id);
+            (ws, ent, !has_open_defects)
         };
         let wanted: BTreeSet<&str> = selected_hunk_ids.iter().map(String::as_str).collect();
         let mut updated_hunks = existing.available_hunks.clone();
@@ -1511,7 +2347,7 @@ impl RuntimeManager {
             plan_version: existing.candidate.plan_version,
             accepted_plan_version: existing.candidate.accepted_plan_version,
             acceptance_id: &existing.candidate.acceptance_id,
-            evidence_all_valid: true,
+            evidence_all_valid,
             luna_available,
             hunks: &updated_hunks,
             owned_hunk_keys: &owned_keys,
@@ -1579,6 +2415,10 @@ impl RuntimeManager {
             let mut g = self.inner.lock().unwrap();
             g.snapshot
                 .v31
+                .commit_approvals
+                .insert(candidate_id.to_string(), approval.clone());
+            g.snapshot
+                .v31
                 .code_preservation
                 .insert(cand.workflow_id.clone(), CodePreservationStatus::Approved);
             if let Some(ent) = g.snapshot.v31.commit_candidates.get_mut(&cand.workflow_id) {
@@ -1616,12 +2456,11 @@ impl RuntimeManager {
             (ws, pv)
         };
         let approval = if status_s == "approved" {
-            Some(CommitApproval {
-                candidate_id: cand.candidate_id.clone(),
-                candidate_digest: db_digest,
-                approved_at_ms: Utc::now().timestamp_millis(),
-                approved_by: actor.to_string(),
-            })
+            let cached = {
+                let g = self.inner.lock().unwrap();
+                g.snapshot.v31.commit_approvals.get(candidate_id).cloned()
+            };
+            cached.filter(|a| a.candidate_digest == db_digest)
         } else {
             None
         };

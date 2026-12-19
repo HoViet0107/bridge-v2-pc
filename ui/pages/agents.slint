@@ -64,6 +64,7 @@ export component AgentsPage inherits VerticalLayout {
     callback acknowledge-unknown(int);
     callback go-to-interaction(int);
     callback copy-text(string);
+    callback open-orchestrator-flowcard(string, string);
 
     callback gov-request-write-approval(int);
     callback gov-approve-request(string);
@@ -160,13 +161,16 @@ export component AgentsPage inherits VerticalLayout {
             VerticalLayout {
                 padding: 12px;
                 spacing: 10px;
-                alignment: space-between;
 
+                ScrollView {
+                    vertical-stretch: 1;
+                    min-height: 0px;
+                    content-width: self.width;
                 VerticalLayout {
-                    spacing: 8px;
+                    spacing: 7px;
 
                     Text {
-                        text: I18n.vi ? "Đội hình điều phối (PAS01–PAS05)" : "Orchestration Roster (01–05)";
+                        text: I18n.vi ? "Đội hình điều phối (01–05)" : "Orchestration Roster (01–05)";
                         font-size: 12px;
                         font-weight: 700;
                         color: Theme.text-muted;
@@ -176,7 +180,7 @@ export component AgentsPage inherits VerticalLayout {
                         spacing: 0px;
                         if idx < 5: Rectangle {
                             property <bool> sel: idx == root.selected-agent-index;
-                            height: 54px;
+                            height: 50px;
                             border-radius: 10px;
                             border-width: sel ? 1.5px : 1px;
                             border-color: sel ? Theme.accent-blue : Theme.border-subtle;
@@ -190,12 +194,12 @@ export component AgentsPage inherits VerticalLayout {
 
                                 VerticalLayout {
                                     alignment: center;
-                                    spacing: 3px;
+                                    spacing: 2px;
                                     horizontal-stretch: 1;
 
                                     Text {
                                         text: (idx + 1) + ". " + slot.name;
-                                        font-size: 13px;
+                                        font-size: 12.5px;
                                         font-weight: sel ? 700 : 600;
                                         color: sel ? Theme.accent-blue : Theme.text-primary;
                                         overflow: elide;
@@ -213,7 +217,7 @@ export component AgentsPage inherits VerticalLayout {
                                         }
                                         Text {
                                             text: slot.connection-status;
-                                            font-size: 11px;
+                                            font-size: 10.5px;
                                             color: slot.connection-tone == "green" ? Theme.status-green
                                                  : slot.connection-tone == "red" ? Theme.status-red
                                                  : Theme.text-muted;
@@ -238,20 +242,85 @@ export component AgentsPage inherits VerticalLayout {
                         }
                     }
 
-                    Rectangle { height: 4px; }
+                    Rectangle { height: 2px; }
 
                     Text {
-                        text: I18n.vi ? "Đặc vụ thử nghiệm (Agent 6)" : "Experimental Agent (Slot 6)";
-                        font-size: 11.5px;
+                        text: I18n.vi ? "Orchestrator phục hồi (07–08)" : "Recovery Orchestrators (07–08)";
+                        font-size: 11px;
+                        font-weight: 700;
+                        color: #0f766e;
+                    }
+
+                    for slot[idx] in root.agent-slots: VerticalLayout {
+                        spacing: 0px;
+                        if slot.is-orchestrator: Rectangle {
+                            property <bool> sel: idx == root.selected-agent-index;
+                            height: 52px;
+                            border-radius: 10px;
+                            border-width: sel ? 1.5px : 1px;
+                            border-color: sel ? #0d9488 : #99f6e4;
+                            background: sel ? #ccfbf1 : (orch-slot-ta.has-hover ? #f0fdfa : Theme.bg-subtle);
+
+                            HorizontalLayout {
+                                padding-left: 11px;
+                                padding-right: 11px;
+                                spacing: 8px;
+                                alignment: space-between;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    horizontal-stretch: 1;
+
+                                    Text {
+                                        text: slot.slot-number + " · " + slot.name;
+                                        font-size: 12px;
+                                        font-weight: sel ? 700 : 600;
+                                        color: #0f766e;
+                                        overflow: elide;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        Rectangle {
+                                            width: 7px; height: 7px; border-radius: 3.5px;
+                                            y: (parent.height - self.height) / 2;
+                                            background: slot.connection-tone == "green" ? Theme.status-green-dot
+                                                      : slot.connection-tone == "amber" ? Theme.status-amber-dot
+                                                      : slot.connection-tone == "red" ? Theme.status-red
+                                                      : Theme.status-gray-dot;
+                                        }
+                                        Text {
+                                            text: slot.connection-status;
+                                            font-size: 10.5px;
+                                            color: Theme.text-muted;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+
+                            orch-slot-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.select-agent(idx); }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 2px; }
+
+                    Text {
+                        text: I18n.vi ? "Đặc vụ thử nghiệm (06)" : "Experimental Agent (06)";
+                        font-size: 11px;
                         font-weight: 700;
                         color: Theme.accent-purple;
                     }
 
                     for slot[idx] in root.agent-slots: VerticalLayout {
                         spacing: 0px;
-                        if idx >= 5: Rectangle {
+                        if idx == 5: Rectangle {
                             property <bool> sel: idx == root.selected-agent-index;
-                            height: 54px;
+                            height: 48px;
                             border-radius: 10px;
                             border-width: sel ? 1.5px : 1px;
                             border-color: sel ? Theme.accent-purple : Theme.accent-purple-border;
@@ -265,12 +334,12 @@ export component AgentsPage inherits VerticalLayout {
 
                                 VerticalLayout {
                                     alignment: center;
-                                    spacing: 3px;
+                                    spacing: 2px;
                                     horizontal-stretch: 1;
 
                                     Text {
                                         text: "06 · " + slot.name;
-                                        font-size: 13px;
+                                        font-size: 12px;
                                         font-weight: sel ? 700 : 600;
                                         color: Theme.accent-purple;
                                         overflow: elide;
@@ -288,7 +357,7 @@ export component AgentsPage inherits VerticalLayout {
                                         }
                                         Text {
                                             text: slot.connection-status;
-                                            font-size: 11px;
+                                            font-size: 10.5px;
                                             color: Theme.text-muted;
                                             overflow: elide;
                                         }
@@ -303,9 +372,11 @@ export component AgentsPage inherits VerticalLayout {
                         }
                     }
                 }
+                }
 
                 // Bottom "Need to chat? -> Go to Interaction" card (`12-agents-configuration.png`)
                 Rectangle {
+                    vertical-stretch: 0;
                     border-radius: 10px;
                     border-width: 1px;
                     border-color: Theme.accent-blue-border;
@@ -547,9 +618,11 @@ export component AgentsPage inherits VerticalLayout {
                                                 vertical-alignment: center;
                                             }
                                             GovernanceLockTag {
-                                                text: root.selected-agent-index == 0
-                                                    ? "PAS01"
-                                                    : (root.selected-agent-index == 5 ? "Agent 6 · Ad-hoc" : "PAS02–05");
+                                                text: root.selected-agent.is-orchestrator
+                                                    ? ("V3.1 · Slot " + root.selected-agent.slot-number)
+                                                    : (root.selected-agent-index == 0
+                                                        ? "PAS01"
+                                                        : (root.selected-agent-index == 5 ? "Agent 6 · Ad-hoc" : "PAS02–05"));
                                             }
                                         }
                                         Text {
@@ -670,6 +743,66 @@ export component AgentsPage inherits VerticalLayout {
                                             text: I18n.vi ? "Mở hội thoại ->" : "Open Chat ->";
                                             primary: true;
                                             clicked => { root.go-to-interaction(root.selected-agent-index); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Orchestrator Runtime Capabilities & Session Recovery Card (`RC3 Req 4`)
+                            if root.selected-agent.is-orchestrator: Rectangle {
+                                border-radius: 10px;
+                                border-width: 1px;
+                                border-color: #99f6e4;
+                                background: #f0fdfa;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 7px;
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text {
+                                            text: I18n.vi ? "Khả năng Runtime & Khôi phục phiên (Orchestrator)" : "Orchestrator Runtime & Recovery";
+                                            font-size: 12.5px;
+                                            font-weight: 700;
+                                            color: #0f766e;
+                                        }
+                                        PillBadge {
+                                            text: root.selected-agent.connection-status;
+                                            tone: root.selected-agent.connection-tone;
+                                            show-dot: true;
+                                        }
+                                    }
+                                    Text {
+                                        text: root.selected-agent.runtime-capabilities;
+                                        font-size: 11px;
+                                        color: #115e59;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.selected-agent.active-recovery-label != "": Text {
+                                        text: root.selected-agent.active-recovery-label;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        LightActionButton {
+                                            text: I18n.vi ? "Khôi phục phiên (Resume)" : "Resume Session";
+                                            primary: true;
+                                            clicked => { root.reconnect-slot(root.selected-agent-index); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Mở lịch sử Orchestrator" : "Open History";
+                                            clicked => { root.go-to-interaction(root.selected-agent-index); }
+                                        }
+                                        if root.selected-agent.active-recovery-workflow-id != "": LightActionButton {
+                                            text: I18n.vi ? "Về Flowcard" : "Go to Flowcard";
+                                            clicked => {
+                                                root.open-orchestrator-flowcard(
+                                                    root.selected-agent.active-recovery-workflow-id,
+                                                    root.selected-agent.active-recovery-step-id
+                                                );
+                                            }
                                         }
                                     }
                                 }

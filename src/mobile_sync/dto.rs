@@ -184,6 +184,20 @@ pub struct MobileSlotDto {
     pub needs_ownership_reconcile: bool,
     pub history_has_more: bool,
     pub history_loading: bool,
+    #[serde(default)]
+    pub is_orchestrator: bool,
+    #[serde(default)]
+    pub is_read_only: bool,
+    #[serde(default)]
+    pub supports_session_recovery: bool,
+    #[serde(default)]
+    pub runtime_capabilities_label: String,
+    #[serde(default)]
+    pub active_recovery_session_id: String,
+    #[serde(default)]
+    pub active_recovery_workflow_id: String,
+    #[serde(default)]
+    pub active_recovery_step_id: String,
     pub messages: Vec<MobileMessageDto>,
 }
 
@@ -487,6 +501,8 @@ pub struct MobileWorkflowsDto {
     #[serde(default)]
     pub v31_grants: Vec<V31GrantDto>,
     #[serde(default)]
+    pub v31_permission_requests: Vec<V31PermissionRequestDto>,
+    #[serde(default)]
     pub v31_recovery_sessions: Vec<V31RecoverySessionDto>,
     #[serde(default)]
     pub v31_evidence: Vec<V31EvidenceDto>,
@@ -513,14 +529,42 @@ pub struct V31GrantDto {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V31PermissionRequestDto {
+    pub request_id: String,
+    pub workflow_id: String,
+    pub stage_id: String,
+    pub step_id: String,
+    pub orchestrator_slot_id: String,
+    pub orchestrator_agent: String,
+    pub required_op: String,
+    pub file_scope: Vec<String>,
+    pub command_spec: String,
+    pub gui_required: bool,
+    pub ttl_minutes: i64,
+    pub reason: String,
+    pub status: String,
+    pub grant_id: String,
+    pub created_at_ms: i64,
+    pub decided_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct V31RecoverySessionDto {
     pub recovery_session_id: String,
     pub workflow_id: String,
     pub step_id: String,
+    #[serde(default)]
+    pub slot_id: String,
     pub orchestrator_agent: String,
     pub required_op: String,
     pub reason: String,
     pub grant_id: String,
+    #[serde(default)]
+    pub native_session_id: String,
+    #[serde(default)]
+    pub progress_summary: String,
+    #[serde(default)]
+    pub artifact_paths: Vec<String>,
     pub status: String,
     pub returned_summary: String,
     pub returned_evidence_id: String,
@@ -4625,6 +4669,13 @@ fn project_slot_dto(
         needs_ownership_reconcile,
         history_has_more: view.history_has_more,
         history_loading: view.history_loading,
+        is_orchestrator: sid.is_orchestrator_slot(),
+        is_read_only: sid.is_read_only_channel(),
+        supports_session_recovery: view.supports_session_recovery,
+        runtime_capabilities_label: view.runtime_capabilities_label.clone(),
+        active_recovery_session_id: view.active_recovery_session_id.clone(),
+        active_recovery_workflow_id: view.active_recovery_workflow_id.clone(),
+        active_recovery_step_id: view.active_recovery_step_id.clone(),
         messages,
     }
 }
@@ -6270,25 +6321,63 @@ pub fn project_mobile_sync_state(
             }
         })
         .collect();
+    let v31_permission_requests: Vec<V31PermissionRequestDto> = snap
+        .v31
+        .permission_requests
+        .iter()
+        .filter(|p| active_wf_id.is_empty() || p.workflow_id == active_wf_id)
+        .take(20)
+        .map(|p| V31PermissionRequestDto {
+            request_id: p.request_id.clone(),
+            workflow_id: p.workflow_id.clone(),
+            stage_id: p.stage_id.clone(),
+            step_id: p.step_id.clone(),
+            orchestrator_slot_id: p.orchestrator_slot_id.clone(),
+            orchestrator_agent: p.orchestrator_agent.clone(),
+            required_op: p.required_op.clone(),
+            file_scope: p.file_scope.clone(),
+            command_spec: p.command_spec.clone(),
+            gui_required: p.gui_required,
+            ttl_minutes: p.ttl_minutes,
+            reason: p.reason.clone(),
+            status: p.status.clone(),
+            grant_id: p.grant_id.clone(),
+            created_at_ms: p.created_at_ms,
+            decided_at_ms: p.decided_at_ms,
+        })
+        .collect();
     let v31_recovery_sessions: Vec<V31RecoverySessionDto> = snap
         .v31
         .recovery_sessions
         .iter()
         .filter(|r| active_wf_id.is_empty() || r.workflow_id == active_wf_id)
         .take(20)
-        .map(|r| V31RecoverySessionDto {
-            recovery_session_id: r.recovery_session_id.clone(),
-            workflow_id: r.workflow_id.clone(),
-            step_id: r.step_id.clone(),
-            orchestrator_agent: r.orchestrator_agent.clone(),
-            required_op: r.required_op.clone(),
-            reason: r.reason.clone(),
-            grant_id: r.grant_id.clone(),
-            status: r.status.clone(),
-            returned_summary: r.returned_summary.clone(),
-            returned_evidence_id: r.returned_evidence_id.clone(),
-            started_at_ms: r.started_at_ms,
-            finished_at_ms: r.finished_at_ms,
+        .map(|r| {
+            let slot_id = if !r.slot_id.is_empty() {
+                r.slot_id.clone()
+            } else {
+                crate::runtime::v31_ops::resolve_orchestrator_slot(&r.orchestrator_agent)
+                    .id_str()
+                    .to_string()
+            };
+            V31RecoverySessionDto {
+                recovery_session_id: r.recovery_session_id.clone(),
+                workflow_id: r.workflow_id.clone(),
+                step_id: r.step_id.clone(),
+                slot_id,
+                orchestrator_agent: r.orchestrator_agent.clone(),
+                required_op: r.required_op.clone(),
+                reason: r.reason.clone(),
+                grant_id: r.grant_id.clone(),
+                native_session_id: r.native_session_id.clone(),
+                progress_summary: r.progress_summary.clone(),
+                artifact_paths: r.artifact_paths.clone(),
+                status: r.status.clone(),
+                returned_summary: r.returned_summary.clone(),
+                returned_evidence_id: r.returned_evidence_id.clone(),
+                started_at_ms: r.started_at_ms,
+                finished_at_ms: r.finished_at_ms,
+            }
         })
         .collect();
     let v31_evidence: Vec<V31EvidenceDto> = snap
@@ -6422,6 +6511,7 @@ pub fn project_mobile_sync_state(
         v31_plan_version,
         v31_acceptance_count,
         v31_grants,
+        v31_permission_requests,
         v31_recovery_sessions,
         v31_evidence,
         v31_open_defects,

@@ -199,9 +199,21 @@ mod tests {
 
     #[test]
     fn phase1_has_six_approved_agent_slots_with_agent6() {
-        assert_eq!(APPROVED_AGENT_SLOTS.len(), 6);
+        assert_eq!(APPROVED_AGENT_SLOTS.len(), 8);
         let ids: Vec<&str> = APPROVED_AGENT_SLOTS.iter().map(|s| s.id).collect();
-        assert_eq!(ids, vec!["codex", "hydrogen", "neon", "carbon", "flexible", "agent6"]);
+        assert_eq!(
+            ids,
+            vec![
+                "codex",
+                "hydrogen",
+                "neon",
+                "carbon",
+                "flexible",
+                "agent6",
+                "neon_orchestrator",
+                "carbon_orchestrator"
+            ]
+        );
         for slot in APPROVED_AGENT_SLOTS {
             assert_eq!(slot.connection_status, "Not Connected");
         }

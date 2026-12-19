@@ -645,10 +645,10 @@ fn slot_running_internal_work(snap: &RuntimeSnapshot, sid: SlotId) -> bool {
 #[derive(Debug, Clone)]
 struct NotificationTracker {
     seeded: bool,
-    prev_slot_states: [SlotOperationState; 6],
-    prev_slot_was_orch: [bool; 6],
-    prev_slot_attempt_counts: [usize; 6],
-    prev_slot_last_msg_ids: [u64; 6],
+    prev_slot_states: [SlotOperationState; 8],
+    prev_slot_was_orch: [bool; 8],
+    prev_slot_attempt_counts: [usize; 8],
+    prev_slot_last_msg_ids: [u64; 8],
     prev_task_states: HashMap<String, TaskState>,
     prev_task_wait_sigs: HashMap<String, String>,
     prev_completed_ops: HashSet<String>,
@@ -659,10 +659,10 @@ impl Default for NotificationTracker {
     fn default() -> Self {
         Self {
             seeded: false,
-            prev_slot_states: [SlotOperationState::Idle; 6],
-            prev_slot_was_orch: [false; 6],
-            prev_slot_attempt_counts: [0; 6],
-            prev_slot_last_msg_ids: [0; 6],
+            prev_slot_states: [SlotOperationState::Idle; 8],
+            prev_slot_was_orch: [false; 8],
+            prev_slot_attempt_counts: [0; 8],
+            prev_slot_last_msg_ids: [0; 8],
             prev_task_states: HashMap::new(),
             prev_task_wait_sigs: HashMap::new(),
             prev_completed_ops: HashSet::new(),
@@ -2410,7 +2410,7 @@ fn build_interaction_slot_options(snap: &RuntimeSnapshot, vi: bool) -> Vec<Dropd
     opts.push(DropdownOptionModel {
         id: SharedString::from("group"),
         label: SharedString::from(if vi {
-            format!("Kênh Chung (Nhóm 6 Agent · Codex: {})", codex_state)
+            format!("Kênh Chung (Nhóm 8 Agent · Codex: {})", codex_state)
         } else {
             format!("Group Chat (All 6 Agents · Codex: {})", codex_state)
         }),
@@ -3481,6 +3481,8 @@ fn slot_id_from_str(id: &str) -> SlotId {
         "carbon" => SlotId::Carbon,
         "flexible" => SlotId::Flexible,
         "agent6" | "agent_6" | "agent-6" => SlotId::Agent6,
+        "neon_orchestrator" | "neon-orchestrator" | "neon_orch" => SlotId::NeonOrchestrator,
+        "carbon_orchestrator" | "carbon-orchestrator" | "carbon_orch" => SlotId::CarbonOrchestrator,
         _ => SlotId::Hydrogen,
     }
 }
@@ -3846,6 +3848,8 @@ fn build_slot_model(slot_view: &AgentSlotRuntimeView, snap: &RuntimeSnapshot) ->
             SlotId::Carbon => "Kiểm chứng",
             SlotId::Flexible => "Linh hoạt (AGY)",
             SlotId::Agent6 => "Phụ trợ Agent 6",
+            SlotId::NeonOrchestrator => "Orchestrator phục hồi",
+            SlotId::CarbonOrchestrator => "Orchestrator kiểm chứng",
         }
     } else {
         spec.short_role
@@ -3860,6 +3864,8 @@ fn build_slot_model(slot_view: &AgentSlotRuntimeView, snap: &RuntimeSnapshot) ->
             SlotId::Carbon => "Kiểm chứng Độc lập AGY — chỉ đọc xác minh chất lượng (tách biệt bắt buộc Tác giả ≠ Kiểm chứng)",
             SlotId::Flexible => "Slot Linh hoạt AGY (PAS05) — hỗ trợ khảo sát/thực thi/kiểm chứng; bắt buộc xóa ngữ cảnh trước khi tái phân công",
             SlotId::Agent6 => "Phiên Hydrogen tách riêng cho User/Codex (không tham gia slot quy trình; mặc định chỉ đọc)",
+            SlotId::NeonOrchestrator => "Kênh thực thi chỉ đọc của Neon Orchestrator — phục hồi môi trường, build, chạy ứng dụng và sửa lỗi trong phạm vi cấp quyền TTL",
+            SlotId::CarbonOrchestrator => "Kênh thực thi chỉ đọc của Carbon Orchestrator — kiểm chứng thực tế GUI, ảnh, WAV, log và bằng chứng độc lập trong phạm vi cấp quyền TTL",
         }
     } else {
         spec.authority_summary
@@ -3885,6 +3891,8 @@ fn build_slot_model(slot_view: &AgentSlotRuntimeView, snap: &RuntimeSnapshot) ->
             SlotId::Carbon => "Kiểm chứng Độc lập (AGY)",
             SlotId::Flexible => "Chuyên trách Linh hoạt (AGY · Bắt buộc xóa ngữ cảnh)",
             SlotId::Agent6 => "Agent 6 Phụ trợ Độc lập (Hydrogen · Chỉ đọc mặc định)",
+            SlotId::NeonOrchestrator => "Neon Orchestrator (Phục hồi & Build · Chỉ đọc)",
+            SlotId::CarbonOrchestrator => "Carbon Orchestrator (Kiểm chứng GUI/Bằng chứng · Chỉ đọc)",
         }
     } else {
         spec.settings_role_label
@@ -3983,6 +3991,21 @@ fn build_slot_model(slot_view: &AgentSlotRuntimeView, snap: &RuntimeSnapshot) ->
         pending_approval_count,
         adaptive_posture_label: SharedString::from(adaptive_posture),
         adaptive_rationale: SharedString::from(adaptive_rationale),
+        is_orchestrator: slot_view.slot_id.is_orchestrator_slot(),
+        runtime_capabilities: SharedString::from(slot_view.runtime_capabilities_label.as_str()),
+        supports_session_recovery: slot_view.supports_session_recovery,
+        active_recovery_label: SharedString::from(if !slot_view.active_recovery_session_id.is_empty() {
+            format!(
+                "Phiên phục hồi: {} · {} / {}",
+                slot_view.active_recovery_session_id,
+                slot_view.active_recovery_workflow_id,
+                slot_view.active_recovery_step_id
+            )
+        } else {
+            String::new()
+        }),
+        active_recovery_workflow_id: SharedString::from(slot_view.active_recovery_workflow_id.as_str()),
+        active_recovery_step_id: SharedString::from(slot_view.active_recovery_step_id.as_str()),
     }
 }
 
@@ -4850,25 +4873,81 @@ fn sync_v31_projection(ui: &MainWindow, snap: &RuntimeSnapshot) {
         .collect();
     ui.set_v31_grants(ModelRc::new(VecModel::from(grants)));
 
+    let perm_reqs: Vec<V31PermissionRequestUiItem> = snap
+        .v31
+        .permission_requests
+        .iter()
+        .filter(|p| active_tid.is_empty() || p.workflow_id == active_tid)
+        .take(12)
+        .map(|p| {
+            let (lbl, tone) = match p.status.as_str() {
+                "approved" => ("Đã duyệt", "green"),
+                "denied" => ("Đã từ chối", "red"),
+                _ => ("Chờ duyệt quyền", "amber"),
+            };
+            V31PermissionRequestUiItem {
+                request_id: SharedString::from(p.request_id.as_str()),
+                workflow_id: SharedString::from(p.workflow_id.as_str()),
+                step_id: SharedString::from(p.step_id.as_str()),
+                orchestrator_slot_id: SharedString::from(p.orchestrator_slot_id.as_str()),
+                orchestrator_agent: SharedString::from(p.orchestrator_agent.as_str()),
+                required_op: SharedString::from(p.required_op.as_str()),
+                file_scope_label: SharedString::from(if p.file_scope.is_empty() {
+                    "(theo ngữ cảnh bước)".to_string()
+                } else {
+                    p.file_scope.join(", ")
+                }),
+                command_label: SharedString::from(p.command_spec.as_str()),
+                gui_label: SharedString::from(if p.gui_required {
+                    "Cần quyền GUI"
+                } else {
+                    "Không cần GUI"
+                }),
+                ttl_minutes: p.ttl_minutes as i32,
+                reason: SharedString::from(p.reason.as_str()),
+                status: SharedString::from(p.status.as_str()),
+                status_label: SharedString::from(lbl),
+                status_tone: SharedString::from(tone),
+            }
+        })
+        .collect();
+    ui.set_v31_permission_requests(ModelRc::new(VecModel::from(perm_reqs)));
+
     let recs: Vec<V31RecoveryUiItem> = snap
         .v31
         .recovery_sessions
         .iter()
         .filter(|r| active_tid.is_empty() || r.workflow_id == active_tid)
         .take(10)
-        .map(|r| V31RecoveryUiItem {
-            recovery_id: SharedString::from(r.recovery_session_id.as_str()),
-            agent: SharedString::from(r.orchestrator_agent.as_str()),
-            status: SharedString::from(r.status.as_str()),
-            status_label: SharedString::from(match r.status.as_str() {
-                "running" => "Đang chạy",
-                "completed" => "Hoàn tất",
-                "interrupted" => "Mất kết nối",
-                "revoked" => "Đã thu hồi",
-                other => other,
-            }),
-            summary: SharedString::from(r.returned_summary.as_str()),
-            evidence_id: SharedString::from(r.returned_evidence_id.as_str()),
+        .map(|r| {
+            let resolved_slot = if !r.slot_id.is_empty() {
+                r.slot_id.clone()
+            } else {
+                crate::runtime::v31_ops::resolve_orchestrator_slot(&r.orchestrator_agent)
+                    .id_str()
+                    .to_string()
+            };
+            V31RecoveryUiItem {
+                recovery_id: SharedString::from(r.recovery_session_id.as_str()),
+                slot_id: SharedString::from(resolved_slot),
+                workflow_id: SharedString::from(r.workflow_id.as_str()),
+                step_id: SharedString::from(r.step_id.as_str()),
+                agent: SharedString::from(r.orchestrator_agent.as_str()),
+                status: SharedString::from(r.status.as_str()),
+                status_label: SharedString::from(match r.status.as_str() {
+                    "running" => "Đang chạy",
+                    "completed" => "Hoàn tất",
+                    "failed" => "Thất bại",
+                    "interrupted" => "Mất kết nối",
+                    "revoked" => "Đã thu hồi",
+                    other => other,
+                }),
+                native_session_id: SharedString::from(r.native_session_id.as_str()),
+                progress_summary: SharedString::from(r.progress_summary.as_str()),
+                summary: SharedString::from(r.returned_summary.as_str()),
+                evidence_id: SharedString::from(r.returned_evidence_id.as_str()),
+                artifact_count: r.artifact_paths.len() as i32,
+            }
         })
         .collect();
     ui.set_v31_recovery_sessions(ModelRc::new(VecModel::from(recs)));
@@ -5318,7 +5397,7 @@ fn sync_runtime_projection(
     conv_channels.push(ConversationChannelModel {
         id: SharedString::from("group"),
         index_badge: SharedString::from("ALL"),
-        title: SharedString::from(if vi { "Kênh Chung (Nhóm 6)" } else { "Group Chat (6)" }),
+        title: SharedString::from(if vi { "Kênh Chung (Nhóm 8)" } else { "Group Chat (8)" }),
         subtitle: SharedString::from(localized_connection_state(codex_conn, vi)),
         provider_label: SharedString::from("Codex Hub"),
         connection_tone: SharedString::from(codex_conn.tone()),
@@ -5326,6 +5405,8 @@ fn sync_runtime_projection(
         has_draft: false,
         is_active: is_group_chat,
         is_agent6: false,
+        is_orchestrator: false,
+        is_read_only: false,
     });
     let connected_slots = SlotId::ALL
         .iter()
@@ -5349,9 +5430,68 @@ fn sync_runtime_projection(
             has_draft: false,
             is_active: !is_group_chat && target_slot_id == sid,
             is_agent6: sid == SlotId::Agent6,
+            is_orchestrator: sid.is_orchestrator_slot(),
+            is_read_only: sid.is_read_only_channel(),
         });
     }
     ui.set_conversation_channels(ModelRc::new(VecModel::from(conv_channels)));
+    let is_orch_channel = !is_group_chat && target_slot_id.is_orchestrator_slot();
+    ui.set_active_channel_is_orchestrator(is_orch_channel);
+    if is_orch_channel {
+        let linked = snap
+            .v31
+            .recovery_sessions
+            .iter()
+            .find(|r| {
+                r.slot_id == target_slot_id.id_str()
+                    || crate::runtime::v31_ops::resolve_orchestrator_slot(&r.orchestrator_agent)
+                        == target_slot_id
+            });
+        if let Some(rs) = linked {
+            ui.set_active_orchestrator_workflow_id(SharedString::from(rs.workflow_id.as_str()));
+            ui.set_active_orchestrator_step_id(SharedString::from(rs.step_id.as_str()));
+            ui.set_active_orchestrator_recovery_id(SharedString::from(rs.recovery_session_id.as_str()));
+        } else {
+            let parsed_meta = snap
+                .slot(target_slot_id)
+                .messages
+                .iter()
+                .rev()
+                .find_map(|m| {
+                    let mut wf = "";
+                    let mut st = "";
+                    let mut rec = "";
+                    for part in m.meta.split('|') {
+                        let p = part.trim();
+                        if let Some(v) = p.strip_prefix("WF=") {
+                            wf = v.trim();
+                        } else if let Some(v) = p.strip_prefix("STEP=") {
+                            st = v.trim();
+                        } else if let Some(v) = p.strip_prefix("REC=") {
+                            rec = v.trim();
+                        }
+                    }
+                    if !wf.is_empty() {
+                        Some((wf.to_string(), st.to_string(), rec.to_string()))
+                    } else {
+                        None
+                    }
+                });
+            if let Some((wf, st, rec)) = parsed_meta {
+                ui.set_active_orchestrator_workflow_id(SharedString::from(wf));
+                ui.set_active_orchestrator_step_id(SharedString::from(st));
+                ui.set_active_orchestrator_recovery_id(SharedString::from(rec));
+            } else {
+                ui.set_active_orchestrator_workflow_id(SharedString::from(""));
+                ui.set_active_orchestrator_step_id(SharedString::from(""));
+                ui.set_active_orchestrator_recovery_id(SharedString::from(""));
+            }
+        }
+    } else {
+        ui.set_active_orchestrator_workflow_id(SharedString::from(""));
+        ui.set_active_orchestrator_step_id(SharedString::from(""));
+        ui.set_active_orchestrator_recovery_id(SharedString::from(""));
+    }
     let dropdown_idx = if is_group_chat {
         0
     } else {
@@ -5368,7 +5508,7 @@ fn sync_runtime_projection(
     if is_group_chat {
         ui.set_interaction_target_label(SharedString::from(if vi {
             format!(
-                "Kênh Chung (Nhóm 6 Agent · Codex: {})",
+                "Kênh Chung (Nhóm 8 Agent · Codex: {})",
                 localized_connection_state(target_view.connection_state, true)
             )
         } else {
@@ -11297,20 +11437,56 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
-        ui.on_v31_complete_recovery(move |rid| {
-            let mut digests = std::collections::BTreeMap::new();
-            digests.insert(
-                "recovery_bundle".to_string(),
-                orchestration::workspace::sha256_bytes(rid.as_bytes()),
-            );
-            let _ = rt.v31_complete_orchestrator_recovery(
-                rid.as_str(),
-                "Phục hồi hoàn tất trên PC",
-                digests,
-                "Carbon",
+        ui.on_v31_approve_permission_request(move |req_id, ttl| {
+            let _ = rt.v31_decide_permission_request(
+                req_id.as_str(),
+                "approve",
+                Some(ttl as i64),
+                "pc-ui",
             );
             if let Some(ui) = ui_weak.upgrade() {
                 sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_deny_permission_request(move |req_id| {
+            let _ = rt.v31_decide_permission_request(
+                req_id.as_str(),
+                "deny",
+                None,
+                "pc-ui",
+            );
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_v31_open_orchestrator_history(move |slot_id| {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.invoke_navigate(0);
+                let target = if slot_id.trim().is_empty() {
+                    "carbon_orchestrator"
+                } else {
+                    slot_id.as_str()
+                };
+                ui.invoke_select_target_slot_option(-1, SharedString::from(target));
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_open_orchestrator_flowcard(move |wf_id, _step_id| {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.invoke_navigate(1);
+                if !wf_id.trim().is_empty() {
+                    ui.invoke_open_plan_workflow(wf_id);
+                }
+                ui.set_inspector_collapsed(false);
             }
         });
     }
@@ -13528,6 +13704,20 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Ok(cat_str) = std::env::var("BRIDGE_V2_PREVIEW_SETTINGS_CAT") {
         if let Ok(c) = cat_str.trim().parse::<i32>() {
             ui.invoke_select_settings_category(c);
+        }
+    }
+    if let Ok(ch_str) = std::env::var("BRIDGE_V2_PREVIEW_CHANNEL") {
+        let ch = ch_str.trim();
+        if !ch.is_empty() {
+            ui.invoke_select_target_slot_option(-1, SharedString::from(ch));
+        }
+    }
+    if std::env::var("BRIDGE_V2_PREVIEW_INSPECTOR_OPEN").ok().as_deref() == Some("1") {
+        ui.set_inspector_collapsed(false);
+    }
+    if let Ok(agent_idx_str) = std::env::var("BRIDGE_V2_PREVIEW_AGENT_INDEX") {
+        if let Ok(idx) = agent_idx_str.trim().parse::<i32>() {
+            ui.invoke_select_agent(idx);
         }
     }
     if let Ok(overlay) = std::env::var("BRIDGE_V2_PREVIEW_OVERLAY") {
@@ -17831,7 +18021,8 @@ while ($true) {
             },
         ];
 
-        // 1. All 3 Orchestrator models MUST be banned on ALL 5 slots (including Flexible!)
+        // 1. All 3 Orchestrator models MUST be banned on ALL normal slots (including Flexible & Agent6!),
+        //    while dedicated V3.1 Orchestrator slots allow ONLY their exact assigned Orchestrator model.
         for orch_id in [
             "gemini-pro-orchestrator-neon",
             "gemini-pro-orchestrator",
@@ -17840,12 +18031,17 @@ while ($true) {
         ] {
             assert!(is_prohibited_agy_orchestrator_model(orch_id));
             for slot in SlotId::ALL {
-                assert!(
-                    !slot.allows_model(orch_id),
-                    "Slot {:?} MUST reject prohibited orchestrator model '{}'",
-                    slot,
-                    orch_id
-                );
+                if slot.is_orchestrator_slot() {
+                    let expected = slot.expected_fixed_model().unwrap();
+                    assert_eq!(slot.allows_model(orch_id), orch_id.eq_ignore_ascii_case(expected));
+                } else {
+                    assert!(
+                        !slot.allows_model(orch_id),
+                        "Slot {:?} MUST reject prohibited orchestrator model '{}'",
+                        slot,
+                        orch_id
+                    );
+                }
             }
         }
 
@@ -18395,9 +18591,9 @@ while ($true) {
         rt.set_slot_connected_for_test(SlotId::Codex, "codex-group-thr-1");
         let snap = rt.snapshot();
 
-        // 1. `build_interaction_slot_options` exposes 7 entries: `group` at index 0 + 6 slots at indices 1..=6
+        // 1. `build_interaction_slot_options` exposes 9 entries: `group` at index 0 + 8 slots at indices 1..=8
         let opts_vi = build_interaction_slot_options(&snap, true);
-        assert_eq!(opts_vi.len(), 7);
+        assert_eq!(opts_vi.len(), 9);
         assert_eq!(opts_vi[0].id.as_str(), "group");
         assert!(opts_vi[0].label.as_str().contains("Kênh Chung"));
         assert!(opts_vi[0].label.as_str().contains("Đã kết nối"));
@@ -18407,9 +18603,11 @@ while ($true) {
         assert_eq!(opts_vi[4].id.as_str(), "carbon");
         assert_eq!(opts_vi[5].id.as_str(), "flexible");
         assert_eq!(opts_vi[6].id.as_str(), "agent6");
+        assert_eq!(opts_vi[7].id.as_str(), "neon_orchestrator");
+        assert_eq!(opts_vi[8].id.as_str(), "carbon_orchestrator");
 
         let opts_en = build_interaction_slot_options(&snap, false);
-        assert_eq!(opts_en.len(), 7);
+        assert_eq!(opts_en.len(), 9);
         assert_eq!(opts_en[0].id.as_str(), "group");
         assert!(opts_en[0].label.as_str().contains("Group Chat"));
 

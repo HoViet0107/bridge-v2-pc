@@ -2185,6 +2185,7 @@ impl MobileSyncController {
                 | "request_scope_expansion"
                 | "reconcile_ownership"
                 | "v31_grant_decision"
+                | "v31_decide_permission_request"
                 | "v31_revoke_grant"
                 | "v31_reconcile_lock"
                 | "decide_approval" => "grants",
@@ -4093,23 +4094,26 @@ impl MobileSyncController {
                     Some(serde_json::to_value(&rs).unwrap_or_else(|_| json!({}))),
                 ))
             }
-            "v31_complete_orchestrator_recovery" => {
-                let rs_id = payload
-                    .get("recovery_session_id")
+            "v31_decide_permission_request" => {
+                let req_id = payload
+                    .get("request_id")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let summary = payload.get("summary").and_then(Value::as_str).unwrap_or("");
-                let verifier = payload.get("verifier_agent").and_then(Value::as_str).unwrap_or("");
-                let digests: std::collections::BTreeMap<String, String> = payload
-                    .get("source_digests")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-                let ev = rt.v31_complete_orchestrator_recovery(rs_id, summary, digests, verifier)?;
+                let decision = payload
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .unwrap_or("deny");
+                let ttl_opt = payload.get("ttl_minutes").and_then(Value::as_i64);
+                let (req, grant) = rt.v31_decide_permission_request(
+                    req_id, decision, ttl_opt, device_id,
+                )?;
                 Ok((
-                    format!("Đã hoàn tất phục hồi & ghi bằng chứng {}.", ev.evidence_id),
-                    Some(serde_json::to_value(&ev).unwrap_or_else(|_| json!({}))),
+                    format!("Đã cập nhật yêu cầu quyền {} -> {}.", req.request_id, req.status),
+                    Some(json!({ "request": req, "grant": grant })),
                 ))
+            }
+            "v31_complete_orchestrator_recovery" => {
+                Err("MANUAL_RECOVERY_COMPLETION_FORBIDDEN: Chỉ runtime Orchestrator sau khi thực thi thành công với hiện vật thật trên đĩa mới được phép hoàn tất phiên phục hồi.".into())
             }
             "v31_adjust_plan_post_acceptance" => {
                 let tid = self.resolve_target_task_id(&snap, payload)?;

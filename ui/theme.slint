@@ -123,6 +123,12 @@ export struct AgentSlotModel {
     pending-approval-count: int,
     adaptive-posture-label: string,
     adaptive-rationale: string,
+    is-orchestrator: bool,
+    runtime-capabilities: string,
+    supports-session-recovery: bool,
+    active-recovery-label: string,
+    active-recovery-workflow-id: string,
+    active-recovery-step-id: string,
 }
 
 export struct SessionPickerRowModel {
@@ -306,13 +312,36 @@ export struct V31GrantUiItem {
     status-tone: string,
 }
 
+export struct V31PermissionRequestUiItem {
+    request-id: string,
+    workflow-id: string,
+    step-id: string,
+    orchestrator-slot-id: string,
+    orchestrator-agent: string,
+    required-op: string,
+    file-scope-label: string,
+    command-label: string,
+    gui-label: string,
+    ttl-minutes: int,
+    reason: string,
+    status: string,
+    status-label: string,
+    status-tone: string,
+}
+
 export struct V31RecoveryUiItem {
     recovery-id: string,
+    slot-id: string,
+    workflow-id: string,
+    step-id: string,
     agent: string,
     status: string,
     status-label: string,
+    native-session-id: string,
+    progress-summary: string,
     summary: string,
     evidence-id: string,
+    artifact-count: int,
 }
 
 export struct V31EvidenceUiItem {
@@ -430,6 +459,8 @@ export struct ConversationChannelModel {
     has-draft: bool,
     is-active: bool,
     is-agent6: bool,
+    is-orchestrator: bool,
+    is-read-only: bool,
 }
 
 export struct WorkflowPopoverItemModel {

@@ -150,8 +150,13 @@ export component InteractionPage inherits Rectangle {
     in-out property <string> chat-mode: "exchange";
     in property <string> mode-suggestion: "";
     in-out property <string> draft-text: "";
+    in property <bool> active-channel-is-orchestrator: false;
+    in property <string> active-orchestrator-workflow-id: "";
+    in property <string> active-orchestrator-step-id: "";
+    in property <string> active-orchestrator-recovery-id: "";
     callback accept-mode-suggestion(string);
     callback dismiss-mode-suggestion();
+    callback open-orchestrator-flowcard(string, string);
 
     // Scroll-anchor preservation & Jump-to-Latest state (DEF-04) — preserved intact!
     property <bool> pending-prepend: false;
@@ -352,7 +357,7 @@ export component InteractionPage inherits Rectangle {
 
                         for ch in root.channels: VerticalLayout {
                             spacing: 0px;
-                            if !ch.is-agent6: Rectangle {
+                            if !ch.is-agent6 && !ch.is-orchestrator: Rectangle {
                             height: 52px;
                             border-radius: 9px;
                             border-width: ch.is-active ? 1px : 0px;
@@ -465,6 +470,120 @@ export component InteractionPage inherits Rectangle {
                                 }
                             }
                         }
+                        }
+
+                        // Dedicated section for V3.1 Recovery Orchestrators (`07 Neon Orchestrator`, `08 Carbon Orchestrator`)
+                        Rectangle {
+                            height: 24px;
+                            background: transparent;
+                            Text {
+                                x: 4px;
+                                y: 8px;
+                                text: I18n.vi ? "ORCHESTRATOR (PHỤC HỒI)" : "ORCHESTRATORS";
+                                font-size: 9.5px;
+                                font-weight: 700;
+                                color: #0f766e;
+                            }
+                        }
+
+                        for ch in root.channels: VerticalLayout {
+                            spacing: 0px;
+                            if ch.is-orchestrator: Rectangle {
+                                height: 54px;
+                                border-radius: 9px;
+                                border-width: 1px;
+                                border-color: ch.is-active ? #0d9488 : #99f6e4;
+                                background: ch.is-active ? #ccfbf1
+                                          : orch-ta.has-hover ? #f0fdfa : #f8fafc;
+
+                                orch-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select-target-slot-option(-1, ch.id); }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 9px;
+                                    padding-right: 9px;
+                                    spacing: 8px;
+
+                                    Rectangle {
+                                        width: 28px;
+                                        height: 28px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 8px;
+                                        background: ch.is-active ? #0f766e : #ccfbf1;
+                                        border-width: 1px;
+                                        border-color: #99f6e4;
+
+                                        Text {
+                                            text: ch.index-badge;
+                                            font-size: 10.5px;
+                                            font-weight: 700;
+                                            color: ch.is-active ? #ffffff : #0f766e;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        alignment: center;
+                                        spacing: 2px;
+
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            Text {
+                                                text: ch.title;
+                                                font-size: 11.5px;
+                                                font-weight: 700;
+                                                color: #0f766e;
+                                                overflow: elide;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                            }
+                                            Rectangle {
+                                                height: 15px;
+                                                border-radius: 4px;
+                                                background: #e2e8f0;
+                                                HorizontalLayout {
+                                                    padding-left: 4px;
+                                                    padding-right: 4px;
+                                                    Text {
+                                                        text: I18n.vi ? "Chỉ đọc" : "RO";
+                                                        font-size: 8.5px;
+                                                        font-weight: 700;
+                                                        color: #475569;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 5px;
+                                            Rectangle {
+                                                width: 6px;
+                                                height: 6px;
+                                                border-radius: 3px;
+                                                y: (parent.height - self.height) / 2;
+                                                background: ch.connection-tone == "green" ? Theme.status-green-dot
+                                                          : ch.connection-tone == "amber" ? Theme.status-amber-dot
+                                                          : ch.connection-tone == "red" ? Theme.status-red
+                                                          : Theme.status-gray-dot;
+                                            }
+                                            Text {
+                                                text: ch.subtitle != "" ? ch.subtitle : "AGY Orchestrator";
+                                                font-size: 10px;
+                                                color: Theme.text-muted;
+                                                overflow: elide;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         // Separated section for Experimental Agent 6 (`PC-01A / PC-01B`)
@@ -823,6 +942,53 @@ export component InteractionPage inherits Rectangle {
             height: 1px;
             width: 100%;
             background: Theme.border-subtle;
+        }
+    }
+
+    // Read-only Orchestrator Channel Context Banner with bidirectional link back to Flowcard!
+    if root.active-channel-is-orchestrator: Rectangle {
+        height: 44px;
+        vertical-stretch: 0;
+        background: #f0fdfa;
+        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #99f6e4; }
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 10px;
+            alignment: space-between;
+            HorizontalLayout {
+                spacing: 8px;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                VectorIcon { kind: "shield"; icon-size: 14px; stroke-color: #0f766e; y: (parent.height - self.height) / 2; }
+                Text {
+                    text: root.active-orchestrator-workflow-id != ""
+                        ? (I18n.vi
+                            ? ("Kênh lịch sử chỉ đọc · Phiên " + root.active-orchestrator-recovery-id + " · " + root.active-orchestrator-workflow-id + " / " + root.active-orchestrator-step-id)
+                            : ("Read-only history · " + root.active-orchestrator-recovery-id + " · " + root.active-orchestrator-workflow-id))
+                        : (I18n.vi
+                            ? "Kênh thực thi Orchestrator (Chỉ đọc) — mọi chỉ dẫn được giao tự động từ Flowcard qua Kênh chung."
+                            : "Orchestrator execution history (Read-only).");
+                    font-size: 11.5px;
+                    font-weight: 600;
+                    color: #0f766e;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+            }
+            if root.active-orchestrator-workflow-id != "": LightActionButton {
+                text: I18n.vi ? "<- Quay lại Flowcard" : "<- Back to Flowcard";
+                primary: true;
+                y: (parent.height - self.height) / 2;
+                clicked => {
+                    root.open-orchestrator-flowcard(
+                        root.active-orchestrator-workflow-id,
+                        root.active-orchestrator-step-id
+                    );
+                }
+            }
         }
     }
 

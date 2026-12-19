@@ -279,6 +279,7 @@ pub fn default_direct_chat_agy_effort(slot_id: SlotId) -> &'static str {
         SlotId::Codex => "",
         SlotId::Hydrogen | SlotId::Flexible => "low",
         SlotId::Neon | SlotId::Carbon | SlotId::Agent6 => "medium",
+        SlotId::NeonOrchestrator | SlotId::CarbonOrchestrator => "",
     }
 }
 
@@ -382,6 +383,9 @@ pub fn resolve_agy_model_capability(
 ) -> Option<String> {
     if slot_id == SlotId::Codex {
         return None;
+    }
+    if slot_id.is_orchestrator_slot() {
+        return slot_id.expected_fixed_model().map(ToString::to_string);
     }
 
     let allowed_models: Vec<&ModelOption> = available_models

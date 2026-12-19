@@ -64,7 +64,8 @@ use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use translator::{translation_source_hash, SidecarTranslator};
 use uuid::Uuid;
 
-/// Approved persistent Agent Slots (`PAS01-PAS05` workflow slots + `Agent 6` Hydrogen ad-hoc slot).
+/// Approved persistent Agent Slots (`PAS01-PAS05` workflow slots + `Agent 6` ad-hoc +
+/// `Neon Orchestrator` / `Carbon Orchestrator` V3.1 recovery executors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SlotId {
     Codex,
@@ -73,16 +74,20 @@ pub enum SlotId {
     Carbon,
     Flexible,
     Agent6,
+    NeonOrchestrator,
+    CarbonOrchestrator,
 }
 
 impl SlotId {
-    pub const ALL: [SlotId; 6] = [
+    pub const ALL: [SlotId; 8] = [
         SlotId::Codex,
         SlotId::Hydrogen,
         SlotId::Neon,
         SlotId::Carbon,
         SlotId::Flexible,
         SlotId::Agent6,
+        SlotId::NeonOrchestrator,
+        SlotId::CarbonOrchestrator,
     ];
 
     #[allow(dead_code)]
@@ -93,6 +98,14 @@ impl SlotId {
         SlotId::Carbon,
         SlotId::Flexible,
     ];
+
+    pub fn is_orchestrator_slot(self) -> bool {
+        matches!(self, SlotId::NeonOrchestrator | SlotId::CarbonOrchestrator)
+    }
+
+    pub fn is_read_only_channel(self) -> bool {
+        !matches!(self, SlotId::Codex)
+    }
 
     pub fn is_workflow_slot(self) -> bool {
         !matches!(self, SlotId::Agent6)
@@ -105,19 +118,28 @@ impl SlotId {
             3 => SlotId::Carbon,
             4 => SlotId::Flexible,
             5 => SlotId::Agent6,
+            6 => SlotId::NeonOrchestrator,
+            7 => SlotId::CarbonOrchestrator,
             _ => SlotId::Codex,
         }
     }
 
     #[allow(dead_code)]
     pub fn from_id_str(s: &str) -> Option<Self> {
-        match s {
+        match s.trim().to_ascii_lowercase().as_str() {
             "codex" => Some(SlotId::Codex),
             "hydrogen" => Some(SlotId::Hydrogen),
             "neon" => Some(SlotId::Neon),
             "carbon" => Some(SlotId::Carbon),
             "flexible" => Some(SlotId::Flexible),
             "agent6" | "agent_6" | "agent-6" => Some(SlotId::Agent6),
+            "neon_orchestrator" | "neon-orchestrator" | "neon_orch" | "neon orchestrator" => {
+                Some(SlotId::NeonOrchestrator)
+            }
+            "carbon_orchestrator"
+            | "carbon-orchestrator"
+            | "carbon_orch"
+            | "carbon orchestrator" => Some(SlotId::CarbonOrchestrator),
             _ => None,
         }
     }
@@ -130,6 +152,8 @@ impl SlotId {
             SlotId::Carbon => 3,
             SlotId::Flexible => 4,
             SlotId::Agent6 => 5,
+            SlotId::NeonOrchestrator => 6,
+            SlotId::CarbonOrchestrator => 7,
         }
     }
 
@@ -141,6 +165,8 @@ impl SlotId {
             SlotId::Carbon => "carbon",
             SlotId::Flexible => "flexible",
             SlotId::Agent6 => "agent6",
+            SlotId::NeonOrchestrator => "neon_orchestrator",
+            SlotId::CarbonOrchestrator => "carbon_orchestrator",
         }
     }
 
@@ -153,6 +179,8 @@ impl SlotId {
             SlotId::Carbon => "04",
             SlotId::Flexible => "05",
             SlotId::Agent6 => "06",
+            SlotId::NeonOrchestrator => "07",
+            SlotId::CarbonOrchestrator => "08",
         }
     }
 
@@ -164,6 +192,8 @@ impl SlotId {
             SlotId::Carbon => "Carbon",
             SlotId::Flexible => "Flexible",
             SlotId::Agent6 => "Agent 6",
+            SlotId::NeonOrchestrator => "Neon Orchestrator",
+            SlotId::CarbonOrchestrator => "Carbon Orchestrator",
         }
     }
 
@@ -178,23 +208,28 @@ impl SlotId {
             | SlotId::Neon
             | SlotId::Carbon
             | SlotId::Flexible
-            | SlotId::Agent6 => ProviderKind::Agy,
+            | SlotId::Agent6
+            | SlotId::NeonOrchestrator
+            | SlotId::CarbonOrchestrator => ProviderKind::Agy,
         }
     }
 
     /// Stage 1 (`PAS01..PAS05`): Slot 1 (`Codex`) is fixed to `ProviderKind::Codex`,
-    /// and AGY Slots (`Hydrogen`, `Neon`, `Carbon`, `Flexible`, `Agent6`) are fixed to `ProviderKind::Agy`.
+    /// and AGY Slots (`Hydrogen`, `Neon`, `Carbon`, `Flexible`, `Agent6`, Orchestrators) are fixed to `ProviderKind::Agy`.
     pub fn allows_provider_switch(self) -> bool {
         false
     }
 
-    /// Fixed AGY slots enforce their approved model identity against cross-assignment of synthetic
-    /// slot IDs (`gemini-4-hydrogen` / `neon` / `carbon`), while permitting live dynamic ACP models.
+    /// Fixed AGY slots enforce their approved model identity against cross-assignment.
+    /// Dedicated V3.1 Orchestrator slots (`NeonOrchestrator`, `CarbonOrchestrator`) enforce their
+    /// dedicated AGY Orchestrator models exclusively.
     pub fn expected_fixed_model(self) -> Option<&'static str> {
         match self {
             SlotId::Hydrogen | SlotId::Agent6 => Some("gemini-4-hydrogen"),
             SlotId::Neon => Some("gemini-4-neon"),
             SlotId::Carbon => Some("gemini-4-carbon"),
+            SlotId::NeonOrchestrator => Some("gemini-pro-orchestrator-neon"),
+            SlotId::CarbonOrchestrator => Some("gemini-pro-orchestrator"),
             SlotId::Codex | SlotId::Flexible => None,
         }
     }
@@ -203,6 +238,11 @@ impl SlotId {
         let trimmed = model_id.trim();
         if trimmed.is_empty() {
             return true;
+        }
+        if self.is_orchestrator_slot() {
+            return self
+                .expected_fixed_model()
+                .is_some_and(|expected| trimmed.eq_ignore_ascii_case(expected));
         }
         if is_prohibited_agy_orchestrator_model(trimmed) {
             return false;
@@ -278,6 +318,12 @@ pub struct AgentSlotRuntimeView {
     pub history_notice: String,
     pub error: Option<String>,
     pub config_warning: Option<String>,
+    pub is_orchestrator: bool,
+    pub supports_session_recovery: bool,
+    pub runtime_capabilities_label: String,
+    pub active_recovery_session_id: String,
+    pub active_recovery_workflow_id: String,
+    pub active_recovery_step_id: String,
     pub messages: Vec<LiveMessage>,
 }
 
@@ -322,7 +368,10 @@ impl AgentSlotRuntimeView {
                     SlotId::Hydrogen => "high".into(),
                     SlotId::Neon | SlotId::Agent6 => "medium".into(),
                     SlotId::Carbon => "low".into(),
-                    SlotId::Codex | SlotId::Flexible => String::new(),
+                    SlotId::Codex
+                    | SlotId::Flexible
+                    | SlotId::NeonOrchestrator
+                    | SlotId::CarbonOrchestrator => String::new(),
                 }
             }),
             observed_model: rec
@@ -359,6 +408,25 @@ impl AgentSlotRuntimeView {
                 None
             },
             config_warning: None,
+            is_orchestrator: slot_id.is_orchestrator_slot(),
+            supports_session_recovery: slot_id.default_provider() == ProviderKind::Agy,
+            runtime_capabilities_label: match slot_id {
+                SlotId::NeonOrchestrator => {
+                    "AGY ACP 1.6 · Orchestrator (Neon) · session/resume · loadSession · Phục hồi môi trường, build & sửa lỗi (cấp quyền TTL)".into()
+                }
+                SlotId::CarbonOrchestrator => {
+                    "AGY ACP 1.6 · Orchestrator (Carbon) · session/resume · loadSession · Kiểm chứng độc lập GUI/WAV & bằng chứng (cấp quyền TTL)".into()
+                }
+                SlotId::Codex => {
+                    "Codex CLI · Điều phối Kênh chung (4 chế độ V3.1) · Không sửa mã trực tiếp".into()
+                }
+                _ => {
+                    "AGY ACP 1.6 · session/resume · loadSession · Kênh lịch sử chỉ đọc".into()
+                }
+            },
+            active_recovery_session_id: String::new(),
+            active_recovery_workflow_id: String::new(),
+            active_recovery_step_id: String::new(),
             messages: vec![],
         }
     }
@@ -495,7 +563,7 @@ fn refresh_cached_workspace_fs_shared(inner: &Arc<Mutex<RuntimeInner>>) {
 pub struct RuntimeSnapshot {
     pub codex_env: ProviderEnvironmentView,
     pub agy_env: ProviderEnvironmentView,
-    pub slots: [AgentSlotRuntimeView; 6],
+    pub slots: [AgentSlotRuntimeView; 8],
     pub favorites: Vec<FavoriteSessionRecord>,
     pub budgets: Vec<PersistedBudgetRecord>,
     pub registered_projects: Vec<RegisteredProjectRecord>,
@@ -686,6 +754,14 @@ impl RuntimeInner {
             AgentSlotRuntimeView::from_persisted(SlotId::Carbon, by_id.get("carbon").copied()),
             AgentSlotRuntimeView::from_persisted(SlotId::Flexible, by_id.get("flexible").copied()),
             AgentSlotRuntimeView::from_persisted(SlotId::Agent6, by_id.get("agent6").copied()),
+            AgentSlotRuntimeView::from_persisted(
+                SlotId::NeonOrchestrator,
+                by_id.get("neon_orchestrator").copied(),
+            ),
+            AgentSlotRuntimeView::from_persisted(
+                SlotId::CarbonOrchestrator,
+                by_id.get("carbon_orchestrator").copied(),
+            ),
         ];
 
         // Restore persisted Bridge-local / cached native messages immediately on startup
@@ -15716,6 +15792,14 @@ pub fn build_new_session_slot_label(
             "[Agent 6]".to_string(),
             format!("[Agent 6 · Hydrogen] {} · {}", proj, local_stamp),
         ),
+        SlotId::NeonOrchestrator => (
+            "[Neon Orch]".to_string(),
+            format!("[Neon Orchestrator · Phục hồi] {} · {}", proj, local_stamp),
+        ),
+        SlotId::CarbonOrchestrator => (
+            "[Carbon Orch]".to_string(),
+            format!("[Carbon Orchestrator · Kiểm chứng] {} · {}", proj, local_stamp),
+        ),
     }
 }
 
@@ -18085,10 +18169,16 @@ mod tests {
         let rt = RuntimeManager::new(store, Arc::new(|_| {})).expect("rt");
 
         let snap = rt.snapshot();
-        assert_eq!(SlotId::ALL.len(), 6);
+        assert_eq!(SlotId::ALL.len(), 8);
         assert_eq!(SlotId::WORKFLOW_SLOTS.len(), 5);
         assert!(!SlotId::WORKFLOW_SLOTS.contains(&SlotId::Agent6));
         assert!(!SlotId::Agent6.is_workflow_slot());
+        assert!(SlotId::NeonOrchestrator.is_orchestrator_slot());
+        assert!(SlotId::CarbonOrchestrator.is_orchestrator_slot());
+        assert!(SlotId::NeonOrchestrator.allows_model("gemini-pro-orchestrator-neon"));
+        assert!(!SlotId::NeonOrchestrator.allows_model("gemini-4-neon"));
+        assert!(SlotId::CarbonOrchestrator.allows_model("gemini-pro-orchestrator"));
+        assert!(!SlotId::Neon.allows_model("gemini-pro-orchestrator-neon"));
 
         let s6 = snap.slot(SlotId::Agent6);
         assert_eq!(s6.provider, ProviderKind::Agy);

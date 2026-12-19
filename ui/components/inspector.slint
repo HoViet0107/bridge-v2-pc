@@ -13,6 +13,7 @@ import {
     V31EvidenceUiItem,
     V31GrantUiItem,
     V31HunkUiItem,
+    V31PermissionRequestUiItem,
     V31RecoveryUiItem,
     WorkflowNodeModel,
 } from "../theme.slint";
@@ -74,6 +75,7 @@ export component InspectorPanel inherits Rectangle {
     in-out property <string> v31-ask-question: "";
     in property <string> v31-flowcard-answer: "";
     in property <[V31GrantUiItem]> v31-grants;
+    in property <[V31PermissionRequestUiItem]> v31-permission-requests;
     in property <[V31RecoveryUiItem]> v31-recovery-sessions;
     in property <[V31EvidenceUiItem]> v31-evidence-items;
     in property <[V31DefectUiItem]> v31-open-defects;
@@ -121,7 +123,9 @@ export component InspectorPanel inherits Rectangle {
     callback v31-grant-revoke(string);
     callback v31-reconcile-lock();
     callback v31-start-recovery(string);
-    callback v31-complete-recovery(string);
+    callback v31-approve-permission-request(string, int);
+    callback v31-deny-permission-request(string);
+    callback v31-open-orchestrator-history(string);
     callback v31-prepare-commit();
     callback v31-toggle-hunk(string);
     callback v31-approve-commit();
@@ -1157,6 +1161,79 @@ export component InspectorPanel inherits Rectangle {
                                     enabled: !root.action-busy;
                                     mouse-cursor: !root.action-busy ? pointer : default;
                                     clicked => { root.open-manual-scope-modal(); }
+                                }
+                            }
+
+                            // Structured Flowcard Permission Requests (above the fold so pending Orchestrator grants are immediately visible!)
+                            if root.v31-permission-requests.length > 0: Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.status-amber-border;
+                                background: Theme.status-amber-bg;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 5px;
+                                    Text {
+                                        text: I18n.vi ? "Yêu cầu cấp quyền bổ sung tại Flowcard" : "Flowcard Permission Requests";
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        color: #92400e;
+                                    }
+                                    for pr in root.v31-permission-requests: Rectangle {
+                                        border-radius: 6px;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+                                        background: Theme.bg-surface;
+                                        VerticalLayout {
+                                            padding: 6px;
+                                            spacing: 3px;
+                                            HorizontalLayout {
+                                                alignment: space-between;
+                                                Text {
+                                                    text: pr.orchestrator-agent + " · TTL " + pr.ttl-minutes + "p";
+                                                    font-size: 10.5px;
+                                                    font-weight: 700;
+                                                    color: Theme.text-primary;
+                                                    overflow: elide;
+                                                }
+                                                PillBadge { text: pr.status-label; tone: pr.status-tone; }
+                                            }
+                                            Text {
+                                                text: "Tệp: " + pr.file-scope-label;
+                                                font-size: 9.5px;
+                                                color: Theme.text-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                            if pr.command-label != "": Text {
+                                                text: "Lệnh: " + pr.command-label;
+                                                font-size: 9.5px;
+                                                color: Theme.text-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                            Text {
+                                                text: pr.gui-label + " · " + pr.reason;
+                                                font-size: 9.5px;
+                                                color: Theme.text-muted;
+                                                wrap: word-wrap;
+                                            }
+                                            if pr.status == "pending": HorizontalLayout {
+                                                spacing: 4px;
+                                                LightActionButton {
+                                                    text: I18n.vi ? "Duyệt 30p" : "Approve 30m";
+                                                    primary: true;
+                                                    clicked => { root.v31-approve-permission-request(pr.request-id, 30); }
+                                                }
+                                                LightActionButton {
+                                                    text: I18n.vi ? "60p" : "60m";
+                                                    clicked => { root.v31-approve-permission-request(pr.request-id, 60); }
+                                                }
+                                                LightActionButton {
+                                                    text: I18n.vi ? "Từ chối" : "Deny";
+                                                    clicked => { root.v31-deny-permission-request(pr.request-id); }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -2205,7 +2282,7 @@ export component InspectorPanel inherits Rectangle {
                                 }
                             }
 
-                            // 3. Orchestrator Recovery Sessions (Neon / Carbon)
+                            // 3. Orchestrator Recovery Sessions (Neon / Carbon) — NO manual fake completion button!
                             Rectangle {
                                 border-radius: 8px;
                                 border-width: 1px;
@@ -2239,11 +2316,31 @@ export component InspectorPanel inherits Rectangle {
                                         VerticalLayout {
                                             padding: 6px;
                                             spacing: 3px;
-                                            Text {
-                                                text: rs.agent + " · " + rs.status-label;
-                                                font-size: 10.5px;
-                                                font-weight: 700;
-                                                color: Theme.text-primary;
+                                            HorizontalLayout {
+                                                alignment: space-between;
+                                                Text {
+                                                    text: rs.agent + " · " + rs.status-label;
+                                                    font-size: 10.5px;
+                                                    font-weight: 700;
+                                                    color: Theme.text-primary;
+                                                    overflow: elide;
+                                                }
+                                                if rs.artifact-count > 0: PillBadge {
+                                                    text: rs.artifact-count + " tệp";
+                                                    tone: "green";
+                                                }
+                                            }
+                                            if rs.native-session-id != "": Text {
+                                                text: "Phiên: " + rs.native-session-id;
+                                                font-size: 9.5px;
+                                                color: Theme.text-muted;
+                                                overflow: elide;
+                                            }
+                                            if rs.progress-summary != "": Text {
+                                                text: rs.progress-summary;
+                                                font-size: 10px;
+                                                color: #0f766e;
+                                                wrap: word-wrap;
                                             }
                                             if rs.summary != "": Text {
                                                 text: rs.summary;
@@ -2251,10 +2348,15 @@ export component InspectorPanel inherits Rectangle {
                                                 color: Theme.text-secondary;
                                                 wrap: word-wrap;
                                             }
-                                            if rs.status == "running": LightActionButton {
-                                                text: I18n.vi ? "Hoàn tất & trả bằng chứng" : "Complete & Return";
-                                                primary: true;
-                                                clicked => { root.v31-complete-recovery(rs.recovery-id); }
+                                            if rs.evidence-id != "": Text {
+                                                text: "Bằng chứng thực tế: " + rs.evidence-id;
+                                                font-size: 9.5px;
+                                                font-weight: 700;
+                                                color: #166534;
+                                            }
+                                            LightActionButton {
+                                                text: I18n.vi ? "Mở lịch sử Orchestrator" : "Open Orchestrator History";
+                                                clicked => { root.v31-open-orchestrator-history(rs.slot-id); }
                                             }
                                         }
                                     }

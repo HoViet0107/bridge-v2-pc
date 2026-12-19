@@ -296,7 +296,7 @@ fn stage_m1_pin_pairing_lockout_sha256_token_storage_and_instant_revocation() {
         http_raw_request(port, "GET", "/api/v1/sync?since_seq=0", Some(&raw_token), None);
     assert_eq!(s_code, 200);
     assert_eq!(s_body["ok"], true);
-    assert!(s_body["state"]["slots"].as_array().unwrap().len() == 6);
+    assert!(s_body["state"]["slots"].as_array().unwrap().len() == 8);
 
     // 4. Instant device revocation invalidates Bearer token (`401 Unauthorized`)
     let revoked_n = ctrl.revoke_all_devices().expect("revoke devices");

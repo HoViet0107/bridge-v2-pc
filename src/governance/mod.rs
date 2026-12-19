@@ -181,6 +181,8 @@ impl AgentRole {
             SlotId::Carbon => AgentRole::IndependentReviewer,
             SlotId::Flexible => AgentRole::ManualChat,
             SlotId::Agent6 => AgentRole::Researcher,
+            SlotId::NeonOrchestrator => AgentRole::SeniorExecutor,
+            SlotId::CarbonOrchestrator => AgentRole::IndependentReviewer,
         }
     }
 
@@ -205,6 +207,10 @@ impl AgentRole {
             }
             // Agent 6 is read-only by default and does not participate in workflow execution slots.
             SlotId::Agent6 => self.is_read_only_role() && self != AgentRole::ChiefSupervisor,
+            // V3.1 Orchestrators hold scoped recovery/verification roles only (never ChiefSupervisor).
+            SlotId::NeonOrchestrator | SlotId::CarbonOrchestrator => {
+                self != AgentRole::ChiefSupervisor
+            }
         }
     }
 
@@ -252,6 +258,16 @@ impl AgentRole {
                 AgentRole::Debugger,
                 AgentRole::Tester,
                 AgentRole::IndependentReviewer,
+            ],
+            SlotId::NeonOrchestrator => &[
+                AgentRole::SeniorExecutor,
+                AgentRole::Debugger,
+                AgentRole::Researcher,
+            ],
+            SlotId::CarbonOrchestrator => &[
+                AgentRole::IndependentReviewer,
+                AgentRole::Tester,
+                AgentRole::Debugger,
             ],
         }
     }
@@ -367,7 +383,13 @@ impl AuthorityTier {
     pub fn default_for_slot(slot_id: SlotId) -> Self {
         match slot_id {
             SlotId::Codex => AuthorityTier::Da2CodexSupervisor,
-            SlotId::Hydrogen | SlotId::Neon | SlotId::Carbon | SlotId::Flexible | SlotId::Agent6 => {
+            SlotId::Hydrogen
+            | SlotId::Neon
+            | SlotId::Carbon
+            | SlotId::Flexible
+            | SlotId::Agent6
+            | SlotId::NeonOrchestrator
+            | SlotId::CarbonOrchestrator => {
                 AuthorityTier::Da1DelegatedAgent
             }
         }
