@@ -15363,7 +15363,7 @@ mod tests {
         {
             let store2 = StateStore::open_at(p.clone()).expect("reopen v9");
             assert_eq!(store2.schema_version().unwrap(), storage::CURRENT_SCHEMA_VERSION);
-            assert_eq!(storage::CURRENT_SCHEMA_VERSION, 9);
+            assert_eq!(storage::CURRENT_SCHEMA_VERSION, 10);
             let reg = store2.load_artifacts_registry().expect("load artifacts_registry");
             assert!(
                 reg.iter().any(|a| a.task_id == task_id && a.artifact_type == "plan"),
@@ -15828,8 +15828,8 @@ mod tests {
 
         // Cold reopen SQLite v9 store -> confirm cleaned tasks stay deleted while active Task D, sessions, favorites & budgets persist!
         {
-            let store2 = StateStore::open_at(p.clone()).expect("reopen v9");
-            assert_eq!(store2.schema_version().unwrap(), 9);
+            let store2 = StateStore::open_at(p.clone()).expect("reopen v10");
+            assert_eq!(store2.schema_version().unwrap(), storage::CURRENT_SCHEMA_VERSION);
             let rt2 = RuntimeManager::new(store2, Arc::new(|_| {})).expect("rt2");
             let snap2 = rt2.snapshot();
             assert_eq!(snap2.orchestration.tasks.len(), 1);
@@ -16092,8 +16092,8 @@ mod tests {
 
         // 7. Cold SQLite v9 restart: verify manual `Paused` durability, `artifacts_registry` lineage (`Superseded` + `VCP Verified`), and budgets!
         {
-            let store2 = StateStore::open_at(p.clone()).expect("cold reopen v9");
-            assert_eq!(store2.schema_version().unwrap(), 9);
+            let store2 = StateStore::open_at(p.clone()).expect("cold reopen v10");
+            assert_eq!(store2.schema_version().unwrap(), storage::CURRENT_SCHEMA_VERSION);
             let rt2 = RuntimeManager::new(store2, Arc::new(|_| {})).expect("rt2");
             let snap2 = rt2.snapshot();
 

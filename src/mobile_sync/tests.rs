@@ -2972,25 +2972,66 @@ fn part2_mobile_sync_send_message_call_subagent_and_mutex() {
         .dispatch_action_inner("dev-1", "send_message", &payload_non_group)
         .is_err());
 
-    let payload_ok = serde_json::json!({
+    // V3.1 Decision 2.1: direct subagent call is completely removed, and non-general channels are read-only history.
+    let payload_subagent_removed = serde_json::json!({
         "target": "group",
         "text": "Nhờ Agent 6 kiểm tra nhanh",
         "ask_plan": false,
         "call_subagent": true
     });
+    let err_sub = ctrl
+        .dispatch_action_inner("dev-1", "send_message", &payload_subagent_removed)
+        .unwrap_err();
+    assert!(err_sub.contains("Gọi agent con"), "got: {}", err_sub);
+
+    let payload_ro_channel = serde_json::json!({
+        "target": "hydrogen",
+        "text": "Gửi trực tiếp vào agent con"
+    });
+    let err_ro = ctrl
+        .dispatch_action_inner("dev-1", "send_message", &payload_ro_channel)
+        .unwrap_err();
+    assert!(err_ro.contains("READ_ONLY_CHANNEL"), "got: {}", err_ro);
+
+    // Normal group message still dispatches cleanly to Codex!
+    let payload_ok = serde_json::json!({
+        "target": "group",
+        "text": "Trao đổi bình thường với Codex",
+        "ask_plan": false,
+        "call_subagent": false
+    });
     ctrl.dispatch_action_inner("dev-1", "send_message", &payload_ok)
-        .expect("mobile send_message with call_subagent succeeds");
+        .expect("normal group message succeeds");
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
     while std::time::Instant::now() < deadline {
-        if dispatched.lock().unwrap().len() >= 2
-            && rt.snapshot().slot(SlotId::Agent6).operation_state == SlotOperationState::Idle
+        if !dispatched.lock().unwrap().is_empty()
+            && rt.snapshot().slot(SlotId::Codex).operation_state == SlotOperationState::Idle
         {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    assert_eq!(*dispatched.lock().unwrap(), vec![SlotId::Codex, SlotId::Agent6]);
+    assert_eq!(*dispatched.lock().unwrap(), vec![SlotId::Codex]);
+
+    // P0-08: Verify `expected_revision` -> REVISION_CONFLICT & SQLite durable command replay.
+    let rev_before = ctrl.store.v31_get_domain_revision("workflow").unwrap_or(1);
+    let conflict = ctrl.execute_mobile_command(
+        "dev-mob",
+        "CMD-CONFLICT-1",
+        "pause_orchestration",
+        &serde_json::json!({ "expected_revision": rev_before + 99, "domain": "workflow" }),
+    );
+    assert!(!conflict.ok);
+    assert!(conflict.message.contains("REVISION_CONFLICT"));
+    assert_eq!(
+        conflict
+            .data
+            .as_ref()
+            .and_then(|d| d.get("code"))
+            .and_then(|v| v.as_str()),
+        Some("REVISION_CONFLICT")
+    );
 
     let _ = ws_str;
     ctrl.shutdown();

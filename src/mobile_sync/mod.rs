@@ -403,6 +403,7 @@ struct HubState {
     idempotency_map: HashMap<String, MobileCommandOutcome>,
     known_plan_proposals: HashMap<String, WorkflowPlanProposal>,
     seen_translation_errors: HashMap<String, String>,
+    domain_revisions: std::collections::BTreeMap<String, u64>,
 }
 
 struct ActiveDaemonInstance {
@@ -465,7 +466,14 @@ impl MobileSyncController {
         let initial_fp = compute_milestone_fingerprint(&initial_snap);
         let mut initial_plans = HashMap::new();
         Self::harvest_plan_proposals_into(&initial_snap, &mut initial_plans);
-        let initial_dto = Arc::new(project_mobile_sync_state(
+        let mut initial_revs = std::collections::BTreeMap::new();
+        for d in ["workflow", "chat", "grants", "artifacts", "commit"] {
+            initial_revs.insert(
+                d.to_string(),
+                store.v31_get_domain_revision(d).unwrap_or(1),
+            );
+        }
+        let mut initial_dto_val = project_mobile_sync_state(
             &server_boot_id,
             1,
             &pc_name,
@@ -474,7 +482,9 @@ impl MobileSyncController {
             &paired,
             &initial_snap,
             &plan_cache,
-        ));
+        );
+        initial_dto_val.domain_revisions = initial_revs.clone();
+        let initial_dto = Arc::new(initial_dto_val);
         let pairing = EphemeralPairingSession::generate_new();
         let host_for_qr = if ts_ip.is_empty() {
             "127.0.0.1"
@@ -513,6 +523,7 @@ impl MobileSyncController {
                 idempotency_map: HashMap::with_capacity(IDEMPOTENCY_CACHE_CAPACITY),
                 known_plan_proposals: initial_plans,
                 seen_translation_errors: initial_snap.translation_errors.clone(),
+                domain_revisions: initial_revs,
             }),
             condvar: Condvar::new(),
             daemon: Mutex::new(None),
@@ -1142,7 +1153,7 @@ impl MobileSyncController {
         plan_cache: &Mutex<MarkdownRenderCache>,
     ) {
         if h.dto_dirty || h.latest_dto.seq_id != h.seq_id {
-            let dto = project_mobile_sync_state(
+            let mut dto = project_mobile_sync_state(
                 server_boot_id,
                 h.seq_id,
                 pc_name,
@@ -1152,6 +1163,7 @@ impl MobileSyncController {
                 &h.latest_snap,
                 plan_cache,
             );
+            dto.domain_revisions = h.domain_revisions.clone();
             h.latest_dto = Arc::new(dto);
             h.dto_dirty = false;
         }
@@ -1174,7 +1186,7 @@ impl MobileSyncController {
         if defer_dto_projection {
             h.dto_dirty = true;
         } else {
-            let dto = project_mobile_sync_state(
+            let mut dto = project_mobile_sync_state(
                 server_boot_id,
                 next_seq,
                 pc_name,
@@ -1184,6 +1196,7 @@ impl MobileSyncController {
                 &h.latest_snap,
                 plan_cache,
             );
+            dto.domain_revisions = h.domain_revisions.clone();
             h.latest_dto = Arc::new(dto);
             h.dto_dirty = false;
         }
@@ -2077,6 +2090,96 @@ impl MobileSyncController {
             if let Some(cached) = h.idempotency_map.get(client_action_id) {
                 return cached.clone();
             }
+            let seq_hint = h.seq_id;
+            let replay_dto = Arc::clone(&h.latest_dto);
+            drop(h);
+            // Durable cross-restart replay check from SQLite v10 `v31_sync_commands`
+            if let Ok(Some(saved_json)) = self.store.v31_lookup_sync_command(client_action_id) {
+                if let Ok(val) = serde_json::from_str::<Value>(&saved_json) {
+                    let msg = val
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Replayed")
+                        .to_string();
+                    let data = val.get("data").cloned();
+                    return MobileCommandOutcome {
+                        ok: true,
+                        client_action_id: client_action_id.to_string(),
+                        message: msg,
+                        server_boot_id: self.server_boot_id.clone(),
+                        seq_id: val.get("seq_id").and_then(Value::as_u64).unwrap_or(seq_hint),
+                        artifact_content_md: None,
+                        error: None,
+                        data,
+                        state: Some(replay_dto),
+                    };
+                }
+            }
+        }
+
+        // P0-08: Optimistic concurrency check (`expected_revision` + `domain`)
+        let v31_domain = payload
+            .get("domain")
+            .and_then(Value::as_str)
+            .unwrap_or(match action {
+                "send_message" => "chat",
+                "create_commit_candidate"
+                | "approve_commit_candidate"
+                | "execute_luna_commit"
+                | "reconcile_commit"
+                | "v31_create_commit_candidate"
+                | "v31_approve_commit_candidate"
+                | "v31_execute_luna_commit"
+                | "v31_reconcile_commit"
+                | "vcp_local_commit" => "commit",
+                "decide_scope_expansion"
+                | "v31_grant_decision"
+                | "v31_revoke_grant"
+                | "v31_reconcile_lock"
+                | "decide_approval" => "grants",
+                _ => "workflow",
+            });
+        if let Some(exp_rev) = payload.get("expected_revision").and_then(Value::as_u64) {
+            let cur_rev = self.store.v31_get_domain_revision(v31_domain).unwrap_or(1);
+            if exp_rev != cur_rev {
+                let conflict_msg = format!(
+                    "REVISION_CONFLICT: domain '{}' expected v{}, PC is at v{}. Reload before retrying.",
+                    v31_domain, exp_rev, cur_rev
+                );
+                let fresh_snap = self.runtime.snapshot();
+                let mut h = self.hub.lock().unwrap();
+                h.latest_snap = fresh_snap;
+                let seq = h.seq_id;
+                let mut dto_val = project_mobile_sync_state(
+                    &self.server_boot_id,
+                    seq,
+                    &self.pc_name,
+                    &h.tailscale_ip,
+                    &self.state_db_path,
+                    &h.paired_devices,
+                    &h.latest_snap,
+                    &self.plan_cache,
+                );
+                dto_val.domain_revisions = h.domain_revisions.clone();
+                let dto = Arc::new(dto_val);
+                drop(h);
+                return MobileCommandOutcome {
+                    ok: false,
+                    client_action_id: client_action_id.to_string(),
+                    message: conflict_msg.clone(),
+                    server_boot_id: self.server_boot_id.clone(),
+                    seq_id: seq,
+                    artifact_content_md: None,
+                    error: Some(conflict_msg),
+                    data: Some(json!({
+                        "code": "REVISION_CONFLICT",
+                        "domain": v31_domain,
+                        "expected_revision": exp_rev,
+                        "current_revision": cur_rev
+                    })),
+                    state: Some(dto),
+                };
+            }
         }
 
         let res = self.dispatch_action_inner(device_id, action, payload);
@@ -2150,9 +2253,19 @@ impl MobileSyncController {
                 None
             };
             if (res.is_ok() || is_stale_scope_err) && include_inline_state {
+                // Bump domain revision on every successful mutating command (even if client_action_id is empty!)
+                let bumped_opt = if res.is_ok() {
+                    self.store.v31_bump_domain_revision(v31_domain).ok()
+                } else {
+                    None
+                };
+                if let Some((_, bumped_rev)) = bumped_opt {
+                    h.domain_revisions
+                        .insert(v31_domain.to_string(), bumped_rev);
+                }
                 Self::harvest_plan_proposals_into(&fresh_snap, &mut h.known_plan_proposals);
                 h.latest_snap = fresh_snap;
-                let dto = Arc::new(project_mobile_sync_state(
+                let mut dto_val = project_mobile_sync_state(
                     &self.server_boot_id,
                     h.seq_id,
                     &self.pc_name,
@@ -2161,11 +2274,19 @@ impl MobileSyncController {
                     &h.paired_devices,
                     &h.latest_snap,
                     &self.plan_cache,
-                ));
+                );
+                dto_val.domain_revisions = h.domain_revisions.clone();
+                let dto = Arc::new(dto_val);
                 h.latest_dto = Arc::clone(&dto);
                 h.dto_dirty = false;
                 (h.seq_id, Some(dto), stale_data)
             } else {
+                if res.is_ok() {
+                    if let Ok((_, bumped_rev)) = self.store.v31_bump_domain_revision(v31_domain) {
+                        h.domain_revisions
+                            .insert(v31_domain.to_string(), bumped_rev);
+                    }
+                }
                 (h.seq_id, None, stale_data)
             }
         };
@@ -2208,6 +2329,19 @@ impl MobileSyncController {
         // Cache ONLY successful outcomes (`outcome.ok == true`) so transient errors can always be retried!
         if outcome.ok && !client_action_id.is_empty() {
             let mut h = self.hub.lock().unwrap();
+            let cur_rev = *h.domain_revisions.get(v31_domain).unwrap_or(&1);
+            if let Ok(resp_json) = serde_json::to_string(&outcome) {
+                let _ = self.store.v31_record_sync_command(
+                    client_action_id,
+                    device_id,
+                    v31_domain,
+                    "completed",
+                    &resp_json,
+                    cur_seq,
+                    cur_rev,
+                    Utc::now().timestamp_millis(),
+                );
+            }
             if !h.idempotency_map.contains_key(client_action_id) {
                 if h.idempotency_order.len() >= IDEMPOTENCY_CACHE_CAPACITY {
                     if let Some(oldest) = h.idempotency_order.pop_front() {
@@ -2367,7 +2501,18 @@ impl MobileSyncController {
                     .get("call_subagent")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                // V3.1 Decision 2.1: direct subagent call is completely removed!
+                if call_subagent {
+                    return Err("Tính năng 'Gọi agent con trực tiếp' đã bị loại bỏ theo V3.1. Hãy gửi yêu cầu tại Kênh chung — Codex.".into());
+                }
                 let is_group = target_raw.eq_ignore_ascii_case("group") || target_raw.is_empty();
+                // V3.1 Decision 2.1: ONLY `Kênh chung — Codex` (`group`) allows input; agent channels are read-only history!
+                if !is_group && slot != SlotId::Codex {
+                    return Err(format!(
+                        "READ_ONLY_CHANNEL: Kênh '{}' chỉ cho phép xem lịch sử. Mọi yêu cầu mới hãy gửi tại Kênh chung — Codex.",
+                        slot.display_name()
+                    ));
+                }
                 if is_group || slot == SlotId::Codex {
                     let ask_plan_instruction = if ask_plan {
                         Some(append_plan_mode_instruction_with_docs(
@@ -2382,16 +2527,11 @@ impl MobileSyncController {
                     };
                     rt.send_group_interaction_message(
                         is_group,
-                        call_subagent,
+                        false,
                         ask_plan_instruction,
                         raw_text.to_string(),
                         &ws,
                     )?;
-                } else {
-                    if call_subagent {
-                        return Err("Công tắc 'Gọi agent con' chỉ hoạt động trong Kênh Chung.".into());
-                    }
-                    rt.send_message(slot, raw_text.to_string(), &ws)?;
                 }
                 Ok((
                     if vi {

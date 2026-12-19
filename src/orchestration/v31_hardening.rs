@@ -1,0 +1,1331 @@
+//! Bridge V2 — V3.1 Technical Hardening Core Module.
+//!
+//! Implements the finalized product decisions and P0 hardening invariants:
+//! - Decision 2.1: Only `general` channel accepts user input; default mode is `Exchange` (`Trao đổi`);
+//!   no auto mode-switch or auto workflow creation in `Exchange`; 7 agent channels are read-only.
+//! - Decision 2.2: Independent Auto Mode toggle; hardcoded `MAX_NO_PROGRESS_ATTEMPTS = 3` (no 2..5 knob);
+//!   waiting/disconnect/lock states never count as failed attempts; `Cancelled` never auto-restarts.
+//! - Decision 2.3: Commit agent locked to `gpt-6-luna` / `low` ONLY — zero fallback to any other model;
+//!   `waiting_commit` never blocks independent workflows.
+//! - P0-01: Centralized `authorize_transition` gate + 3-phase grant -> precondition check -> execute split.
+//! - P0-02: 9-dimension `GrantRecord`, real-clock TTL expiry, isolated `OrchestratorTempRescue`, mid-flight revoke.
+//! - P0-03: Append-only `EvidenceRecord` ledger, persistent `OpenDefect`s, selective SHA-256 invalidation.
+//! - P0-04: `PlanVersion` + immutable `AcceptanceRecord` history; plan adjustment strictly from `general`/`adjust_plan`.
+//! - P0-05: Workspace-level `Single-Writer` locks (`Active`/`Interrupted`) + `SoD` (Carbon artifact vs source write).
+//! - P0-06: Generalized 12-state Auto Mode classifier & substantive progress evaluator.
+//! - P0-08: Authoritative PC `SyncHubState` (`command_id` dedupe, `domain_revisions`, `REVISION_CONFLICT`,
+//!   out-of-order event rejection, per-device isolated UI view state).
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+pub const MAX_NO_PROGRESS_ATTEMPTS: u32 = 3;
+pub const LUNA_MODEL_ID: &str = "gpt-6-luna";
+pub const LUNA_EFFORT: &str = "low";
+
+// ---------------------------------------------------------------------------
+// Decision 2.1: Chat Modes & Channel Rules
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneralChatMode {
+    #[default]
+    Exchange,
+    Survey,
+    Plan,
+    AdjustPlan,
+}
+
+impl GeneralChatMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exchange => "exchange",
+            Self::Survey => "survey",
+            Self::Plan => "plan",
+            Self::AdjustPlan => "adjust_plan",
+        }
+    }
+
+    pub fn label_vi(self) -> &'static str {
+        match self {
+            Self::Exchange => "Trao đổi",
+            Self::Survey => "Khảo sát",
+            Self::Plan => "Lập kế hoạch",
+            Self::AdjustPlan => "Điều chỉnh kế hoạch",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "survey" | "khảo sát" => Self::Survey,
+            "plan" | "lập kế hoạch" => Self::Plan,
+            "adjust_plan" | "điều chỉnh kế hoạch" => Self::AdjustPlan,
+            _ => Self::Exchange,
+        }
+    }
+}
+
+pub fn is_writable_chat_channel(channel_id: &str) -> bool {
+    channel_id.trim().eq_ignore_ascii_case("general")
+}
+
+/// Suggests (never forces!) a mode switch when user asks for planning/survey/adjustment while in `Exchange`.
+pub fn suggested_mode_switch_for_text(mode: GeneralChatMode, text: &str) -> Option<GeneralChatMode> {
+    if mode != GeneralChatMode::Exchange {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    if lower.contains("điều chỉnh kế hoạch")
+        || lower.contains("sửa kế hoạch")
+        || lower.contains("thêm bước")
+    {
+        return Some(GeneralChatMode::AdjustPlan);
+    }
+    if lower.contains("lập kế hoạch")
+        || lower.contains("tạo workflow")
+        || lower.contains("tạo kế hoạch")
+    {
+        return Some(GeneralChatMode::Plan);
+    }
+    if lower.contains("khảo sát") || lower.contains("nghiên cứu") || lower.contains("tìm hiểu") {
+        return Some(GeneralChatMode::Survey);
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Dual Status Projection & Stage Hierarchy
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BusinessStatus {
+    NotStarted,
+    Running,
+    WaitingAction,
+    NeedsReverify,
+    Accepted,
+    Failed,
+    Cancelled,
+}
+
+impl BusinessStatus {
+    pub fn label_vi(self) -> &'static str {
+        match self {
+            Self::NotStarted => "Chưa chạy",
+            Self::Running => "Đang chạy",
+            Self::WaitingAction => "Chờ bạn xử lý",
+            Self::NeedsReverify => "Cần kiểm chứng lại",
+            Self::Accepted => "Hoàn thành",
+            Self::Failed => "Bị chặn / Thất bại",
+            Self::Cancelled => "Đã hủy",
+        }
+    }
+
+    /// Light Theme semantic color token: green / amber / red / blue / gray.
+    pub fn color_tone(self) -> &'static str {
+        match self {
+            Self::Accepted => "green",
+            Self::WaitingAction | Self::NeedsReverify => "amber",
+            Self::Failed | Self::Cancelled => "red",
+            Self::Running => "blue",
+            Self::NotStarted => "gray",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodePreservationStatus {
+    NotReady,
+    WaitingCommit,
+    ReviewReady,
+    Approved,
+    Committed,
+    LostAck,
+    CandidateStale,
+    BlockedDrift,
+    BlockedLock,
+    BlockedIndex,
+    Failed,
+}
+
+impl CodePreservationStatus {
+    pub fn label_vi(self) -> &'static str {
+        match self {
+            Self::NotReady => "Chưa commit",
+            Self::WaitingCommit => "Chờ commit (Luna tạm ngừng)",
+            Self::ReviewReady => "Chờ duyệt candidate",
+            Self::Approved => "Đã duyệt candidate",
+            Self::Committed => "Đã bảo toàn mã",
+            Self::LostAck => "Mất ACK — cần đối soát",
+            Self::CandidateStale => "Candidate đã đổi sau duyệt",
+            Self::BlockedDrift => "Chặn commit (lệch mã)",
+            Self::BlockedLock => "Chờ khóa ghi workspace",
+            Self::BlockedIndex => "Bảo vệ Git index người dùng",
+            Self::Failed => "Commit thất bại",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowStageRecord {
+    pub stage_id: String,
+    pub workflow_id: String,
+    pub title: String,
+    pub order_index: u32,
+    pub step_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumeCheckpoint {
+    pub workflow_id: String,
+    pub stage_id: String,
+    pub step_id: String,
+    pub operation_id: String,
+    pub attempt_no: u32,
+    pub recovery_session_id: String,
+    pub completed_parts: Vec<String>,
+    pub saved_at_ms: i64,
+}
+
+// ---------------------------------------------------------------------------
+// P0-04: PlanVersion & Immutable AcceptanceHistory
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanVersionRecord {
+    pub workflow_id: String,
+    pub version: u32,
+    pub summary: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcceptanceHistoryRecord {
+    pub acceptance_id: String,
+    pub workflow_id: String,
+    pub plan_version: u32,
+    pub accepted_at_ms: i64,
+    pub accepted_by: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanPatchRequest {
+    pub patch_id: String,
+    pub source_channel: String,
+    pub source_mode: GeneralChatMode,
+    pub workflow_id: String,
+    pub base_plan_version: u32,
+    pub summary: String,
+    pub affected_paths: Vec<String>,
+}
+
+pub fn validate_plan_patch_origin(
+    caller_channel: &str,
+    caller_mode: GeneralChatMode,
+    patch: &PlanPatchRequest,
+    current_plan_version: u32,
+) -> Result<(), &'static str> {
+    if !is_writable_chat_channel(caller_channel) {
+        return Err("ADJUST_OUTSIDE_GENERAL_CHAT");
+    }
+    if caller_mode != GeneralChatMode::AdjustPlan {
+        return Err("ADJUST_WRONG_CHAT_MODE");
+    }
+    if !is_writable_chat_channel(&patch.source_channel)
+        || patch.source_mode != GeneralChatMode::AdjustPlan
+    {
+        return Err("INVALID_PATCH_ORIGIN");
+    }
+    if patch.base_plan_version != current_plan_version {
+        return Err("STALE_PLAN_VERSION");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// P0-02: 9-Dimension GrantRecord, Real-Clock TTL & Mid-Flight Revoke
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantKind {
+    OrchestratorTempRescue,
+    StepNormalScope,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantStatus {
+    Active,
+    Expired,
+    Revoked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantAuditEntry {
+    pub at_ms: i64,
+    pub action: String,
+    pub actor: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantRecord {
+    pub grant_id: String,
+    pub host_id: String,
+    pub workspace_root: String,
+    pub workflow_id: String,
+    pub stage_id: String,
+    pub step_id: String,
+    pub recovery_session_id: String,
+    pub grantee_agent: String,
+    pub grant_kind: GrantKind,
+    pub file_scope: Vec<String>,
+    pub allowed_operations: Vec<String>,
+    pub command_spec: Option<String>,
+    pub expires_at_ms: i64,
+    pub status: GrantStatus,
+    pub audit_history: Vec<GrantAuditEntry>,
+}
+
+impl GrantRecord {
+    pub fn refresh_expiry(&mut self, now_ms: i64) {
+        if self.status == GrantStatus::Active && now_ms >= self.expires_at_ms {
+            self.status = GrantStatus::Expired;
+            self.audit_history.push(GrantAuditEntry {
+                at_ms: now_ms,
+                action: "expired".to_string(),
+                actor: "system_clock".to_string(),
+                note: "TTL elapsed".to_string(),
+            });
+        }
+    }
+
+    pub fn is_isolated_temp_rescue(&self) -> bool {
+        self.grant_kind == GrantKind::OrchestratorTempRescue
+    }
+
+    pub fn revoke(&mut self, now_ms: i64, actor: &str, reason: &str) {
+        self.status = GrantStatus::Revoked;
+        self.audit_history.push(GrantAuditEntry {
+            at_ms: now_ms,
+            action: "revoked".to_string(),
+            actor: actor.to_string(),
+            note: reason.to_string(),
+        });
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GrantCheckContext<'a> {
+    pub host_id: &'a str,
+    pub workspace_root: &'a str,
+    pub workflow_id: &'a str,
+    pub stage_id: &'a str,
+    pub step_id: &'a str,
+    pub recovery_session_id: &'a str,
+    pub agent: &'a str,
+    pub operation: &'a str,
+    pub paths: &'a [String],
+}
+
+fn norm_rel_path(raw: &str) -> Result<String, &'static str> {
+    let s = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    if s.is_empty() || s.split('/').any(|seg| seg == "..") {
+        return Err("PATH_TRAVERSAL_REJECTED");
+    }
+    Ok(s)
+}
+
+fn norm_agent_id(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "carbon" | "slot4" | "slot-4" => "carbon".to_string(),
+        "carbon orchestrator" | "carbon_orch" | "carbon-orch" => "carbon_orch".to_string(),
+        "neon" | "slot3" | "slot-3" => "neon".to_string(),
+        "neon orchestrator" | "neon_orch" | "neon-orch" => "neon_orch".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub fn check_grant_usable(
+    grant: &mut GrantRecord,
+    now_ms: i64,
+    ctx: &GrantCheckContext<'_>,
+) -> Result<(), &'static str> {
+    grant.refresh_expiry(now_ms);
+    match grant.status {
+        GrantStatus::Expired => return Err("GRANT_EXPIRED"),
+        GrantStatus::Revoked => return Err("GRANT_REVOKED"),
+        GrantStatus::Active => {}
+    }
+    if ctx.host_id.is_empty() || grant.host_id != ctx.host_id {
+        return Err("HOST_MISMATCH");
+    }
+    if ctx.workspace_root.is_empty()
+        || norm_rel_path(&grant.workspace_root)? != norm_rel_path(ctx.workspace_root)?
+    {
+        return Err("WORKSPACE_MISMATCH");
+    }
+    if ctx.workflow_id.is_empty() || grant.workflow_id != ctx.workflow_id {
+        return Err("WORKFLOW_MISMATCH");
+    }
+    if !grant.stage_id.is_empty() && grant.stage_id != ctx.stage_id {
+        return Err("STAGE_MISMATCH");
+    }
+    if !grant.step_id.is_empty() && grant.step_id != ctx.step_id {
+        return Err("STEP_MISMATCH");
+    }
+    if !grant.recovery_session_id.is_empty()
+        && grant.recovery_session_id != ctx.recovery_session_id
+    {
+        return Err("WRONG_RECOVERY_SESSION");
+    }
+    if ctx.agent.is_empty() || norm_agent_id(&grant.grantee_agent) != norm_agent_id(ctx.agent) {
+        return Err("AGENT_MISMATCH");
+    }
+    if ctx.operation.is_empty()
+        || !grant.allowed_operations.iter().any(|op| op == ctx.operation)
+    {
+        return Err("OPERATION_NOT_ALLOWED");
+    }
+    if ctx.operation == "exec_command" && grant.command_spec.as_deref().unwrap_or("").is_empty() {
+        return Err("COMMAND_SPEC_MISSING");
+    }
+    for req_path in ctx.paths {
+        let req_norm = norm_rel_path(req_path)?;
+        if !grant
+            .file_scope
+            .iter()
+            .filter_map(|p| norm_rel_path(p).ok())
+            .any(|p| p == req_norm)
+        {
+            return Err("PATH_OUT_OF_GRANT_SCOPE");
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// P0-01: Centralized `authorize_transition` Gate (3-Phase Split)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingRequestRef {
+    pub request_id: String,
+    pub request_version: u32,
+    pub kind: String,
+    pub recovery_session_id: String,
+    pub attempt_no: u32,
+    pub is_pending: bool,
+}
+
+#[derive(Debug)]
+pub struct TransitionAuthContext<'a> {
+    pub pc_online: bool,
+    pub workflow_cancelled: bool,
+    pub require_not_cancelled: bool,
+    pub expected_stage_id: Option<&'a str>,
+    pub actual_stage_id: &'a str,
+    pub incomplete_dependencies: &'a [String],
+    pub expected_request_kind: Option<&'a str>,
+    pub active_request: Option<&'a PendingRequestRef>,
+    pub caller_request_id: Option<&'a str>,
+    pub caller_request_version: Option<u32>,
+    pub caller_recovery_session_id: Option<&'a str>,
+    pub caller_attempt_no: Option<u32>,
+    pub required_grant: Option<(&'a mut GrantRecord, GrantCheckContext<'a>)>,
+    pub now_ms: i64,
+}
+
+pub fn authorize_transition(ctx: TransitionAuthContext<'_>) -> Result<(), &'static str> {
+    if !ctx.pc_online {
+        return Err("PC_OFFLINE");
+    }
+    if ctx.require_not_cancelled && ctx.workflow_cancelled {
+        return Err("WORKFLOW_CANCELLED");
+    }
+    if let Some(exp_stage) = ctx.expected_stage_id {
+        if exp_stage != ctx.actual_stage_id {
+            return Err("STAGE_MISMATCH");
+        }
+    }
+    if !ctx.incomplete_dependencies.is_empty() {
+        return Err("DEPS_NOT_COMPLETED");
+    }
+    if let Some(expected_kind) = ctx.expected_request_kind {
+        let req = ctx.active_request.ok_or("NO_ACTIVE_REQUEST")?;
+        if !req.is_pending {
+            return Err("NO_ACTIVE_REQUEST");
+        }
+        if req.kind != expected_kind {
+            return Err("PRECONDITION_FAILED");
+        }
+        // Fail-closed: caller MUST supply request_id & request_version!
+        let req_id = ctx.caller_request_id.ok_or("MISSING_REQUEST_ID")?;
+        if req.request_id != req_id {
+            return Err("STALE_REQUEST_ID");
+        }
+        let req_ver = ctx.caller_request_version.ok_or("MISSING_REQUEST_VERSION")?;
+        if req.request_version != req_ver {
+            return Err("STALE_REQUEST_VERSION");
+        }
+        if !req.recovery_session_id.is_empty() {
+            let rec_id = ctx
+                .caller_recovery_session_id
+                .ok_or("WRONG_RECOVERY_SESSION")?;
+            if req.recovery_session_id != rec_id {
+                return Err("WRONG_RECOVERY_SESSION");
+            }
+        }
+        if let Some(att_no) = ctx.caller_attempt_no {
+            if req.attempt_no != att_no {
+                return Err("STALE_ATTEMPT");
+            }
+        }
+    }
+    if let Some((grant, g_ctx)) = ctx.required_grant {
+        check_grant_usable(grant, ctx.now_ms, &g_ctx)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// P0-05: Workspace Single-Writer Locks & SoD (Carbon artifact vs source write)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceLockStatus {
+    Active,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceLockRecord {
+    pub workspace_root: String,
+    pub workflow_id: String,
+    pub step_id: String,
+    pub agent: String,
+    pub operation_id: String,
+    pub lock_kind: String,
+    pub paths: Vec<String>,
+    pub acquired_at_ms: i64,
+    pub status: WorkspaceLockStatus,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceLockTable {
+    pub locks: HashMap<String, WorkspaceLockRecord>,
+}
+
+impl WorkspaceLockTable {
+    pub fn acquire(&mut self, incoming: WorkspaceLockRecord) -> Result<bool, &'static str> {
+        if let Some(existing) = self.locks.get(&incoming.workspace_root) {
+            if existing.status == WorkspaceLockStatus::Interrupted {
+                return Err("LOCK_INTERRUPTED");
+            }
+            let same_owner = existing.workflow_id == incoming.workflow_id
+                && existing.agent == incoming.agent
+                && existing.operation_id == incoming.operation_id;
+            if !same_owner {
+                return Err("WORKSPACE_LOCKED");
+            }
+            return Ok(true); // reused
+        }
+        self.locks.insert(incoming.workspace_root.clone(), incoming);
+        Ok(false)
+    }
+
+    pub fn release(&mut self, workspace_root: &str, operation_id: &str) -> Result<(), &'static str> {
+        if let Some(existing) = self.locks.get(workspace_root) {
+            if !operation_id.is_empty() && existing.operation_id != operation_id {
+                return Err("NOT_LOCK_OWNER");
+            }
+            self.locks.remove(workspace_root);
+        }
+        Ok(())
+    }
+
+    pub fn mark_interrupted(&mut self, workspace_root: &str) {
+        if let Some(existing) = self.locks.get_mut(workspace_root) {
+            existing.status = WorkspaceLockStatus::Interrupted;
+        }
+    }
+
+    pub fn reconcile_interrupted(
+        &mut self,
+        workspace_root: &str,
+        confirmed_stopped: bool,
+    ) -> Result<(), &'static str> {
+        if !self.locks.contains_key(workspace_root) {
+            return Ok(());
+        }
+        if !confirmed_stopped {
+            return Err("STOP_NOT_CONFIRMED");
+        }
+        self.locks.remove(workspace_root);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteFileCategory {
+    Artifact,
+    TestData,
+    ProductSource,
+}
+
+pub fn check_agent_write_sod(
+    agent: &str,
+    category: WriteFileCategory,
+    user_approved_source_write: bool,
+    code_authors: &mut BTreeSet<String>,
+) -> Result<bool, &'static str> {
+    let norm = norm_agent_id(agent);
+    let is_verifier_role = norm == "carbon" || norm == "carbon_orch";
+    if is_verifier_role && category == WriteFileCategory::ProductSource {
+        if !user_approved_source_write {
+            return Err("READ_ONLY_AGENT_UPGRADE_REQUIRED");
+        }
+        code_authors.insert(norm);
+        return Ok(true); // sod_reassigned = true: self-verification revoked!
+    }
+    if category == WriteFileCategory::ProductSource {
+        code_authors.insert(norm);
+    }
+    Ok(false)
+}
+
+pub fn verify_independent_verifier(
+    verifier_agent: &str,
+    code_authors: &BTreeSet<String>,
+) -> Result<(), &'static str> {
+    let v_norm = norm_agent_id(verifier_agent);
+    let conflict = code_authors.iter().any(|author| {
+        let a_norm = norm_agent_id(author);
+        a_norm == v_norm
+            || (a_norm == "carbon" && v_norm == "carbon_orch")
+            || (a_norm == "carbon_orch" && v_norm == "carbon")
+    });
+    if conflict {
+        return Err("SOD_SELF_VERIFY_BLOCKED");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// P0-03: Immutable Evidence Ledger & Persistent OpenDefects
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceValidity {
+    Valid,
+    Invalidated,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvidenceLedgerRecord {
+    pub evidence_id: String,
+    pub workflow_id: String,
+    pub stage_id: String,
+    pub step_id: String,
+    pub attempt_no: u32,
+    pub operation_id: String,
+    pub agent: String,
+    pub plan_version: u32,
+    pub kind: String,
+    pub title: String,
+    pub source_digests: BTreeMap<String, String>,
+    pub content_ref: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenDefectRecord {
+    pub defect_code: String,
+    pub path: String,
+    pub detected_at_sha: String,
+    pub message: String,
+    pub detected_at_ms: i64,
+}
+
+pub fn evaluate_evidence_validity(
+    ev: &EvidenceLedgerRecord,
+    live_digests: &BTreeMap<String, String>,
+    explicitly_invalidated: &BTreeSet<String>,
+) -> EvidenceValidity {
+    if explicitly_invalidated.contains(&ev.evidence_id) || ev.source_digests.is_empty() {
+        return EvidenceValidity::Invalidated;
+    }
+    for (path, recorded_sha) in &ev.source_digests {
+        match live_digests.get(path) {
+            Some(current_sha) if current_sha == recorded_sha => {}
+            _ => return EvidenceValidity::Invalidated,
+        }
+    }
+    EvidenceValidity::Valid
+}
+
+/// Evaluates step recheck: persistent `open_defects` ALWAYS survive repeated rechecks until fixed
+/// by new code producing a new SHA-256 digest and new evidence.
+pub fn evaluate_step_recheck(
+    open_defects: &[OpenDefectRecord],
+    step_evidence: &[EvidenceLedgerRecord],
+    live_digests: &BTreeMap<String, String>,
+    explicitly_invalidated: &BTreeSet<String>,
+) -> &'static str {
+    if !open_defects.is_empty() {
+        return "defect_persists";
+    }
+    if step_evidence.iter().any(|ev| {
+        evaluate_evidence_validity(ev, live_digests, explicitly_invalidated)
+            != EvidenceValidity::Valid
+    }) {
+        return "evidence_outdated";
+    }
+    "still_valid"
+}
+
+// ---------------------------------------------------------------------------
+// P0-06: Generalized Auto Mode 12-State Classifier & Substantive Progress
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttemptMetrics {
+    pub tests_passed: u32,
+    pub tests_failed: u32,
+    pub tree_sha: String,
+    pub error_code: String,
+}
+
+pub fn evaluate_substantive_progress(
+    prev: Option<&AttemptMetrics>,
+    curr: &AttemptMetrics,
+    failed_fingerprints: &[String],
+) -> bool {
+    if curr.tests_failed == 0 && curr.tests_passed > 0 {
+        return true;
+    }
+    let fp = format!("{}|{}", curr.tree_sha, curr.error_code);
+    if failed_fingerprints.iter().any(|x| x == &fp) {
+        return false;
+    }
+    if let Some(p) = prev {
+        // Strict substantive progress: fewer failing tests OR more passing tests without regressing failures.
+        if curr.tests_failed < p.tests_failed {
+            return true;
+        }
+        if curr.tests_passed > p.tests_passed && curr.tests_failed <= p.tests_failed {
+            return true;
+        }
+        return false; // A new error code or changed note text with equal/worse failures is NOT progress.
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockerCategory {
+    None,
+    ToolGapGui,
+    OutOfScope,
+    ProductPolicy,
+    WaitingPermission,
+    Disconnected,
+    WriteConflict,
+    NoSubstantiveProgress,
+    CodeError,
+    MissingEvidence,
+    Cancelled,
+}
+
+impl BlockerCategory {
+    /// Only actual failed fix/verify iterations count toward `MAX_NO_PROGRESS_ATTEMPTS = 3`.
+    pub fn counts_as_failed_attempt(self) -> bool {
+        matches!(self, Self::CodeError | Self::MissingEvidence)
+    }
+
+    pub fn label_vi(self) -> &'static str {
+        match self {
+            Self::None => "Không có chặn",
+            Self::ToolGapGui => "Thiếu khả năng thao tác GUI",
+            Self::OutOfScope => "Vượt phạm vi tệp",
+            Self::ProductPolicy => "Chờ quyết định sản phẩm",
+            Self::WaitingPermission => "Chờ cấp quyền",
+            Self::Disconnected => "Mất kết nối",
+            Self::WriteConflict => "Xung đột khóa ghi workspace",
+            Self::NoSubstantiveProgress => "Dừng cố định 3/3 lượt không tiến triển",
+            Self::CodeError => "Có lỗi mã nguồn",
+            Self::MissingEvidence => "Thiếu bằng chứng kiểm chứng",
+            Self::Cancelled => "Đã hủy",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoModeOutcome {
+    pub action: String,
+    pub reason: BlockerCategory,
+}
+
+pub fn classify_auto_mode_step(
+    workflow_cancelled: bool,
+    pc_online: bool,
+    recovery_connected: bool,
+    consecutive_no_progress: u32,
+    has_write_conflict: bool,
+    pending_request_kind: Option<&str>,
+    step_status: &str,
+    has_open_defects: bool,
+) -> AutoModeOutcome {
+    if workflow_cancelled || step_status == "cancelled" {
+        return AutoModeOutcome {
+            action: "stopped_cancelled".to_string(),
+            reason: BlockerCategory::Cancelled,
+        };
+    }
+    if !pc_online || !recovery_connected {
+        return AutoModeOutcome {
+            action: "halted_gate".to_string(),
+            reason: BlockerCategory::Disconnected,
+        };
+    }
+    if consecutive_no_progress >= MAX_NO_PROGRESS_ATTEMPTS {
+        return AutoModeOutcome {
+            action: "halted_gate".to_string(),
+            reason: BlockerCategory::NoSubstantiveProgress,
+        };
+    }
+    if has_write_conflict {
+        return AutoModeOutcome {
+            action: "halted_gate".to_string(),
+            reason: BlockerCategory::WriteConflict,
+        };
+    }
+    if let Some(kind) = pending_request_kind {
+        let reason = match kind {
+            "gui_grant" => BlockerCategory::ToolGapGui,
+            "scope_expansion" => BlockerCategory::OutOfScope,
+            "product_policy" => BlockerCategory::ProductPolicy,
+            _ => BlockerCategory::WaitingPermission,
+        };
+        return AutoModeOutcome {
+            action: "halted_gate".to_string(),
+            reason,
+        };
+    }
+    match step_status {
+        "running" => AutoModeOutcome {
+            action: "wait_running".to_string(),
+            reason: BlockerCategory::None,
+        },
+        "completed" => AutoModeOutcome {
+            action: "inherit_valid".to_string(),
+            reason: BlockerCategory::None,
+        },
+        "needs_reverify" => AutoModeOutcome {
+            action: "reverify".to_string(),
+            reason: if has_open_defects {
+                BlockerCategory::CodeError
+            } else {
+                BlockerCategory::MissingEvidence
+            },
+        },
+        "failed" => AutoModeOutcome {
+            action: "halted_gate".to_string(),
+            reason: BlockerCategory::CodeError,
+        },
+        _ => AutoModeOutcome {
+            action: "dispatch".to_string(),
+            reason: BlockerCategory::None,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P0-08: Authoritative PC SyncHub (command_id, domain_revisions, device views)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncCommandResult {
+    pub ok: bool,
+    pub command_id: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub deduplicated: bool,
+    pub server_seq: u64,
+    pub domain_revision: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeviceViewState {
+    pub viewed_workflow_id: String,
+    pub active_tab: String,
+    pub chat_mode: GeneralChatMode,
+    pub last_applied_seq: u64,
+    pub domain_revisions: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncHubState {
+    pub server_seq: u64,
+    pub domain_revisions: BTreeMap<String, u64>,
+    pub command_journal: HashMap<String, SyncCommandResult>,
+    pub device_views: HashMap<String, DeviceViewState>,
+}
+
+impl Default for SyncHubState {
+    fn default() -> Self {
+        let mut revs = BTreeMap::new();
+        for d in ["workflow", "chat", "grants", "artifacts", "commit"] {
+            revs.insert(d.to_string(), 1);
+        }
+        Self {
+            server_seq: 1,
+            domain_revisions: revs,
+            command_journal: HashMap::new(),
+            device_views: HashMap::new(),
+        }
+    }
+}
+
+impl SyncHubState {
+    pub fn current_revision(&self, domain: &str) -> u64 {
+        *self.domain_revisions.get(domain).unwrap_or(&0)
+    }
+
+    pub fn bump_domain(&mut self, domain: &str) -> (u64, u64) {
+        self.server_seq += 1;
+        let rev = self.domain_revisions.entry(domain.to_string()).or_insert(0);
+        *rev += 1;
+        (self.server_seq, *rev)
+    }
+
+    pub fn check_or_replay_command(
+        &self,
+        command_id: &str,
+        domain: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<Option<SyncCommandResult>, SyncCommandResult> {
+        if let Some(prev) = self.command_journal.get(command_id) {
+            let mut replay = prev.clone();
+            replay.deduplicated = true;
+            return Ok(Some(replay));
+        }
+        let cur_rev = self.current_revision(domain);
+        if let Some(exp) = expected_revision {
+            if exp != cur_rev {
+                return Err(SyncCommandResult {
+                    ok: false,
+                    command_id: command_id.to_string(),
+                    status: "conflict_rejected".to_string(),
+                    error: Some("REVISION_CONFLICT".to_string()),
+                    deduplicated: false,
+                    server_seq: self.server_seq,
+                    domain_revision: cur_rev,
+                });
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn record_command_result(&mut self, res: SyncCommandResult) {
+        self.command_journal.insert(res.command_id.clone(), res);
+    }
+
+    /// Updates strictly local UI view state for one device without bumping domain revision or affecting other devices.
+    pub fn set_device_view(&mut self, device_id: &str, viewed_workflow_id: &str) {
+        let entry = self
+            .device_views
+            .entry(device_id.to_string())
+            .or_default();
+        entry.viewed_workflow_id = viewed_workflow_id.to_string();
+    }
+
+    pub fn apply_event_to_device(
+        &mut self,
+        device_id: &str,
+        event_seq: u64,
+        domain: &str,
+        domain_revision: u64,
+    ) -> bool {
+        let entry = self
+            .device_views
+            .entry(device_id.to_string())
+            .or_default();
+        if event_seq <= entry.last_applied_seq {
+            return false; // STALE_OUT_OF_ORDER_EVENT dropped
+        }
+        entry.last_applied_seq = event_seq;
+        entry
+            .domain_revisions
+            .insert(domain.to_string(), domain_revision);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v31_chat_defaults_and_read_only_channels() {
+        assert_eq!(GeneralChatMode::default(), GeneralChatMode::Exchange);
+        assert!(is_writable_chat_channel("general"));
+        for ro in [
+            "neon",
+            "carbon",
+            "hydrogen",
+            "neon_orch",
+            "carbon_orch",
+            "codex_reviewer",
+            "luna",
+        ] {
+            assert!(!is_writable_chat_channel(ro));
+        }
+        assert_eq!(
+            suggested_mode_switch_for_text(
+                GeneralChatMode::Exchange,
+                "Hãy lập kế hoạch bộ lọc âm thanh"
+            ),
+            Some(GeneralChatMode::Plan)
+        );
+        assert_eq!(
+            suggested_mode_switch_for_text(GeneralChatMode::Plan, "lập kế hoạch"),
+            None
+        );
+    }
+
+    #[test]
+    fn v31_p0_01_authorize_transition_blocks_bypass_and_stale_requests() {
+        let req = PendingRequestRef {
+            request_id: "REQ-1".into(),
+            request_version: 2,
+            kind: "gui_grant".into(),
+            recovery_session_id: "REC-1".into(),
+            attempt_no: 1,
+            is_pending: true,
+        };
+        let err = authorize_transition(TransitionAuthContext {
+            pc_online: true,
+            workflow_cancelled: false,
+            require_not_cancelled: true,
+            expected_stage_id: Some("stg-2"),
+            actual_stage_id: "stg-2",
+            incomplete_dependencies: &[],
+            expected_request_kind: Some("command_grant"),
+            active_request: Some(&req),
+            caller_request_id: Some("REQ-1"),
+            caller_request_version: Some(2),
+            caller_recovery_session_id: Some("REC-1"),
+            caller_attempt_no: Some(1),
+            required_grant: None,
+            now_ms: 1_000,
+        });
+        assert_eq!(err, Err("PRECONDITION_FAILED"));
+
+        let stale = authorize_transition(TransitionAuthContext {
+            pc_online: true,
+            workflow_cancelled: false,
+            require_not_cancelled: true,
+            expected_stage_id: Some("stg-2"),
+            actual_stage_id: "stg-2",
+            incomplete_dependencies: &[],
+            expected_request_kind: Some("gui_grant"),
+            active_request: Some(&req),
+            caller_request_id: Some("REQ-1"),
+            caller_request_version: Some(1),
+            caller_recovery_session_id: Some("REC-1"),
+            caller_attempt_no: Some(1),
+            required_grant: None,
+            now_ms: 1_000,
+        });
+        assert_eq!(stale, Err("STALE_REQUEST_VERSION"));
+
+        let deps = vec!["step-1".to_string()];
+        let dep_err = authorize_transition(TransitionAuthContext {
+            pc_online: true,
+            workflow_cancelled: false,
+            require_not_cancelled: true,
+            expected_stage_id: None,
+            actual_stage_id: "stg-2",
+            incomplete_dependencies: &deps,
+            expected_request_kind: None,
+            active_request: None,
+            caller_request_id: None,
+            caller_request_version: None,
+            caller_recovery_session_id: None,
+            caller_attempt_no: None,
+            required_grant: None,
+            now_ms: 1_000,
+        });
+        assert_eq!(dep_err, Err("DEPS_NOT_COMPLETED"));
+    }
+
+    #[test]
+    fn v31_p0_02_nine_dim_grant_ttl_and_isolation() {
+        let mut g = GrantRecord {
+            grant_id: "GR-1".into(),
+            host_id: "HOST-A".into(),
+            workspace_root: "C:/ws".into(),
+            workflow_id: "WF-204".into(),
+            stage_id: "stg-2".into(),
+            step_id: "step-22".into(),
+            recovery_session_id: "REC-1".into(),
+            grantee_agent: "Carbon Orchestrator".into(),
+            grant_kind: GrantKind::OrchestratorTempRescue,
+            file_scope: vec!["a.ts".into()],
+            allowed_operations: vec!["gui_control".into()],
+            command_spec: None,
+            expires_at_ms: 10_000,
+            status: GrantStatus::Active,
+            audit_history: vec![],
+        };
+        assert!(g.is_isolated_temp_rescue());
+
+        // Cross-step blocked
+        let wrong_step = check_grant_usable(
+            &mut g,
+            5_000,
+            &GrantCheckContext {
+                host_id: "HOST-A",
+                workspace_root: "C:/ws",
+                workflow_id: "WF-204",
+                stage_id: "stg-2",
+                step_id: "step-99",
+                recovery_session_id: "REC-1",
+                agent: "Carbon Orchestrator",
+                operation: "gui_control",
+                paths: &[],
+            },
+        );
+        assert_eq!(wrong_step, Err("STEP_MISMATCH"));
+
+        // Expired after clock advances
+        let expired = check_grant_usable(
+            &mut g,
+            10_001,
+            &GrantCheckContext {
+                host_id: "HOST-A",
+                workspace_root: "C:/ws",
+                workflow_id: "WF-204",
+                stage_id: "stg-2",
+                step_id: "step-22",
+                recovery_session_id: "REC-1",
+                agent: "Carbon Orchestrator",
+                operation: "gui_control",
+                paths: &[],
+            },
+        );
+        assert_eq!(expired, Err("GRANT_EXPIRED"));
+        assert_eq!(g.status, GrantStatus::Expired);
+    }
+
+    #[test]
+    fn v31_p0_03_persistent_defects_and_selective_invalidation() {
+        let mut d1 = BTreeMap::new();
+        d1.insert("ass.ts".to_string(), "sha-old".to_string());
+        let ev1 = EvidenceLedgerRecord {
+            evidence_id: "EV-1".into(),
+            workflow_id: "WF-209".into(),
+            stage_id: "s2".into(),
+            step_id: "2.1".into(),
+            attempt_no: 1,
+            operation_id: "OP-1".into(),
+            agent: "Carbon".into(),
+            plan_version: 1,
+            kind: "log".into(),
+            title: "t.log".into(),
+            source_digests: d1.clone(),
+            content_ref: "ok".into(),
+            created_at_ms: 1,
+        };
+        let mut live = BTreeMap::new();
+        live.insert("ass.ts".to_string(), "sha-new".to_string());
+        assert_eq!(
+            evaluate_evidence_validity(&ev1, &live, &BTreeSet::new()),
+            EvidenceValidity::Invalidated
+        );
+
+        let defects = vec![OpenDefectRecord {
+            defect_code: "ASS_TIMECODE_99H".into(),
+            path: "ass.ts".into(),
+            detected_at_sha: "sha-new".into(),
+            message: "overflow > 99h".into(),
+            detected_at_ms: 2,
+        }];
+        assert_eq!(
+            evaluate_step_recheck(&defects, &[ev1.clone()], &d1, &BTreeSet::new()),
+            "defect_persists"
+        );
+    }
+
+    #[test]
+    fn v31_p0_04_plan_patch_origin_guard() {
+        let patch = PlanPatchRequest {
+            patch_id: "P1".into(),
+            source_channel: "general".into(),
+            source_mode: GeneralChatMode::AdjustPlan,
+            workflow_id: "WF-209".into(),
+            base_plan_version: 1,
+            summary: "add emoji test".into(),
+            affected_paths: vec!["ass.ts".into()],
+        };
+        assert_eq!(
+            validate_plan_patch_origin("neon", GeneralChatMode::AdjustPlan, &patch, 1),
+            Err("ADJUST_OUTSIDE_GENERAL_CHAT")
+        );
+        assert_eq!(
+            validate_plan_patch_origin("general", GeneralChatMode::Exchange, &patch, 1),
+            Err("ADJUST_WRONG_CHAT_MODE")
+        );
+        assert_eq!(
+            validate_plan_patch_origin("general", GeneralChatMode::AdjustPlan, &patch, 2),
+            Err("STALE_PLAN_VERSION")
+        );
+        assert!(validate_plan_patch_origin("general", GeneralChatMode::AdjustPlan, &patch, 1).is_ok());
+    }
+
+    #[test]
+    fn v31_p0_05_workspace_lock_and_carbon_sod() {
+        let mut table = WorkspaceLockTable::default();
+        assert_eq!(
+            table.acquire(WorkspaceLockRecord {
+                workspace_root: "C:/ws".into(),
+                workflow_id: "WF-204".into(),
+                step_id: "1.2".into(),
+                agent: "Neon".into(),
+                operation_id: "OP-1".into(),
+                lock_kind: "source_write".into(),
+                paths: vec!["a.ts".into()],
+                acquired_at_ms: 1,
+                status: WorkspaceLockStatus::Active,
+            }),
+            Ok(false)
+        );
+        assert_eq!(
+            table.acquire(WorkspaceLockRecord {
+                workspace_root: "C:/ws".into(),
+                workflow_id: "WF-209".into(),
+                step_id: "1.2".into(),
+                agent: "Carbon".into(),
+                operation_id: "OP-2".into(),
+                lock_kind: "source_write".into(),
+                paths: vec!["b.ts".into()],
+                acquired_at_ms: 2,
+                status: WorkspaceLockStatus::Active,
+            }),
+            Err("WORKSPACE_LOCKED")
+        );
+        table.mark_interrupted("C:/ws");
+        assert_eq!(
+            table.reconcile_interrupted("C:/ws", false),
+            Err("STOP_NOT_CONFIRMED")
+        );
+        assert!(table.reconcile_interrupted("C:/ws", true).is_ok());
+
+        let mut authors = BTreeSet::new();
+        assert_eq!(
+            check_agent_write_sod("Carbon", WriteFileCategory::Artifact, false, &mut authors),
+            Ok(false)
+        );
+        assert_eq!(
+            check_agent_write_sod(
+                "Carbon",
+                WriteFileCategory::ProductSource,
+                false,
+                &mut authors
+            ),
+            Err("READ_ONLY_AGENT_UPGRADE_REQUIRED")
+        );
+        assert_eq!(
+            check_agent_write_sod(
+                "Carbon",
+                WriteFileCategory::ProductSource,
+                true,
+                &mut authors
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_independent_verifier("Carbon", &authors),
+            Err("SOD_SELF_VERIFY_BLOCKED")
+        );
+        assert_eq!(
+            verify_independent_verifier("Carbon Orchestrator", &authors),
+            Err("SOD_SELF_VERIFY_BLOCKED")
+        );
+    }
+
+    #[test]
+    fn v31_p0_06_auto_mode_and_fixed_threshold() {
+        assert_eq!(MAX_NO_PROGRESS_ATTEMPTS, 3);
+        assert!(!BlockerCategory::WaitingPermission.counts_as_failed_attempt());
+        assert!(!BlockerCategory::Disconnected.counts_as_failed_attempt());
+        assert!(!BlockerCategory::WriteConflict.counts_as_failed_attempt());
+        assert!(BlockerCategory::CodeError.counts_as_failed_attempt());
+
+        let prev = AttemptMetrics {
+            tests_passed: 1,
+            tests_failed: 2,
+            tree_sha: "aaa".into(),
+            error_code: "E1".into(),
+        };
+        let same = AttemptMetrics {
+            tests_passed: 1,
+            tests_failed: 2,
+            tree_sha: "aaa".into(),
+            error_code: "E1".into(),
+        };
+        assert!(!evaluate_substantive_progress(Some(&prev), &same, &[]));
+        let better = AttemptMetrics {
+            tests_passed: 2,
+            tests_failed: 1,
+            tree_sha: "bbb".into(),
+            error_code: "E1".into(),
+        };
+        assert!(evaluate_substantive_progress(Some(&prev), &better, &[]));
+
+        let cancelled = classify_auto_mode_step(true, true, true, 0, false, None, "not_started", false);
+        assert_eq!(cancelled.action, "stopped_cancelled");
+        let halted = classify_auto_mode_step(false, true, true, 3, false, None, "failed", true);
+        assert_eq!(halted.reason, BlockerCategory::NoSubstantiveProgress);
+    }
+
+    #[test]
+    fn v31_p0_08_synchub_conflict_dedupe_and_device_isolation() {
+        let mut hub = SyncHubState::default();
+        assert_eq!(hub.check_or_replay_command("C1", "workflow", Some(1)), Ok(None));
+        let (seq, rev) = hub.bump_domain("workflow");
+        hub.record_command_result(SyncCommandResult {
+            ok: true,
+            command_id: "C1".into(),
+            status: "completed".into(),
+            error: None,
+            deduplicated: false,
+            server_seq: seq,
+            domain_revision: rev,
+        });
+        let replay = hub
+            .check_or_replay_command("C1", "workflow", Some(1))
+            .unwrap()
+            .unwrap();
+        assert!(replay.deduplicated);
+        let conflict = hub
+            .check_or_replay_command("C2", "workflow", Some(1))
+            .unwrap_err();
+        assert_eq!(conflict.error.as_deref(), Some("REVISION_CONFLICT"));
+
+        hub.set_device_view("pc", "WF-204");
+        hub.set_device_view("mobile", "WF-198");
+        assert_eq!(hub.device_views["pc"].viewed_workflow_id, "WF-204");
+        assert_eq!(hub.device_views["mobile"].viewed_workflow_id, "WF-198");
+        assert!(hub.apply_event_to_device("pc", 2, "workflow", 2));
+        assert!(!hub.apply_event_to_device("pc", 1, "workflow", 1));
+    }
+}

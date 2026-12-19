@@ -1,4 +1,5 @@
 pub mod plan;
+pub mod v31_hardening;
 pub mod workspace;
 
 #[cfg(test)]

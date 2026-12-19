@@ -634,6 +634,32 @@ pub struct MobileSyncStateDto {
     pub budgets: Vec<MobileBudgetDto>,
     pub artifacts: Vec<MobileArtifactDto>,
     pub settings: MobileSettingsDto,
+    // V3.1 backwards-compatible metadata & policy flags (`#[serde(default)]`)
+    #[serde(default = "default_v31_chat_mode")]
+    pub default_chat_mode: String,
+    #[serde(default = "default_v31_max_no_progress")]
+    pub max_no_progress_attempts: u32,
+    #[serde(default = "default_v31_luna_model")]
+    pub luna_model_id: String,
+    #[serde(default = "default_v31_luna_effort")]
+    pub luna_effort: String,
+    #[serde(default)]
+    pub allow_subagent_direct_call: bool,
+    #[serde(default)]
+    pub domain_revisions: std::collections::BTreeMap<String, u64>,
+}
+
+fn default_v31_chat_mode() -> String {
+    "exchange".to_string()
+}
+fn default_v31_max_no_progress() -> u32 {
+    crate::orchestration::v31_hardening::MAX_NO_PROGRESS_ATTEMPTS
+}
+fn default_v31_luna_model() -> String {
+    crate::orchestration::v31_hardening::LUNA_MODEL_ID.to_string()
+}
+fn default_v31_luna_effort() -> String {
+    crate::orchestration::v31_hardening::LUNA_EFFORT.to_string()
 }
 
 const INLINE_PROMPT_PREVIEW_MAX_BYTES: usize = 6_144;
@@ -6394,6 +6420,18 @@ pub fn project_mobile_sync_state(
         budgets,
         artifacts,
         settings,
+        default_chat_mode: default_v31_chat_mode(),
+        max_no_progress_attempts: default_v31_max_no_progress(),
+        luna_model_id: default_v31_luna_model(),
+        luna_effort: default_v31_luna_effort(),
+        allow_subagent_direct_call: false,
+        domain_revisions: {
+            let mut revs = std::collections::BTreeMap::new();
+            for d in ["workflow", "chat", "grants", "artifacts", "commit"] {
+                revs.insert(d.to_string(), 1);
+            }
+            revs
+        },
     }
 }
 

@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use uuid::Uuid;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 9;
+pub const CURRENT_SCHEMA_VERSION: i64 = 10;
 pub const DEFAULT_MAX_RETAINED_JOURNAL_ROWS: usize = 2000;
 #[allow(dead_code)]
 pub const MAX_RETAINED_JOURNAL_ROWS: usize = DEFAULT_MAX_RETAINED_JOURNAL_ROWS;
@@ -965,6 +965,118 @@ impl StateStore {
 
             CREATE INDEX IF NOT EXISTS idx_notifications_status
                 ON notifications (resolution_state, is_read);
+
+            -- V3.1 Hardening additive tables (schema v10; preserves 100% of v1..v9 tables & rows)
+            CREATE TABLE IF NOT EXISTS v31_workflow_stages (
+                stage_id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                order_index INTEGER NOT NULL DEFAULT 0,
+                step_ids_json TEXT NOT NULL DEFAULT '[]'
+            );
+
+            CREATE TABLE IF NOT EXISTS v31_plan_versions (
+                workflow_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (workflow_id, version)
+            );
+
+            CREATE TABLE IF NOT EXISTS v31_acceptance_history (
+                acceptance_id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                plan_version INTEGER NOT NULL,
+                accepted_at_ms INTEGER NOT NULL,
+                accepted_by TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS v31_grants (
+                grant_id TEXT PRIMARY KEY,
+                host_id TEXT NOT NULL,
+                workspace_root TEXT NOT NULL,
+                workflow_id TEXT NOT NULL,
+                stage_id TEXT NOT NULL DEFAULT '',
+                step_id TEXT NOT NULL DEFAULT '',
+                recovery_session_id TEXT NOT NULL DEFAULT '',
+                grantee_agent TEXT NOT NULL,
+                grant_kind TEXT NOT NULL,
+                file_scope_json TEXT NOT NULL DEFAULT '[]',
+                allowed_operations_json TEXT NOT NULL DEFAULT '[]',
+                command_spec TEXT,
+                expires_at_ms INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                audit_history_json TEXT NOT NULL DEFAULT '[]'
+            );
+
+            CREATE TABLE IF NOT EXISTS v31_evidence_ledger (
+                evidence_id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                stage_id TEXT NOT NULL DEFAULT '',
+                step_id TEXT NOT NULL DEFAULT '',
+                attempt_no INTEGER NOT NULL DEFAULT 0,
+                operation_id TEXT NOT NULL DEFAULT '',
+                agent TEXT NOT NULL,
+                plan_version INTEGER NOT NULL DEFAULT 1,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                source_digests_json TEXT NOT NULL DEFAULT '{}',
+                content_ref TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS v31_open_defects (
+                defect_code TEXT NOT NULL,
+                workflow_id TEXT NOT NULL,
+                step_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                detected_at_sha TEXT NOT NULL,
+                message TEXT NOT NULL,
+                detected_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (workflow_id, step_id, defect_code)
+            );
+
+            CREATE TABLE IF NOT EXISTS v31_commit_candidates (
+                candidate_id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                plan_version INTEGER NOT NULL,
+                acceptance_id TEXT NOT NULL,
+                base_head_sha TEXT NOT NULL,
+                commit_message TEXT NOT NULL,
+                candidate_fingerprint TEXT NOT NULL,
+                candidate_digest TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'review_ready',
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS v31_commit_journal (
+                commit_hash TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                candidate_id TEXT NOT NULL,
+                candidate_fingerprint TEXT NOT NULL UNIQUE,
+                request_id TEXT NOT NULL UNIQUE,
+                origin TEXT NOT NULL,
+                committed_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS v31_sync_commands (
+                command_id TEXT PRIMARY KEY,
+                device_id TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                status TEXT NOT NULL,
+                response_json TEXT NOT NULL,
+                server_seq INTEGER NOT NULL,
+                domain_revision INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS v31_domain_revisions (
+                domain TEXT PRIMARY KEY,
+                revision INTEGER NOT NULL DEFAULT 1,
+                server_seq INTEGER NOT NULL DEFAULT 1
+            );
             ",
         )
         .map_err(|e| format!("Failed initializing Bridge V2 SQLite schema: {}", e))?;
@@ -5392,6 +5504,236 @@ impl StateStore {
             .map_err(|e| format!("Failed counting action notifications: {}", e))?;
         Ok((unread.max(0) as usize, action_pending.max(0) as usize))
     }
+
+    // -----------------------------------------------------------------------
+    // V3.1 Hardening Persistence Helpers (schema v10)
+    // -----------------------------------------------------------------------
+
+    pub fn v31_get_domain_revision(&self, domain: &str) -> Result<u64, String> {
+        let conn = self.connect()?;
+        let val: Option<i64> = conn
+            .query_row(
+                "SELECT revision FROM v31_domain_revisions WHERE domain = ?1",
+                params![domain],
+                |row| row.get(0),
+            )
+            .ok();
+        Ok(val.unwrap_or(1).max(1) as u64)
+    }
+
+    pub fn v31_bump_domain_revision(&self, domain: &str) -> Result<(u64, u64), String> {
+        let conn = self.connect()?;
+        let max_seq: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(server_seq), 1) FROM v31_domain_revisions",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(1);
+        let cur_rev: i64 = conn
+            .query_row(
+                "SELECT revision FROM v31_domain_revisions WHERE domain = ?1",
+                params![domain],
+                |row| row.get(0),
+            )
+            .unwrap_or(1);
+        let next_seq = max_seq + 1;
+        let next_rev = cur_rev + 1;
+        conn.execute(
+            "INSERT OR REPLACE INTO v31_domain_revisions (domain, revision, server_seq) VALUES (?1, ?2, ?3)",
+            params![domain, next_rev, next_seq],
+        )
+        .map_err(|e| format!("Failed bumping v31_domain_revisions: {}", e))?;
+        Ok((next_seq as u64, next_rev as u64))
+    }
+
+    pub fn v31_record_sync_command(
+        &self,
+        command_id: &str,
+        device_id: &str,
+        domain: &str,
+        status: &str,
+        response_json: &str,
+        server_seq: u64,
+        domain_revision: u64,
+        created_at_ms: i64,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO v31_sync_commands (command_id, device_id, domain, status, response_json, server_seq, domain_revision, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                command_id,
+                device_id,
+                domain,
+                status,
+                response_json,
+                server_seq as i64,
+                domain_revision as i64,
+                created_at_ms
+            ],
+        )
+        .map_err(|e| format!("Failed persisting v31_sync_commands: {}", e))?;
+        Ok(())
+    }
+
+    pub fn v31_lookup_sync_command(&self, command_id: &str) -> Result<Option<String>, String> {
+        let conn = self.connect()?;
+        Ok(conn
+            .query_row(
+                "SELECT response_json FROM v31_sync_commands WHERE command_id = ?1",
+                params![command_id],
+                |row| row.get(0),
+            )
+            .ok())
+    }
+
+    pub fn v31_upsert_grant(
+        &self,
+        grant: &crate::orchestration::v31_hardening::GrantRecord,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        let scope_json = serde_json::to_string(&grant.file_scope).unwrap_or_else(|_| "[]".into());
+        let ops_json =
+            serde_json::to_string(&grant.allowed_operations).unwrap_or_else(|_| "[]".into());
+        let hist_json =
+            serde_json::to_string(&grant.audit_history).unwrap_or_else(|_| "[]".into());
+        let kind_str = match grant.grant_kind {
+            crate::orchestration::v31_hardening::GrantKind::OrchestratorTempRescue => {
+                "orchestrator_temp_rescue"
+            }
+            crate::orchestration::v31_hardening::GrantKind::StepNormalScope => "step_normal_scope",
+        };
+        let status_str = match grant.status {
+            crate::orchestration::v31_hardening::GrantStatus::Active => "active",
+            crate::orchestration::v31_hardening::GrantStatus::Expired => "expired",
+            crate::orchestration::v31_hardening::GrantStatus::Revoked => "revoked",
+        };
+        conn.execute(
+            "INSERT INTO v31_grants
+             (grant_id, host_id, workspace_root, workflow_id, stage_id, step_id, recovery_session_id, grantee_agent, grant_kind, file_scope_json, allowed_operations_json, command_spec, expires_at_ms, status, audit_history_json)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+             ON CONFLICT(grant_id) DO UPDATE SET
+               status = CASE WHEN v31_grants.status IN ('revoked','expired') THEN v31_grants.status ELSE excluded.status END,
+               audit_history_json = excluded.audit_history_json,
+               expires_at_ms = CASE WHEN v31_grants.status IN ('revoked','expired') THEN v31_grants.expires_at_ms ELSE excluded.expires_at_ms END",
+            params![
+                grant.grant_id,
+                grant.host_id,
+                grant.workspace_root,
+                grant.workflow_id,
+                grant.stage_id,
+                grant.step_id,
+                grant.recovery_session_id,
+                grant.grantee_agent,
+                kind_str,
+                scope_json,
+                ops_json,
+                grant.command_spec,
+                grant.expires_at_ms,
+                status_str,
+                hist_json
+            ],
+        )
+        .map_err(|e| format!("Failed saving v31_grants: {}", e))?;
+        Ok(())
+    }
+
+    pub fn v31_append_evidence(
+        &self,
+        ev: &crate::orchestration::v31_hardening::EvidenceLedgerRecord,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        let digests_json =
+            serde_json::to_string(&ev.source_digests).unwrap_or_else(|_| "{}".into());
+        // Strict append-only: INSERT (never overwrite existing evidence row!)
+        conn.execute(
+            "INSERT INTO v31_evidence_ledger
+             (evidence_id, workflow_id, stage_id, step_id, attempt_no, operation_id, agent, plan_version, kind, title, source_digests_json, content_ref, created_at_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![
+                ev.evidence_id,
+                ev.workflow_id,
+                ev.stage_id,
+                ev.step_id,
+                ev.attempt_no as i64,
+                ev.operation_id,
+                ev.agent,
+                ev.plan_version as i64,
+                ev.kind,
+                ev.title,
+                digests_json,
+                ev.content_ref,
+                ev.created_at_ms
+            ],
+        )
+        .map_err(|e| format!("Failed appending immutable v31_evidence_ledger: {}", e))?;
+        Ok(())
+    }
+
+    pub fn v31_insert_acceptance_history(
+        &self,
+        rec: &crate::orchestration::v31_hardening::AcceptanceHistoryRecord,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO v31_acceptance_history (acceptance_id, workflow_id, plan_version, accepted_at_ms, accepted_by, note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                rec.acceptance_id,
+                rec.workflow_id,
+                rec.plan_version as i64,
+                rec.accepted_at_ms,
+                rec.accepted_by,
+                rec.note
+            ],
+        )
+        .map_err(|e| format!("Failed inserting v31_acceptance_history: {}", e))?;
+        Ok(())
+    }
+
+    pub fn v31_insert_commit_journal(
+        &self,
+        commit_hash: &str,
+        workflow_id: &str,
+        candidate_id: &str,
+        candidate_fingerprint: &str,
+        request_id: &str,
+        origin: &str,
+        committed_at_ms: i64,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO v31_commit_journal (commit_hash, workflow_id, candidate_id, candidate_fingerprint, request_id, origin, committed_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                commit_hash,
+                workflow_id,
+                candidate_id,
+                candidate_fingerprint,
+                request_id,
+                origin,
+                committed_at_ms
+            ],
+        )
+        .map_err(|e| format!("Failed inserting v31_commit_journal: {}", e))?;
+        Ok(())
+    }
+
+    pub fn v31_find_commit_journal(
+        &self,
+        request_id: &str,
+        candidate_fingerprint: &str,
+    ) -> Result<Option<String>, String> {
+        let conn = self.connect()?;
+        Ok(conn
+            .query_row(
+                "SELECT commit_hash FROM v31_commit_journal WHERE request_id = ?1 OR candidate_fingerprint = ?2 LIMIT 1",
+                params![request_id, candidate_fingerprint],
+                |row| row.get(0),
+            )
+            .ok())
+    }
 }
 
 #[cfg(test)]
@@ -6179,5 +6521,75 @@ mod tests {
 
         let _ = std::fs::remove_file(&mock_db);
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn v31_migration_v9_to_v10_preserves_data_and_enforces_append_only() {
+        let db = temp_db_path("v9_to_v10");
+        {
+            let conn = Connection::open(&db).expect("open v9");
+            conn.execute_batch(
+                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO schema_meta VALUES ('schema_version', '9');
+                 CREATE TABLE notifications (
+                     id TEXT PRIMARY KEY, level TEXT NOT NULL, category TEXT NOT NULL,
+                     title TEXT NOT NULL, body TEXT NOT NULL, detail_md TEXT NOT NULL DEFAULT '',
+                     project_id TEXT NOT NULL DEFAULT '', task_id TEXT NOT NULL DEFAULT '',
+                     step_number INTEGER NOT NULL DEFAULT 0, operation_id TEXT NOT NULL DEFAULT '',
+                     channel TEXT NOT NULL DEFAULT '', plan_uid TEXT NOT NULL DEFAULT '',
+                     cta_kind TEXT NOT NULL DEFAULT '', cta_label TEXT NOT NULL DEFAULT '',
+                     is_read INTEGER NOT NULL DEFAULT 0, resolution_state TEXT NOT NULL DEFAULT 'none',
+                     unavailable_reason TEXT NOT NULL DEFAULT '', dedupe_key TEXT NOT NULL DEFAULT '',
+                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                 );
+                 INSERT INTO notifications VALUES ('ntf-keep','N3','perm','Keep','Body','','p','T1',1,'op','c','','','','0','pending','','k','2026-12-19T00:00:00Z','2026-12-19T00:00:00Z');",
+            )
+            .expect("seed v9");
+        }
+        let store = StateStore::open_at(db.clone()).expect("migrate v9->v10");
+        assert_eq!(store.schema_version().unwrap(), 10);
+        let ntfs = store.load_notifications(10).unwrap();
+        assert_eq!(ntfs.len(), 1);
+        assert_eq!(ntfs[0].id, "ntf-keep");
+
+        // Domain revisions & command journal
+        let (seq, rev) = store.v31_bump_domain_revision("workflow").unwrap();
+        assert_eq!((seq, rev), (2, 2));
+        store
+            .v31_record_sync_command("CMD-1", "pc", "workflow", "completed", "{\"ok\":true}", seq, rev, 100)
+            .unwrap();
+        assert_eq!(
+            store.v31_lookup_sync_command("CMD-1").unwrap().as_deref(),
+            Some("{\"ok\":true}")
+        );
+
+        // Append-only evidence rejects duplicate primary key overwrite
+        let ev = crate::orchestration::v31_hardening::EvidenceLedgerRecord {
+            evidence_id: "EV-IMMUT-1".into(),
+            workflow_id: "WF-209".into(),
+            stage_id: "s1".into(),
+            step_id: "1.1".into(),
+            attempt_no: 1,
+            operation_id: "OP-1".into(),
+            agent: "Carbon".into(),
+            plan_version: 1,
+            kind: "log".into(),
+            title: "verify.log".into(),
+            source_digests: std::collections::BTreeMap::new(),
+            content_ref: "ok".into(),
+            created_at_ms: 123,
+        };
+        assert!(store.v31_append_evidence(&ev).is_ok());
+        assert!(store.v31_append_evidence(&ev).is_err());
+
+        // Commit journal dedupe by request_id OR candidate_fingerprint
+        store
+            .v31_insert_commit_journal("abc123", "WF-209", "CAND-1", "fp-1", "req-1", "PC", 999)
+            .unwrap();
+        assert_eq!(
+            store.v31_find_commit_journal("req-DIFFERENT", "fp-1").unwrap().as_deref(),
+            Some("abc123")
+        );
+        let _ = std::fs::remove_file(&db);
     }
 }
