@@ -5725,11 +5725,16 @@ impl StateStore {
         request_id: &str,
         candidate_fingerprint: &str,
     ) -> Result<Option<String>, String> {
+        if request_id.trim().is_empty() && candidate_fingerprint.trim().is_empty() {
+            return Ok(None);
+        }
         let conn = self.connect()?;
         Ok(conn
             .query_row(
-                "SELECT commit_hash FROM v31_commit_journal WHERE request_id = ?1 OR candidate_fingerprint = ?2 LIMIT 1",
-                params![request_id, candidate_fingerprint],
+                "SELECT commit_hash FROM v31_commit_journal
+                 WHERE (?1 != '' AND request_id = ?1) OR (?2 != '' AND candidate_fingerprint = ?2)
+                 LIMIT 1",
+                params![request_id.trim(), candidate_fingerprint.trim()],
                 |row| row.get(0),
             )
             .ok())
@@ -5912,13 +5917,13 @@ impl StateStore {
     pub fn v31_get_commit_candidate(
         &self,
         candidate_id: &str,
-    ) -> Result<Option<(String, String)>, String> {
+    ) -> Result<Option<(String, String, String)>, String> {
         let conn = self.connect()?;
         Ok(conn
             .query_row(
-                "SELECT status, payload_json FROM v31_commit_candidates WHERE candidate_id = ?1",
+                "SELECT status, candidate_digest, payload_json FROM v31_commit_candidates WHERE candidate_id = ?1",
                 params![candidate_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .ok())
     }

@@ -404,6 +404,7 @@ struct HubState {
     known_plan_proposals: HashMap<String, WorkflowPlanProposal>,
     seen_translation_errors: HashMap<String, String>,
     domain_revisions: std::collections::BTreeMap<String, u64>,
+    commit_locks: crate::orchestration::v31_hardening::WorkspaceLockTable,
 }
 
 struct ActiveDaemonInstance {
@@ -524,6 +525,7 @@ impl MobileSyncController {
                 known_plan_proposals: initial_plans,
                 seen_translation_errors: initial_snap.translation_errors.clone(),
                 domain_revisions: initial_revs,
+                commit_locks: crate::orchestration::v31_hardening::WorkspaceLockTable::default(),
             }),
             condvar: Condvar::new(),
             daemon: Mutex::new(None),
@@ -2195,6 +2197,7 @@ impl MobileSyncController {
                 | "v31_ask_codex_step"
                 | "v31_recheck_step"
                 | "v31_analyze_rca"
+                | "v31_reconcile_commit"
                 | "test_mobile_push"
         );
         let include_inline_state = !is_readonly_action && action != "revoke_self_device";
@@ -3689,6 +3692,282 @@ impl MobileSyncController {
                     root_cause.clone(),
                     Some(json!({"read_only": true, "root_cause": root_cause, "open_defects": defects})),
                 ))
+            }
+            // V3.1 Phase 3: Deterministic 3-step remote commit via Codex Luna - Low (NO fallback!)
+            "v31_create_commit_candidate" => {
+                let wf_id = payload
+                    .get("workflow_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let selected_ws = snap
+                    .registered_projects
+                    .iter()
+                    .find(|p| p.is_selected)
+                    .map(|p| p.workspace_path.clone())
+                    .unwrap_or_default();
+                let ws_path = payload
+                    .get("workspace_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| selected_ws.clone());
+                // P0-3: Validate workspace_path strictly against registered projects!
+                let is_registered = snap
+                    .registered_projects
+                    .iter()
+                    .any(|p| p.workspace_path.eq_ignore_ascii_case(&ws_path));
+                if ws_path.is_empty() || !is_registered {
+                    return Err("UNREGISTERED_WORKSPACE: workspace_path không thuộc dự án đã đăng ký.".into());
+                }
+                // Fail-closed defaults: NEVER default accepted_plan_version or evidence_all_valid to passing!
+                let luna_available = payload
+                    .get("luna_available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let plan_version = payload
+                    .get("plan_version")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                let accepted_plan_version = payload
+                    .get("accepted_plan_version")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                let acceptance_id = payload
+                    .get("acceptance_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let commit_message = payload
+                    .get("commit_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let evidence_ok = payload
+                    .get("evidence_all_valid")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if plan_version == 0 || acceptance_id.is_empty() || commit_message.is_empty() {
+                    return Err("MISSING_CANDIDATE_FIELDS: Cần plan_version, acceptance_id và commit_message.".into());
+                }
+                let hunks: Vec<crate::runtime::commit_luna::DiffHunk> = payload
+                    .get("hunks")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let owned_keys: std::collections::BTreeSet<String> = payload
+                    .get("owned_hunk_keys")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // Remote callers may NEVER bypass USER_STAGED_INDEX_PRESENT!
+                let cand = crate::runtime::commit_luna::create_commit_candidate(
+                    crate::runtime::commit_luna::CreateCandidateInput {
+                        repo: std::path::Path::new(&ws_path),
+                        workflow_id: wf_id,
+                        plan_version,
+                        accepted_plan_version,
+                        acceptance_id,
+                        evidence_all_valid: evidence_ok,
+                        luna_available,
+                        hunks: &hunks,
+                        owned_hunk_keys: &owned_keys,
+                        commit_message,
+                        origin: device_id,
+                        allow_when_user_index_present: false,
+                    },
+                )
+                .map_err(|e| {
+                    format!(
+                        "{}: {}",
+                        e.error_code.unwrap_or_else(|| "COMMIT_BLOCKED".into()),
+                        e.message
+                    )
+                })?;
+                let payload_json = serde_json::to_string(&cand).unwrap_or_else(|_| "{}".into());
+                self.store.v31_save_commit_candidate(
+                    &cand.candidate_id,
+                    &cand.workflow_id,
+                    cand.plan_version,
+                    &cand.acceptance_id,
+                    &cand.base_head_sha,
+                    &cand.commit_message,
+                    &cand.candidate_fingerprint,
+                    &cand.candidate_digest,
+                    &payload_json,
+                    "review_ready",
+                    cand.created_at_ms,
+                )?;
+                Ok((
+                    format!("Đã tạo CommitCandidate {} (gpt-6-luna · low).", cand.candidate_id),
+                    Some(serde_json::to_value(&cand).unwrap_or_else(|_| json!({}))),
+                ))
+            }
+            "v31_approve_commit_candidate" => {
+                let cid = payload.get("candidate_id").and_then(Value::as_str).unwrap_or("");
+                let cdig = payload.get("candidate_digest").and_then(Value::as_str).unwrap_or("");
+                let (_, db_digest, raw_json) = self
+                    .store
+                    .v31_get_commit_candidate(cid)?
+                    .ok_or_else(|| "CANDIDATE_NOT_FOUND".to_string())?;
+                if db_digest != cdig {
+                    return Err("CANDIDATE_STALE: digest không khớp bản đã lưu trong SQLite.".into());
+                }
+                let cand: crate::runtime::commit_luna::CommitCandidate =
+                    serde_json::from_str(&raw_json).map_err(|e| e.to_string())?;
+                let approval = crate::runtime::commit_luna::approve_commit_candidate(
+                    &cand, cid, cdig, device_id,
+                )
+                .map_err(|e| e.to_string())?;
+                self.store.v31_save_commit_candidate(
+                    &cand.candidate_id,
+                    &cand.workflow_id,
+                    cand.plan_version,
+                    &cand.acceptance_id,
+                    &cand.base_head_sha,
+                    &cand.commit_message,
+                    &cand.candidate_fingerprint,
+                    &cand.candidate_digest,
+                    &raw_json,
+                    "approved",
+                    cand.created_at_ms,
+                )?;
+                Ok((
+                    format!("Đã duyệt candidate {}.", cand.candidate_id),
+                    Some(serde_json::to_value(&approval).unwrap_or_else(|_| json!({}))),
+                ))
+            }
+            "v31_execute_luna_commit" => {
+                let cid = payload.get("candidate_id").and_then(Value::as_str).unwrap_or("");
+                let req_id = payload
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if req_id.is_empty() {
+                    return Err("MISSING_REQUEST_ID".into());
+                }
+                let selected_ws = snap
+                    .registered_projects
+                    .iter()
+                    .find(|p| p.is_selected)
+                    .map(|p| p.workspace_path.clone())
+                    .unwrap_or_default();
+                let ws_path = payload
+                    .get("workspace_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or(selected_ws);
+                if ws_path.is_empty()
+                    || !snap
+                        .registered_projects
+                        .iter()
+                        .any(|p| p.workspace_path.eq_ignore_ascii_case(&ws_path))
+                {
+                    return Err("UNREGISTERED_WORKSPACE: workspace_path không thuộc dự án đã đăng ký.".into());
+                }
+                let (status_s, db_digest, raw_json) = self
+                    .store
+                    .v31_get_commit_candidate(cid)?
+                    .ok_or_else(|| "CANDIDATE_NOT_FOUND".to_string())?;
+                let cand: crate::runtime::commit_luna::CommitCandidate =
+                    serde_json::from_str(&raw_json).map_err(|e| e.to_string())?;
+                if cand.candidate_digest != db_digest {
+                    return Err("CANDIDATE_TAMPERED: digest JSON không khớp cột SQLite.".into());
+                }
+                let approval = if status_s == "approved" {
+                    Some(crate::runtime::commit_luna::CommitApproval {
+                        candidate_id: cand.candidate_id.clone(),
+                        candidate_digest: db_digest,
+                        approved_at_ms: Utc::now().timestamp_millis(),
+                        approved_by: device_id.to_string(),
+                    })
+                } else {
+                    None
+                };
+                // Fail-closed: require explicit current_commit_message, current_plan_version & luna_available!
+                let cur_msg = payload
+                    .get("current_commit_message")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "MISSING_CURRENT_COMMIT_MESSAGE".to_string())?;
+                let cur_pv = payload
+                    .get("current_plan_version")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "MISSING_CURRENT_PLAN_VERSION".to_string())? as u32;
+                let luna_available = payload
+                    .get("luna_available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                // Shared PC-wide Single-Writer lock table (NOT ephemeral per-call!)
+                let res = {
+                    let mut h = self.hub.lock().unwrap();
+                    crate::runtime::commit_luna::execute_local_commit(
+                        std::path::Path::new(&ws_path),
+                        &self.store,
+                        &mut h.commit_locks,
+                        &cand,
+                        approval.as_ref(),
+                        cur_msg,
+                        cur_pv,
+                        req_id,
+                        luna_available,
+                        false,
+                    )
+                };
+                if !res.ok {
+                    return Err(format!(
+                        "{}: {}",
+                        res.error_code.unwrap_or_else(|| "COMMIT_FAILED".into()),
+                        res.message
+                    ));
+                }
+                let _ = self.store.v31_save_commit_candidate(
+                    &cand.candidate_id,
+                    &cand.workflow_id,
+                    cand.plan_version,
+                    &cand.acceptance_id,
+                    &cand.base_head_sha,
+                    &cand.commit_message,
+                    &cand.candidate_fingerprint,
+                    &cand.candidate_digest,
+                    &raw_json,
+                    "committed",
+                    cand.created_at_ms,
+                );
+                Ok((
+                    res.message.clone(),
+                    Some(serde_json::to_value(&res).unwrap_or_else(|_| json!({}))),
+                ))
+            }
+            "v31_reconcile_commit" => {
+                let req_id = payload.get("request_id").and_then(Value::as_str).unwrap_or("");
+                let fp = payload
+                    .get("candidate_fingerprint")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let hit = crate::runtime::commit_luna::reconcile_commit_after_disconnect(
+                    &self.store,
+                    req_id,
+                    fp,
+                );
+                match hit {
+                    Some(hash) => Ok((
+                        format!("Đã đối soát commit cục bộ #{}.", hash),
+                        Some(json!({"committed": true, "commit_hash": hash})),
+                    )),
+                    None => Ok((
+                        "Chưa ghi nhận commit trong commitJournal — an toàn để thử lại.".into(),
+                        Some(json!({"committed": false})),
+                    )),
+                }
             }
             other => Err(format!("Hành động không được hỗ trợ: '{}'", other)),
         }

@@ -1,4 +1,5 @@
 pub mod bridge_docs;
+pub mod commit_luna;
 pub mod translator;
 
 #[cfg(not(test))]
