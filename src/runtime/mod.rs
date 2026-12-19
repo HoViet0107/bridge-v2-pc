@@ -6888,34 +6888,22 @@ impl RuntimeManager {
         dispatch_direct_turn_with_handles(ddh, slot_id, prompt, workspace, false)
     }
 
-    /// Sends a user message from Interaction (`Kênh Chung` or individual `Codex` channel):
-    /// - `"Gọi agent con"` works ONLY in `Kênh Chung` (`is_group_chat == true`), mutually exclusive with `ask_plan`.
-    /// - OFF = normal chat (even if message mentions agent names).
-    /// - ON = Codex converts user request into structured `bridge-delegate` JSON; Bridge validates,
-    ///   deduplicates, gates Agent 6 permissions, and dispatches at most 1 non-workflow ad-hoc turn.
+    /// Sends a user message from Interaction (`Kênh Chung` or `Codex` channel):
+    /// - V3.1 Decision 2.1: `"Gọi agent con trực tiếp"` (`call_subagent == true`) is unconditionally rejected.
+    /// - Plain `"exchange"` chat dispatches raw prompt untouched (zero auto workflow creation).
     pub fn send_group_interaction_message(
         &self,
-        is_group_chat: bool,
+        _is_group_chat: bool,
         call_subagent: bool,
         ask_plan_instruction: Option<String>,
         raw_prompt: String,
         workspace: &str,
     ) -> Result<(), String> {
-        if call_subagent && ask_plan_instruction.is_some() {
+        if call_subagent {
             return Err(
-                "Không thể bật đồng thời 'Gọi agent con' và 'Yêu cầu Codex lập Kế hoạch'.".into(),
+                "Tính năng 'Gọi agent con trực tiếp' đã bị loại bỏ theo V3.1. Vui lòng trao đổi tại Kênh chung — Codex."
+                    .into(),
             );
-        }
-        if call_subagent && !is_group_chat {
-            return Err("Công tắc 'Gọi agent con' chỉ hoạt động trong Kênh Chung.".into());
-        }
-        if is_group_chat && call_subagent {
-            if raw_prompt.trim().is_empty() {
-                return Err("Nội dung yêu cầu gọi agent con không được để trống.".into());
-            }
-            let prompt = append_subagent_delegation_instruction(&raw_prompt, workspace);
-            let ddh = self.direct_dispatch_handles();
-            return dispatch_direct_turn_with_handles(ddh, SlotId::Codex, prompt, workspace, true);
         }
         if let Some(plan_prompt) = ask_plan_instruction {
             return self.send_message(SlotId::Codex, plan_prompt, workspace);
@@ -18548,47 +18536,27 @@ mod tests {
             }
         }));
 
-        rt.send_group_interaction_message(
-            true,
-            true,
-            None,
-            "Nhờ Agent 6 khảo sát Cargo.toml".into(),
-            ".",
-        )
-        .expect("dispatch delegation in group chat");
+        let err = rt
+            .send_group_interaction_message(
+                true,
+                true,
+                None,
+                "Nhờ Agent 6 khảo sát Cargo.toml".into(),
+                ".",
+            )
+            .expect_err("V3.1 Decision 2.1 MUST reject direct subagent calls");
+        assert!(err.contains("đã bị loại bỏ theo V3.1"));
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(4);
-        while std::time::Instant::now() < deadline {
-            if call_log.lock().unwrap().len() >= 2
-                && rt.snapshot().slot(SlotId::Agent6).operation_state == SlotOperationState::Idle
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert_eq!(
-            *call_log.lock().unwrap(),
-            vec![SlotId::Codex, SlotId::Agent6],
-            "Must dispatch Codex then exactly 1 turn to Agent 6"
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            call_log.lock().unwrap().is_empty(),
+            "Rejected call_subagent MUST dispatch 0 turns"
         );
         let snap = rt.snapshot();
-        assert!(snap.orchestration.tasks.is_empty(), "Subagent delegation MUST stay outside workflow tasks");
+        assert!(snap.orchestration.tasks.is_empty());
         assert!(snap.orchestration.operations.is_empty());
-        assert!(snap.slot(SlotId::Hydrogen).messages.is_empty(), "Must not touch Agent 2 Hydrogen");
-
-        // Replay / duplicate delivery of the same delegation block MUST NOT dispatch a 2nd turn!
-        rt.process_codex_delegation_reply_for_test(
-            "op-replay",
-            "msg-replay",
-            "```bridge-delegate\n{\"delegation_id\":\"del-unique-a6-1\",\"target_slot\":\"agent6\",\"prompt\":\"Khảo sát lại\"}\n```",
-            ".",
-        );
-        std::thread::sleep(Duration::from_millis(120));
-        assert_eq!(
-            call_log.lock().unwrap().len(),
-            2,
-            "Duplicate delegation_id must be deduplicated cleanly"
-        );
+        assert!(snap.slot(SlotId::Agent6).messages.is_empty());
+        assert!(snap.slot(SlotId::Hydrogen).messages.is_empty());
 
         let _ = std::fs::remove_file(&db_path);
     }

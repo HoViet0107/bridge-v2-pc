@@ -149,7 +149,7 @@ export component MainWindow inherits Window {
     in-out property <string> interaction-draft: "";
     in-out property <bool> interaction-metadata-collapsed: false;
     in-out property <bool> interaction-ask-plan-mode: false;
-    in-out property <bool> interaction-call-subagent-mode: false;
+    in-out property <string> interaction-chat-mode: "exchange";
     in-out property <bool> expanded-editor-open: false;
     in-out property <string> copied-notice-code: "";
     in-out property <string> copied-message-key: "";
@@ -808,7 +808,7 @@ export component MainWindow inherits Window {
                         focus-plan-seq: root.interaction-focus-plan-seq;
                         metadata-collapsed <=> root.interaction-metadata-collapsed;
                         ask-plan-mode <=> root.interaction-ask-plan-mode;
-                        call-subagent-mode <=> root.interaction-call-subagent-mode;
+                        chat-mode <=> root.interaction-chat-mode;
                         draft-text <=> root.interaction-draft;
                         select-target-slot(idx) => { root.select-target-slot(idx); }
                         select-target-slot-option(idx, id) => { root.select-target-slot-option(idx, id); }

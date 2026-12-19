@@ -8437,9 +8437,6 @@ fn sync_window_projection(
     }
 
     ui.set_interaction_is_group_chat(state.interaction_group_chat);
-    if !state.interaction_group_chat && ui.get_interaction_call_subagent_mode() {
-        ui.set_interaction_call_subagent_mode(false);
-    }
     ui.set_interaction_target_index(state.interaction_target_index as i32);
     ui.set_selected_agent_index(state.selected_agent_index as i32);
     ui.set_selected_node_index(state.selected_node_index);
@@ -8760,7 +8757,6 @@ fn main() -> Result<(), slint::PlatformError> {
             s.interaction_group_chat = false;
             s.interaction_target_index = next_slot.as_index();
             if let Some(ui) = ui_weak.upgrade() {
-                ui.set_interaction_call_subagent_mode(false);
                 let prev_sid = slot_bound_session_key(snap.slot(prev_slot));
                 drafts
                     .borrow_mut()
@@ -9102,7 +9098,6 @@ fn main() -> Result<(), slint::PlatformError> {
             s.interaction_group_chat = false;
             s.interaction_target_index = next_slot.as_index();
             if let Some(ui) = ui_weak.upgrade() {
-                ui.set_interaction_call_subagent_mode(false);
                 let prev_sid = slot_bound_session_key(snap.slot(prev_slot));
                 drafts
                     .borrow_mut()
@@ -9134,9 +9129,6 @@ fn main() -> Result<(), slint::PlatformError> {
             s.interaction_group_chat = is_group;
             s.interaction_target_index = next_slot.as_index();
             if let Some(ui) = ui_weak.upgrade() {
-                if !is_group {
-                    ui.set_interaction_call_subagent_mode(false);
-                }
                 let prev_sid = slot_bound_session_key(snap.slot(prev_slot));
                 drafts
                     .borrow_mut()
@@ -9524,6 +9516,10 @@ fn main() -> Result<(), slint::PlatformError> {
             match rt.create_new_session_for_slot(slot_id, current_workspace(&rt)) {
                 Ok(()) => {
                     if let Some(ui) = ui_weak.upgrade() {
+                        if slot_id == SlotId::Codex {
+                            ui.set_interaction_chat_mode(SharedString::from("exchange"));
+                            ui.set_interaction_ask_plan_mode(false);
+                        }
                         if st.borrow().interaction_target_index == slot_id.as_index() {
                             let next_draft = drafts.borrow().get(slot_id, "");
                             ui.set_interaction_draft(SharedString::from(next_draft));
@@ -9832,36 +9828,37 @@ fn main() -> Result<(), slint::PlatformError> {
             let ws = sel_proj.workspace_path.clone();
             let sid = slot_bound_session_key(snap.slot(target_slot)).to_string();
             if let Some(ui) = ui_weak.upgrade() {
+                if !is_group && target_slot != SlotId::Codex {
+                    ui.set_interaction_error_text(SharedString::from(
+                        "Kênh chỉ đọc (V3.1) — vui lòng gửi yêu cầu tại Kênh chung — Codex.",
+                    ));
+                    return;
+                }
                 let raw_prompt = ui.get_interaction_draft().to_string();
-                let call_subagent = is_group && ui.get_interaction_call_subagent_mode();
-                let ask_plan = ui.get_interaction_ask_plan_mode();
-                let send_res = if is_group || target_slot == SlotId::Codex {
-                    let ask_plan_instruction = if ask_plan && !raw_prompt.trim().is_empty() {
-                        Some(append_plan_mode_instruction_with_docs(
-                            &raw_prompt,
-                            &sel_proj.name,
-                            &ws,
-                            &snap.app_settings.language,
-                            &snap.app_settings.bridge_docs_folder,
-                        ))
-                    } else {
-                        None
-                    };
-                    rt.send_group_interaction_message(
-                        is_group,
-                        call_subagent,
-                        ask_plan_instruction,
-                        raw_prompt,
+                let chat_mode = ui.get_interaction_chat_mode().to_string();
+                let ask_plan = ui.get_interaction_ask_plan_mode() || chat_mode == "plan";
+                let ask_plan_instruction = if ask_plan && !raw_prompt.trim().is_empty() {
+                    Some(append_plan_mode_instruction_with_docs(
+                        &raw_prompt,
+                        &sel_proj.name,
                         &ws,
-                    )
+                        &snap.app_settings.language,
+                        &snap.app_settings.bridge_docs_folder,
+                    ))
                 } else {
-                    rt.send_message(target_slot, raw_prompt, &ws)
+                    None
                 };
+                let send_res = rt.send_group_interaction_message(
+                    is_group,
+                    false,
+                    ask_plan_instruction,
+                    raw_prompt,
+                    &ws,
+                );
                 match send_res {
                     Ok(()) => {
                         drafts.borrow_mut().clear(target_slot, &sid);
                         ui.set_interaction_draft(SharedString::new());
-                        ui.set_interaction_ask_plan_mode(false);
                         ui.set_expanded_editor_open(false);
                     }
                     Err(err) => ui.set_interaction_error_text(SharedString::from(err)),
@@ -10076,8 +10073,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 .borrow_mut()
                 .set(SlotId::Codex, codex_sid, prefill.clone());
             if let Some(ui) = ui_weak.upgrade() {
-                ui.set_interaction_call_subagent_mode(false);
-                ui.set_interaction_ask_plan_mode(true);
+                ui.set_interaction_chat_mode(SharedString::from("adjust_plan"));
+                ui.set_interaction_ask_plan_mode(false);
                 ui.set_interaction_draft(SharedString::from(prefill));
                 sync_window_projection(&ui, &st.borrow(), &snap, &pk, &md, &dbp);
             }
@@ -21712,13 +21709,15 @@ VERDICT: PASS",
 
     #[test]
     fn part3_plan_mode_defaults_off_and_mutex_with_call_subagent() {
-        // 1. Verify Windows Slint and iOS SwiftUI start with Plan mode OFF (`false`) and Call Subagent OFF (`false`)
+        // 1. Verify Windows Slint and iOS SwiftUI default to `"exchange"` mode and completely remove call-subagent (V3.1 Decision 2.1)
         let app_slint = include_str!("../ui/app.slint");
         let inter_slint = include_str!("../ui/pages/interaction.slint");
         assert!(app_slint.contains("in-out property <bool> interaction-ask-plan-mode: false;"));
-        assert!(app_slint.contains("in-out property <bool> interaction-call-subagent-mode: false;"));
+        assert!(app_slint.contains("in-out property <string> interaction-chat-mode: \"exchange\";"));
+        assert!(!app_slint.contains("interaction-call-subagent-mode"));
         assert!(inter_slint.contains("in-out property <bool> ask-plan-mode: false;"));
-        assert!(inter_slint.contains("in-out property <bool> call-subagent-mode: false;"));
+        assert!(inter_slint.contains("in-out property <string> chat-mode: \"exchange\";"));
+        assert!(!inter_slint.contains("call-subagent-mode"));
 
         let ios_store = include_str!("../../v2-mobile-ios/BridgeMobile/Core/MobileSyncStore.swift");
         assert!(
@@ -21726,8 +21725,12 @@ VERDICT: PASS",
             "iPhone askCodexForPlan MUST default to false on fresh app launch"
         );
         assert!(
-            ios_store.contains("@Published var callSubagentMode: Bool = false"),
-            "iPhone callSubagentMode MUST default to false"
+            ios_store.contains("@Published var chatMode: String = \"exchange\""),
+            "iPhone chatMode MUST default to \"exchange\" (V3.1 Decision 2.1)"
+        );
+        assert!(
+            !ios_store.contains("callSubagentMode"),
+            "iPhone callSubagentMode MUST be removed under V3.1 Decision 2.1"
         );
 
         // 2. Verify runtime default send (neither Plan nor Call Subagent enabled) sends raw prompt without wrapping

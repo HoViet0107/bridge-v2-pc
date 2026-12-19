@@ -147,7 +147,7 @@ export component InteractionPage inherits Rectangle {
     in property <int> focus-plan-seq: 0;
     in-out property <bool> metadata-collapsed: false;
     in-out property <bool> ask-plan-mode: false;
-    in-out property <bool> call-subagent-mode: false;
+    in-out property <string> chat-mode: "exchange";
     in-out property <string> draft-text: "";
 
     // Scroll-anchor preservation & Jump-to-Latest state (DEF-04) — preserved intact!
@@ -983,8 +983,8 @@ export component InteractionPage inherits Rectangle {
                     Text {
                         text: root.is-group-chat
                             ? (I18n.vi
-                                ? "Kênh Chung hiển thị toàn bộ phản hồi của 6 Agent (Codex, Hydrogen, Neon, Carbon, Flexible, Agent 6) theo đúng thứ tự thời gian ai nói trước hiện trước. Khi bạn nhắn tin tại đây, tin nhắn sẽ gửi trực tiếp tới Codex (hỗ trợ bật Yêu cầu Codex lập Kế hoạch hoặc Gọi agent con)."
-                                : "Group Chat displays every response across all 6 Agents (Codex, Hydrogen, Neon, Carbon, Flexible, Agent 6) in strict chronological order. Messages typed here send directly to Codex (with Plan Mode or Subagent Call support).")
+                                ? "Kênh Chung hiển thị toàn bộ phản hồi của 6 Agent (Codex, Hydrogen, Neon, Carbon, Flexible, Agent 6) theo đúng thứ tự thời gian ai nói trước hiện trước. Khi bạn nhắn tin tại đây, tin nhắn sẽ gửi trực tiếp tới Codex với 4 chế độ rõ ràng (Trao đổi, Khảo sát, Lập kế hoạch, Điều chỉnh kế hoạch)."
+                                : "Group Chat displays every response across all 6 Agents (Codex, Hydrogen, Neon, Carbon, Flexible, Agent 6) in strict chronological order. Messages typed here send directly to Codex with 4 explicit modes (Exchange, Survey, Plan, Adjust Plan).")
                             : root.target-connected
                                 ? (I18n.vi
                                     ? "Nhập tin nhắn bên dưới để trao đổi trực tiếp trên phiên đã gắn kết. Toàn bộ lịch sử được lưu bền vững theo từng phiên và cô lập riêng cho mỗi Slot đặc vụ."
@@ -1942,119 +1942,218 @@ export component InteractionPage inherits Rectangle {
             padding-bottom: 11px;
             spacing: 6px;
 
-            // Batch B §3.1 + Stage 3.5: `"✦ Ask Codex for Plan"` assisted prompt toggle (shown when `Slot 1 · Codex` or `Group Chat` is active)
-            if root.is-codex-recipient: HorizontalLayout {
-                spacing: 8px;
-                alignment: space-between;
+            // V3.1 Decision 2.1: 4 explicit chat modes ONLY on Kênh chung — Codex (`root.is-codex-recipient`).
+            // Zero auto mode-switch, zero call-subagent toggle.
+            if root.is-codex-recipient: VerticalLayout {
+                spacing: 5px;
 
                 HorizontalLayout {
-                    spacing: 8px;
-                    horizontal-stretch: 1;
-                    min-width: 0px;
+                    spacing: 6px;
+                    alignment: start;
 
+                    // 1. Trao đổi (default)
                     Rectangle {
                         height: 25px;
                         border-radius: 12.5px;
                         border-width: 1px;
-                        border-color: root.ask-plan-mode ? Theme.accent-blue : Theme.border-strong;
-                        background: root.ask-plan-mode
-                            ? (plan-tog-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue)
-                            : (plan-tog-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle);
+                        border-color: root.chat-mode == "exchange" ? Theme.accent-blue : Theme.border-strong;
+                        background: root.chat-mode == "exchange"
+                            ? (mode-ex-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue)
+                            : (mode-ex-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle);
 
                         HorizontalLayout {
                             padding-left: 10px;
                             padding-right: 10px;
-                            spacing: 5px;
-                            VectorIcon {
-                                kind: "sparkles";
-                                icon-size: 12px;
-                                stroke-color: root.ask-plan-mode ? #ffffff : Theme.accent-blue;
-                                y: (parent.height - self.height) / 2;
-                            }
                             Text {
-                                text: root.ask-plan-mode
-                                    ? (I18n.vi ? "Yêu cầu Codex lập Kế hoạch: BẬT" : "Ask Codex for Plan: ON")
-                                    : (I18n.vi ? "Yêu cầu Codex lập Kế hoạch" : "Ask Codex for Plan");
+                                text: I18n.vi ? "Trao đổi" : "Exchange";
                                 font-size: 11px;
                                 font-weight: 700;
-                                color: root.ask-plan-mode ? #ffffff : Theme.text-primary;
+                                color: root.chat-mode == "exchange" ? #ffffff : Theme.text-primary;
                                 vertical-alignment: center;
                             }
                         }
-                        plan-tog-ta := TouchArea {
+                        mode-ex-ta := TouchArea {
                             mouse-cursor: pointer;
                             clicked => {
-                                root.ask-plan-mode = !root.ask-plan-mode;
-                                if (root.ask-plan-mode) {
-                                    root.call-subagent-mode = false;
-                                }
+                                root.chat-mode = "exchange";
+                                root.ask-plan-mode = false;
                             }
                         }
                     }
 
-                    if root.is-group-chat: Rectangle {
+                    // 2. Khảo sát
+                    Rectangle {
                         height: 25px;
                         border-radius: 12.5px;
                         border-width: 1px;
-                        border-color: root.call-subagent-mode ? Theme.accent-blue : Theme.border-strong;
-                        background: root.call-subagent-mode
-                            ? (subagent-tog-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue)
-                            : (subagent-tog-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle);
+                        border-color: root.chat-mode == "survey" ? Theme.accent-blue : Theme.border-strong;
+                        background: root.chat-mode == "survey"
+                            ? (mode-sv-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue)
+                            : (mode-sv-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle);
 
                         HorizontalLayout {
                             padding-left: 10px;
                             padding-right: 10px;
-                            spacing: 5px;
-                            VectorIcon {
-                                kind: "zap";
-                                icon-size: 12px;
-                                stroke-color: root.call-subagent-mode ? #ffffff : Theme.status-amber;
-                                y: (parent.height - self.height) / 2;
-                            }
                             Text {
-                                text: root.call-subagent-mode
-                                    ? (I18n.vi ? "Gọi agent con: BẬT" : "Call Subagent: ON")
-                                    : (I18n.vi ? "Gọi agent con" : "Call Subagent");
+                                text: I18n.vi ? "Khảo sát" : "Survey";
                                 font-size: 11px;
                                 font-weight: 700;
-                                color: root.call-subagent-mode ? #ffffff : Theme.text-primary;
+                                color: root.chat-mode == "survey" ? #ffffff : Theme.text-primary;
                                 vertical-alignment: center;
                             }
                         }
-                        subagent-tog-ta := TouchArea {
+                        mode-sv-ta := TouchArea {
                             mouse-cursor: pointer;
                             clicked => {
-                                root.call-subagent-mode = !root.call-subagent-mode;
-                                if (root.call-subagent-mode) {
-                                    root.ask-plan-mode = false;
-                                }
+                                root.chat-mode = "survey";
+                                root.ask-plan-mode = false;
                             }
                         }
                     }
+
+                    // 3. Lập kế hoạch
+                    Rectangle {
+                        height: 25px;
+                        border-radius: 12.5px;
+                        border-width: 1px;
+                        border-color: root.chat-mode == "plan" ? Theme.accent-blue : Theme.border-strong;
+                        background: root.chat-mode == "plan"
+                            ? (mode-pl-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue)
+                            : (mode-pl-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle);
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 4px;
+                            VectorIcon {
+                                kind: "sparkles";
+                                icon-size: 12px;
+                                stroke-color: root.chat-mode == "plan" ? #ffffff : Theme.accent-blue;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Text {
+                                text: I18n.vi ? "Lập kế hoạch" : "Plan";
+                                font-size: 11px;
+                                font-weight: 700;
+                                color: root.chat-mode == "plan" ? #ffffff : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        mode-pl-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.chat-mode = "plan";
+                                root.ask-plan-mode = true;
+                            }
+                        }
+                    }
+
+                    // 4. Điều chỉnh kế hoạch
+                    Rectangle {
+                        height: 25px;
+                        border-radius: 12.5px;
+                        border-width: 1px;
+                        border-color: root.chat-mode == "adjust_plan" ? Theme.accent-blue : Theme.border-strong;
+                        background: root.chat-mode == "adjust_plan"
+                            ? (mode-adj-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue)
+                            : (mode-adj-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle);
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: I18n.vi ? "Điều chỉnh kế hoạch" : "Adjust Plan";
+                                font-size: 11px;
+                                font-weight: 700;
+                                color: root.chat-mode == "adjust_plan" ? #ffffff : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        mode-adj-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.chat-mode = "adjust_plan";
+                                root.ask-plan-mode = false;
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.chat-mode == "plan"
+                        ? (I18n.vi
+                            ? ("Codex sẽ phân tích '" + root.selected-project-name + "' & trả về Thẻ Kế hoạch Quy trình đa đặc vụ.")
+                            : ("Codex will analyze '" + root.selected-project-name + "' & return an interactive Workflow Plan Card."))
+                        : root.chat-mode == "survey"
+                        ? (I18n.vi
+                            ? "Chế độ Khảo sát: chỉ đọc và phân tích, không tự tạo workflow."
+                            : "Survey mode: read-only analysis, no workflow auto-creation.")
+                        : root.chat-mode == "adjust_plan"
+                        ? (I18n.vi
+                            ? "Chế độ Điều chỉnh kế hoạch: đề xuất thay đổi cho kế hoạch hiện có (không tự chạy)."
+                            : "Adjust Plan mode: propose changes to an existing plan (no auto-execution).")
+                        : (I18n.vi
+                            ? "Chế độ Trao đổi (mặc định): trò chuyện thường, không tự đổi chế độ hay tạo workflow."
+                            : "Exchange mode (default): plain chat, no auto mode-switch or workflow creation.");
+                    font-size: 11px;
+                    color: root.chat-mode == "plan" ? Theme.accent-blue : Theme.text-muted;
+                    overflow: elide;
+                }
+            }
+
+            if !root.is-codex-recipient: Rectangle {
+                height: 44px;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                background: Theme.bg-subtle;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 10px;
+                    spacing: 10px;
+                    alignment: space-between;
 
                     Text {
                         horizontal-stretch: 1;
                         min-width: 0px;
-                        text: root.call-subagent-mode && root.is-group-chat
-                            ? (I18n.vi
-                                ? "Codex sẽ chuyển yêu cầu thành 1 lượt gọi tới đúng 1 Agent con được chỉ định (ngoài quy trình)."
-                                : "Codex will route this instruction as 1 ad-hoc turn to one validated subagent outside workflows.")
-                            : root.ask-plan-mode
-                            ? (I18n.vi
-                                ? ("Codex sẽ phân tích '" + root.selected-project-name + "' & trả về Thẻ Kế hoạch Quy trình đa đặc vụ.")
-                                : ("Codex will analyze '" + root.selected-project-name + "' & return an interactive Workflow Plan Card."))
-                            : (I18n.vi
-                                ? "Bật Lập kế hoạch hoặc Gọi agent con"
-                                : "Toggle Plan or Subagent");
-                        font-size: 11px;
-                        color: (root.ask-plan-mode || (root.call-subagent-mode && root.is-group-chat)) ? Theme.accent-blue : Theme.text-muted;
+                        text: I18n.vi
+                            ? "Lịch sử chỉ đọc — chỉ Kênh chung — Codex được phép nhập liệu"
+                            : "Read-only history — send messages in General — Codex channel only";
+                        font-size: 12px;
+                        color: Theme.text-muted;
                         vertical-alignment: center;
                         overflow: elide;
+                    }
+
+                    Rectangle {
+                        height: 28px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.accent-blue-border;
+                        background: back-grp-ta.has-hover ? #dbeafe : Theme.accent-blue-soft;
+                        y: (parent.height - self.height) / 2;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: I18n.vi ? "Về Kênh chung" : "Go to General";
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                color: Theme.accent-blue;
+                                vertical-alignment: center;
+                            }
+                        }
+                        back-grp-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.select-target-slot-option(0, "group"); }
+                        }
                     }
                 }
             }
 
-            HorizontalLayout {
+            if root.is-codex-recipient: HorizontalLayout {
                 spacing: 9px;
                 alignment: stretch;
 
