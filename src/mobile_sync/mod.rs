@@ -405,6 +405,7 @@ struct HubState {
     seen_translation_errors: HashMap<String, String>,
     domain_revisions: std::collections::BTreeMap<String, u64>,
     commit_locks: crate::orchestration::v31_hardening::WorkspaceLockTable,
+    sync_hub: crate::orchestration::v31_hardening::SyncHubState,
 }
 
 struct ActiveDaemonInstance {
@@ -524,8 +525,14 @@ impl MobileSyncController {
                 idempotency_map: HashMap::with_capacity(IDEMPOTENCY_CACHE_CAPACITY),
                 known_plan_proposals: initial_plans,
                 seen_translation_errors: initial_snap.translation_errors.clone(),
-                domain_revisions: initial_revs,
+                domain_revisions: initial_revs.clone(),
                 commit_locks: crate::orchestration::v31_hardening::WorkspaceLockTable::default(),
+                sync_hub: crate::orchestration::v31_hardening::SyncHubState {
+                    server_seq: 1,
+                    domain_revisions: initial_revs,
+                    command_journal: HashMap::new(),
+                    device_views: HashMap::new(),
+                },
             }),
             condvar: Condvar::new(),
             daemon: Mutex::new(None),
@@ -1538,10 +1545,34 @@ impl MobileSyncController {
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let payload = parsed.get("payload").cloned().unwrap_or_else(|| json!({}));
+            let mut payload = parsed.get("payload").cloned().unwrap_or_else(|| json!({}));
+            if let Some(obj) = payload.as_object_mut() {
+                if !obj.contains_key("expected_revision") {
+                    if let Some(er) = parsed.get("expected_revision") {
+                        obj.insert("expected_revision".to_string(), er.clone());
+                    }
+                }
+                if !obj.contains_key("domain") {
+                    if let Some(dm) = parsed.get("domain") {
+                        obj.insert("domain".to_string(), dm.clone());
+                    }
+                }
+            }
 
             let outcome = self.execute_mobile_command(&device_id, &client_action_id, &action, &payload);
-            let _ = write_http_json(&mut stream, 200, "OK", &outcome);
+            let is_conflict = !outcome.ok
+                && outcome
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("error_code").or_else(|| d.get("code")))
+                    .and_then(Value::as_str)
+                    == Some("REVISION_CONFLICT");
+            let (status_code, status_text) = if is_conflict {
+                (409, "Conflict")
+            } else {
+                (200, "OK")
+            };
+            let _ = write_http_json(&mut stream, status_code, status_text, &outcome);
             return;
         }
 
@@ -1947,7 +1978,19 @@ impl MobileSyncController {
                                 .unwrap_or("")
                                 .trim()
                                 .to_string();
-                            let payload = val.get("payload").cloned().unwrap_or_else(|| json!({}));
+                            let mut payload = val.get("payload").cloned().unwrap_or_else(|| json!({}));
+                            if let Some(obj) = payload.as_object_mut() {
+                                if !obj.contains_key("expected_revision") {
+                                    if let Some(er) = val.get("expected_revision") {
+                                        obj.insert("expected_revision".to_string(), er.clone());
+                                    }
+                                }
+                                if !obj.contains_key("domain") {
+                                    if let Some(dm) = val.get("domain") {
+                                        obj.insert("domain".to_string(), dm.clone());
+                                    }
+                                }
+                            }
                             let outcome = self.execute_mobile_command(
                                 &device_id,
                                 &client_action_id,
@@ -2119,7 +2162,7 @@ impl MobileSyncController {
             }
         }
 
-        // P0-08: Optimistic concurrency check (`expected_revision` + `domain`)
+        // P0-08: Optimistic concurrency check (`expected_revision` + `domain`) through `SyncHubState`
         let v31_domain = payload
             .get("domain")
             .and_then(Value::as_str)
@@ -2129,6 +2172,8 @@ impl MobileSyncController {
                 | "approve_commit_candidate"
                 | "execute_luna_commit"
                 | "reconcile_commit"
+                | "v31_prepare_commit_candidate"
+                | "v31_select_candidate_hunks"
                 | "v31_create_commit_candidate"
                 | "v31_approve_commit_candidate"
                 | "v31_execute_luna_commit"
@@ -2148,10 +2193,18 @@ impl MobileSyncController {
             });
         if let Some(exp_rev) = payload.get("expected_revision").and_then(Value::as_u64) {
             let cur_rev = self.store.v31_get_domain_revision(v31_domain).unwrap_or(1);
-            if exp_rev != cur_rev {
+            let check_res = {
+                let mut h = self.hub.lock().unwrap();
+                h.sync_hub
+                    .domain_revisions
+                    .insert(v31_domain.to_string(), cur_rev);
+                h.sync_hub
+                    .check_or_replay_command(client_action_id, v31_domain, Some(exp_rev))
+            };
+            if let Err(conflict) = check_res {
                 let conflict_msg = format!(
                     "REVISION_CONFLICT: domain '{}' expected v{}, PC is at v{}. Reload before retrying.",
-                    v31_domain, exp_rev, cur_rev
+                    v31_domain, exp_rev, conflict.domain_revision
                 );
                 let fresh_snap = self.runtime.snapshot();
                 let mut h = self.hub.lock().unwrap();
@@ -2180,9 +2233,10 @@ impl MobileSyncController {
                     error: Some(conflict_msg),
                     data: Some(json!({
                         "code": "REVISION_CONFLICT",
+                        "error_code": "REVISION_CONFLICT",
                         "domain": v31_domain,
                         "expected_revision": exp_rev,
-                        "current_revision": cur_rev
+                        "current_revision": conflict.domain_revision
                     })),
                     state: Some(dto),
                 };
@@ -2198,6 +2252,7 @@ impl MobileSyncController {
                 | "v31_recheck_step"
                 | "v31_analyze_rca"
                 | "v31_reconcile_commit"
+                | "v31_set_device_view"
                 | "test_mobile_push"
         );
         let include_inline_state = !is_readonly_action && action != "revoke_self_device";
@@ -2294,9 +2349,19 @@ impl MobileSyncController {
             } else {
                 // Only bump domain revision for real mutating commands (never read-only queries!)
                 if res.is_ok() && !is_readonly_action {
-                    if let Ok((_, bumped_rev)) = self.store.v31_bump_domain_revision(v31_domain) {
+                    if let Ok((bumped_seq, bumped_rev)) = self.store.v31_bump_domain_revision(v31_domain) {
                         h.domain_revisions
                             .insert(v31_domain.to_string(), bumped_rev);
+                        h.sync_hub.bump_domain(v31_domain);
+                        h.sync_hub
+                            .domain_revisions
+                            .insert(v31_domain.to_string(), bumped_rev);
+                        let _ = h.sync_hub.apply_event_to_device(
+                            device_id,
+                            bumped_seq,
+                            v31_domain,
+                            bumped_rev,
+                        );
                     }
                 }
                 (h.seq_id, None, stale_data)
@@ -2342,6 +2407,17 @@ impl MobileSyncController {
         if outcome.ok && !is_readonly_action && !client_action_id.is_empty() {
             let mut h = self.hub.lock().unwrap();
             let cur_rev = *h.domain_revisions.get(v31_domain).unwrap_or(&1);
+            h.sync_hub.record_command_result(
+                crate::orchestration::v31_hardening::SyncCommandResult {
+                    ok: outcome.ok,
+                    command_id: client_action_id.to_string(),
+                    status: "completed".to_string(),
+                    error: None,
+                    deduplicated: false,
+                    server_seq: cur_seq,
+                    domain_revision: cur_rev,
+                },
+            );
             if let Ok(resp_json) = serde_json::to_string(&outcome) {
                 let _ = self.store.v31_record_sync_command(
                     client_action_id,
@@ -2519,39 +2595,44 @@ impl MobileSyncController {
                 }
                 let is_group = target_raw.eq_ignore_ascii_case("group") || target_raw.is_empty();
                 // V3.1 Decision 2.1: ONLY `Kênh chung — Codex` (`group`) allows input; agent channels are read-only history!
-                if !is_group && slot != SlotId::Codex {
-                    return Err(format!(
-                        "READ_ONLY_CHANNEL: Kênh '{}' chỉ cho phép xem lịch sử. Mọi yêu cầu mới hãy gửi tại Kênh chung — Codex.",
-                        slot.display_name()
-                    ));
-                }
-                if is_group || slot == SlotId::Codex {
-                    let ask_plan_instruction = if ask_plan {
-                        Some(append_plan_mode_instruction_with_docs(
-                            raw_text,
-                            &proj_name,
-                            &ws,
-                            &snap.app_settings.language,
-                            &snap.app_settings.bridge_docs_folder,
-                        ))
-                    } else {
-                        None
-                    };
-                    rt.send_group_interaction_message(
-                        is_group,
-                        false,
-                        ask_plan_instruction,
-                        raw_text.to_string(),
+                let channel_for_v31 = if is_group || slot == SlotId::Codex {
+                    "general"
+                } else {
+                    slot.id_str()
+                };
+                let mode_raw = payload
+                    .get("chat_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or(if ask_plan { "plan" } else { "exchange" });
+                let plan_wrapped = if mode_raw.eq_ignore_ascii_case("plan") || ask_plan {
+                    Some(append_plan_mode_instruction_with_docs(
+                        raw_text,
+                        &proj_name,
                         &ws,
-                    )?;
-                }
+                        &snap.app_settings.language,
+                        &snap.app_settings.bridge_docs_folder,
+                    ))
+                } else {
+                    None
+                };
+                let suggestion = rt.v31_send_general_chat(
+                    channel_for_v31,
+                    mode_raw,
+                    raw_text.to_string(),
+                    plan_wrapped,
+                    &ws,
+                )?;
                 Ok((
                     if vi {
                         format!("Đã gửi tin nhắn tới {}.", slot.display_name())
                     } else {
                         format!("Dispatched message to {}.", slot.display_name())
                     },
-                    Some(json!({"slot_id": slot.id_str()})),
+                    Some(json!({
+                        "slot_id": slot.id_str(),
+                        "chat_mode": mode_raw,
+                        "mode_suggestion": suggestion.map(|m| m.as_str()).unwrap_or("")
+                    })),
                 ))
             }
             "cancel_slot_turn" => {
@@ -2859,14 +2940,57 @@ impl MobileSyncController {
                 Ok((format!("Đã nghiệm thu hoàn tất {}.", tid), None))
             }
             "vcp_local_commit" => {
+                // V3.1: Eliminate legacy direct-commit bypass! Route strictly through Luna-Low candidate -> approve -> execute.
                 let tid = self.resolve_target_task_id(&snap, payload)?;
-                let ctrl_cb = Arc::clone(self);
-                rt.spawn_vcp_local_commit_async(tid, move |res| {
-                    if let Err(e) = res {
-                        ctrl_cb.notify_async_error("VCP Local Commit", e);
+                let cand_id = payload
+                    .get("candidate_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let req_id = payload
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let luna_available = payload
+                    .get("luna_available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if !cand_id.is_empty() && !req_id.is_empty() {
+                    let res = rt.v31_execute_luna_commit(
+                        cand_id,
+                        req_id,
+                        luna_available,
+                        false,
+                        device_id,
+                    )?;
+                    if !res.ok {
+                        return Err(format!(
+                            "{}: {}",
+                            res.error_code.unwrap_or_else(|| "COMMIT_BLOCKED".into()),
+                            res.message
+                        ));
                     }
-                })?;
-                Ok(("Đang kiểm tra SHA-256 & tạo VCP Local Commit...".into(), None))
+                    Ok((
+                        format!("Luna – Low đã commit {}: {}", tid, res.commit_hash),
+                        Some(serde_json::to_value(&res).unwrap_or_else(|_| json!({}))),
+                    ))
+                } else {
+                    let msg_ov = payload.get("commit_message").and_then(Value::as_str);
+                    let entry = rt.v31_prepare_luna_commit_candidate(
+                        &tid,
+                        msg_ov,
+                        luna_available,
+                        device_id,
+                    )?;
+                    Ok((
+                        format!(
+                            "Đã tạo CommitCandidate {} (gpt-6-luna · low) — vui lòng xem diff & duyệt trước khi commit.",
+                            entry.candidate.candidate_id
+                        ),
+                        Some(serde_json::to_value(&entry).unwrap_or_else(|_| json!({}))),
+                    ))
+                }
             }
             "requeue_interrupted" => {
                 let tid = self.resolve_target_task_id(&snap, payload)?;
@@ -3497,7 +3621,7 @@ impl MobileSyncController {
                     Some(json!({"revoked_count": count})),
                 ))
             }
-            // V3.1 Phase 2: 9-dim GrantRecord with real-clock TTL, immediate revoke, read-only Flowcard tools
+            // V3.1 Phase 2+ RC2: Unified through `RuntimeManager::v31_*` (shared state cache + SQLite v10)
             "v31_grant_decision" => {
                 let decision = payload
                     .get("decision")
@@ -3517,28 +3641,10 @@ impl MobileSyncController {
                 } else {
                     crate::orchestration::v31_hardening::GrantKind::OrchestratorTempRescue
                 };
-                if wf_id.is_empty() || step_id.is_empty() {
-                    return Err("Thiếu workflow_id hoặc step_id.".into());
-                }
-                if decision.eq_ignore_ascii_case("deny") {
-                    return Ok((
-                        format!("Đã từ chối cấp quyền cho {} · {}.", wf_id, step_id),
-                        Some(json!({"decision": "denied"})),
-                    ));
-                }
-                if !decision.eq_ignore_ascii_case("approve") {
-                    return Err(format!(
-                        "INVALID_GRANT_DECISION: giá trị decision '{}' không hợp lệ (chỉ chấp nhận 'approve' hoặc 'deny').",
-                        decision
-                    ));
-                }
-                // Decision 2.x: Never allow permanent/always grants (cap TTL at 240 minutes).
                 let ttl_mins = payload
                     .get("ttl_minutes")
                     .and_then(Value::as_i64)
-                    .unwrap_or(30)
-                    .clamp(1, 240);
-                let now_ms = Utc::now().timestamp_millis();
+                    .unwrap_or(30);
                 let ops: Vec<String> = payload
                     .get("allowed_operations")
                     .and_then(Value::as_array)
@@ -3559,51 +3665,25 @@ impl MobileSyncController {
                             .collect()
                     })
                     .unwrap_or_default();
-                let grant_id = format!("GR-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase());
-                let rec = crate::orchestration::v31_hardening::GrantRecord {
-                    grant_id: grant_id.clone(),
-                    host_id: self.pc_name.clone(),
-                    workspace_root: snap
-                        .registered_projects
-                        .iter()
-                        .find(|p| p.is_selected)
-                        .map(|p| p.workspace_path.clone())
-                        .unwrap_or_default(),
-                    workflow_id: wf_id.to_string(),
-                    stage_id: stage_id.to_string(),
-                    step_id: step_id.to_string(),
-                    recovery_session_id: payload
-                        .get("recovery_session_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    grantee_agent: agent.to_string(),
-                    grant_kind: kind,
-                    file_scope: paths,
-                    allowed_operations: ops,
-                    command_spec: payload
-                        .get("command_spec")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string),
-                    expires_at_ms: now_ms + ttl_mins * 60_000,
-                    status: crate::orchestration::v31_hardening::GrantStatus::Active,
-                    audit_history: vec![crate::orchestration::v31_hardening::GrantAuditEntry {
-                        at_ms: now_ms,
-                        action: "approved".into(),
-                        actor: device_id.to_string(),
-                        note: format!("TTL {} phút (Pha 1/3 — chưa tự chạy hoàn thành).", ttl_mins),
-                    }],
-                };
-                self.store.v31_upsert_grant(&rec)?;
-                Ok((
-                    format!("Đã cấp quyền {} (TTL {} phút) — sẵn sàng thực thi.", grant_id, ttl_mins),
-                    Some(json!({
-                        "grant_id": grant_id,
-                        "status": "ready_to_execute",
-                        "expires_at_ms": rec.expires_at_ms,
-                        "isolated_temp_rescue": rec.is_isolated_temp_rescue()
-                    })),
-                ))
+                let cmd_spec = payload.get("command_spec").and_then(Value::as_str).map(ToString::to_string);
+                let rs_id = payload.get("recovery_session_id").and_then(Value::as_str).unwrap_or("");
+                match rt.v31_decide_grant(
+                    wf_id, stage_id, step_id, agent, kind, decision, ttl_mins, ops, paths, cmd_spec, rs_id, device_id,
+                )? {
+                    Some(rec) => Ok((
+                        format!("Đã cấp quyền {} (TTL {} phút) — sẵn sàng thực thi.", rec.grant_id, ttl_mins.clamp(1, 240)),
+                        Some(json!({
+                            "grant_id": rec.grant_id,
+                            "status": "ready_to_execute",
+                            "expires_at_ms": rec.expires_at_ms,
+                            "isolated_temp_rescue": rec.is_isolated_temp_rescue()
+                        })),
+                    )),
+                    None => Ok((
+                        format!("Đã từ chối cấp quyền cho {} · {}.", wf_id, step_id),
+                        Some(json!({"decision": "denied"})),
+                    )),
+                }
             }
             "v31_revoke_grant" => {
                 let grant_id = payload
@@ -3611,19 +3691,14 @@ impl MobileSyncController {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                let mut rec = self
-                    .store
-                    .v31_get_grant(grant_id)?
-                    .ok_or_else(|| format!("Không tìm thấy quyền '{}'.", grant_id))?;
                 let reason = payload
                     .get("reason")
                     .and_then(Value::as_str)
                     .unwrap_or("Thu hồi tức thì bởi người dùng");
-                rec.revoke(Utc::now().timestamp_millis(), device_id, reason);
-                self.store.v31_upsert_grant(&rec)?;
+                let rec = rt.v31_revoke_grant(grant_id, device_id, reason)?;
                 Ok((
-                    format!("Đã thu hồi quyền {} — dừng an toàn.", grant_id),
-                    Some(json!({"grant_id": grant_id, "status": "revoked"})),
+                    format!("Đã thu hồi quyền {} — dừng an toàn.", rec.grant_id),
+                    Some(json!({"grant_id": rec.grant_id, "status": "revoked"})),
                 ))
             }
             "v31_reconcile_lock" => {
@@ -3631,11 +3706,13 @@ impl MobileSyncController {
                     .get("confirmed_stopped")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if !confirmed {
-                    return Err("STOP_NOT_CONFIRMED: Phải xác nhận phiên cũ đã dừng hẳn trước khi nhả khóa treo.".into());
-                }
+                let ws_root = payload
+                    .get("workspace_root")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&ws);
+                rt.v31_reconcile_interrupted_lock(ws_root, confirmed)?;
                 Ok((
-                    "Đã xác nhận phiên cũ dừng hẳn và cho phép đối soát khóa workspace.".into(),
+                    "Đã xác nhận phiên cũ dừng hẳn và nhả khóa workspace treo.".into(),
                     Some(json!({"reconciled": true})),
                 ))
             }
@@ -3643,54 +3720,38 @@ impl MobileSyncController {
                 let wf_id = payload.get("workflow_id").and_then(Value::as_str).unwrap_or("");
                 let step_id = payload.get("step_id").and_then(Value::as_str).unwrap_or("");
                 let question = payload.get("question").and_then(Value::as_str).unwrap_or("");
-                let defects = self.store.v31_list_open_defects(wf_id, step_id)?;
-                let evs = self.store.v31_list_evidence_for_step(wf_id, step_id)?;
-                let answer = format!(
-                    "[Chỉ đọc — không thay đổi workflow] Ngữ cảnh {} · Bước {}: {} bằng chứng trong sổ cái, {} lỗi đang mở. Câu hỏi: '{}'",
-                    wf_id,
-                    step_id,
-                    evs.len(),
-                    defects.len(),
-                    question.trim()
-                );
+                let ans = rt.v31_ask_codex_flowcard(wf_id, step_id, question)?;
                 Ok((
-                    answer.clone(),
-                    Some(json!({"read_only": true, "answer": answer, "evidence_count": evs.len(), "open_defects": defects.len()})),
+                    ans.text.clone(),
+                    Some(json!({"read_only": true, "answer": ans.text, "verdict": ans.verdict})),
                 ))
             }
             "v31_recheck_step" => {
                 let wf_id = payload.get("workflow_id").and_then(Value::as_str).unwrap_or("");
                 let step_id = payload.get("step_id").and_then(Value::as_str).unwrap_or("");
-                let defects = self.store.v31_list_open_defects(wf_id, step_id)?;
-                let evs = self.store.v31_list_evidence_for_step(wf_id, step_id)?;
-                let verdict = if !defects.is_empty() {
-                    "defect_persists"
-                } else if evs.is_empty() {
-                    "missing_evidence"
-                } else {
-                    "still_valid"
-                };
+                let live_digests: std::collections::BTreeMap<String, String> = payload
+                    .get("live_digests")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let new_defects: Vec<crate::orchestration::v31_hardening::OpenDefectRecord> = payload
+                    .get("new_defects")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let ans = rt.v31_recheck_flowcard(wf_id, step_id, &live_digests, &new_defects)?;
                 Ok((
-                    format!("Kết quả kiểm tra lại ({}): {}", step_id, verdict),
-                    Some(json!({"verdict": verdict, "open_defects": defects, "evidence_count": evs.len(), "read_only": true})),
+                    ans.text.clone(),
+                    Some(json!({"verdict": ans.verdict, "answer": ans.text, "read_only": true})),
                 ))
             }
             "v31_analyze_rca" => {
                 let wf_id = payload.get("workflow_id").and_then(Value::as_str).unwrap_or("");
                 let step_id = payload.get("step_id").and_then(Value::as_str).unwrap_or("");
-                let defects = self.store.v31_list_open_defects(wf_id, step_id)?;
-                let root_cause = if !defects.is_empty() {
-                    defects
-                        .iter()
-                        .map(|d| format!("{}: {}", d.defect_code, d.message))
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                } else {
-                    "Chưa có lỗi ghi nhận trong sổ lỗi bền vững; kiểm tra lại lịch sử lượt thực thi hoặc nhật ký Auto Mode.".to_string()
-                };
+                let ans = rt.v31_analyze_flowcard_rca(wf_id, step_id)?;
                 Ok((
-                    root_cause.clone(),
-                    Some(json!({"read_only": true, "root_cause": root_cause, "open_defects": defects})),
+                    ans.text.clone(),
+                    Some(json!({"read_only": true, "root_cause": ans.text, "verdict": ans.verdict})),
                 ))
             }
             // V3.1 Phase 3: Deterministic 3-step remote commit via Codex Luna - Low (NO fallback!)
@@ -3945,6 +4006,131 @@ impl MobileSyncController {
                 Ok((
                     res.message.clone(),
                     Some(serde_json::to_value(&res).unwrap_or_else(|_| json!({}))),
+                ))
+            }
+            "v31_set_device_view" => {
+                let wf_id = payload
+                    .get("viewed_workflow_id")
+                    .or_else(|| payload.get("task_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut h = self.hub.lock().unwrap();
+                h.sync_hub.set_device_view(device_id, wf_id);
+                Ok((
+                    format!("Đã lưu góc nhìn cục bộ thiết bị ({}).", wf_id),
+                    Some(json!({"viewed_workflow_id": wf_id, "local_only": true})),
+                ))
+            }
+            "v31_prepare_commit_candidate" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let msg_ov = payload.get("commit_message").and_then(Value::as_str);
+                let luna_available = payload
+                    .get("luna_available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let entry = rt.v31_prepare_luna_commit_candidate(
+                    &tid,
+                    msg_ov,
+                    luna_available,
+                    device_id,
+                )?;
+                Ok((
+                    format!("Đã tạo CommitCandidate {} (gpt-6-luna · low).", entry.candidate.candidate_id),
+                    Some(serde_json::to_value(&entry).unwrap_or_else(|_| json!({}))),
+                ))
+            }
+            "v31_select_candidate_hunks" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let hunk_ids: Vec<String> = payload
+                    .get("selected_hunk_ids")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let luna_available = payload
+                    .get("luna_available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let entry = rt.v31_select_candidate_hunks(
+                    &tid,
+                    &hunk_ids,
+                    luna_available,
+                    device_id,
+                )?;
+                Ok((
+                    format!("Đã cập nhật hunk cho candidate {}.", entry.candidate.candidate_id),
+                    Some(serde_json::to_value(&entry).unwrap_or_else(|_| json!({}))),
+                ))
+            }
+            "v31_start_orchestrator_recovery" => {
+                let wf_id = payload.get("workflow_id").and_then(Value::as_str).unwrap_or("");
+                let stage_id = payload.get("stage_id").and_then(Value::as_str).unwrap_or("");
+                let step_id = payload.get("step_id").and_then(Value::as_str).unwrap_or("");
+                let orch = payload
+                    .get("orchestrator_agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Carbon Orchestrator");
+                let op = payload
+                    .get("required_op")
+                    .and_then(Value::as_str)
+                    .unwrap_or("gui_control");
+                let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("Phục hồi nội Flowcard");
+                let scope: Vec<String> = payload
+                    .get("file_scope")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                    .unwrap_or_default();
+                let cmd_spec = payload.get("command_spec").and_then(Value::as_str);
+                let rs = rt.v31_start_orchestrator_recovery(
+                    wf_id, stage_id, step_id, orch, op, &scope, cmd_spec, reason,
+                )?;
+                Ok((
+                    format!("Đã khởi động phiên phục hồi {} ({}).", rs.recovery_session_id, rs.orchestrator_agent),
+                    Some(serde_json::to_value(&rs).unwrap_or_else(|_| json!({}))),
+                ))
+            }
+            "v31_complete_orchestrator_recovery" => {
+                let rs_id = payload
+                    .get("recovery_session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let summary = payload.get("summary").and_then(Value::as_str).unwrap_or("");
+                let verifier = payload.get("verifier_agent").and_then(Value::as_str).unwrap_or("");
+                let digests: std::collections::BTreeMap<String, String> = payload
+                    .get("source_digests")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let ev = rt.v31_complete_orchestrator_recovery(rs_id, summary, digests, verifier)?;
+                Ok((
+                    format!("Đã hoàn tất phục hồi & ghi bằng chứng {}.", ev.evidence_id),
+                    Some(serde_json::to_value(&ev).unwrap_or_else(|_| json!({}))),
+                ))
+            }
+            "v31_adjust_plan_post_acceptance" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let mode = payload
+                    .get("chat_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("exchange");
+                let ch = payload
+                    .get("channel")
+                    .and_then(Value::as_str)
+                    .unwrap_or("general");
+                let summary = payload.get("summary").and_then(Value::as_str).unwrap_or("");
+                let paths: Vec<String> = payload
+                    .get("affected_paths")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                    .unwrap_or_default();
+                let pv = rt.v31_adjust_plan_post_acceptance(ch, mode, &tid, summary, paths, device_id)?;
+                Ok((
+                    format!("Đã điều chỉnh kế hoạch {} lên v{} (giữ lịch sử nghiệm thu cũ).", tid, pv.version),
+                    Some(serde_json::to_value(&pv).unwrap_or_else(|_| json!({}))),
                 ))
             }
             "v31_reconcile_commit" => {

@@ -4,6 +4,8 @@ mod adapters;
 mod governance;
 mod markdown;
 mod mobile_sync;
+#[cfg(test)]
+mod e2e_v31_tests;
 mod orchestration;
 mod runtime;
 mod state;
@@ -4758,6 +4760,198 @@ fn localize_operation_outcome_display(
     )
 }
 
+fn sync_v31_projection(ui: &MainWindow, snap: &RuntimeSnapshot) {
+    let sug = snap
+        .v31
+        .last_mode_suggestion
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default();
+    ui.set_interaction_mode_suggestion(SharedString::from(sug));
+
+    let active_tid = snap.orchestration.control.active_task_id.as_str();
+    let task_opt = snap
+        .orchestration
+        .tasks
+        .iter()
+        .find(|t| t.task_id == active_tid);
+    if let Some(t) = task_opt {
+        let (lbl, tone) = snap.v31.status_badge(&t.task_id, t.state);
+        ui.set_v31_business_status_label(SharedString::from(lbl));
+        ui.set_v31_business_status_tone(SharedString::from(tone));
+    } else {
+        ui.set_v31_business_status_label(SharedString::from("Chưa chạy"));
+        ui.set_v31_business_status_tone(SharedString::from("gray"));
+    }
+    ui.set_v31_code_preservation_label(SharedString::from(if active_tid.is_empty() {
+        "Chưa commit"
+    } else {
+        snap.v31.code_preservation_label(active_tid)
+    }));
+    ui.set_v31_plan_version(if active_tid.is_empty() {
+        1
+    } else {
+        snap.v31.current_plan_version(active_tid) as i32
+    });
+    ui.set_v31_acceptance_count(if active_tid.is_empty() {
+        0
+    } else {
+        snap.v31
+            .acceptance_history
+            .get(active_tid)
+            .map(|v| v.len())
+            .unwrap_or(0) as i32
+    });
+    ui.set_v31_flowcard_answer(SharedString::from(
+        snap.v31
+            .last_flowcard_answer
+            .as_ref()
+            .filter(|a| active_tid.is_empty() || a.workflow_id == active_tid)
+            .map(|a| a.text.as_str())
+            .unwrap_or(""),
+    ));
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let grants: Vec<V31GrantUiItem> = snap
+        .v31
+        .grants
+        .iter()
+        .filter(|g| active_tid.is_empty() || g.workflow_id == active_tid)
+        .take(12)
+        .map(|g| {
+            let (st, lbl, tone) = match g.status {
+                orchestration::v31_hardening::GrantStatus::Revoked => {
+                    ("revoked", "Đã thu hồi", "red")
+                }
+                orchestration::v31_hardening::GrantStatus::Expired => {
+                    ("expired", "Hết hạn", "amber")
+                }
+                orchestration::v31_hardening::GrantStatus::Active if now_ms >= g.expires_at_ms => {
+                    ("expired", "Hết hạn", "amber")
+                }
+                orchestration::v31_hardening::GrantStatus::Active => {
+                    ("active", "Còn hiệu lực", "green")
+                }
+            };
+            let rem_min = ((g.expires_at_ms - now_ms) / 60_000).max(0);
+            V31GrantUiItem {
+                grant_id: SharedString::from(g.grant_id.as_str()),
+                grantee_agent: SharedString::from(g.grantee_agent.as_str()),
+                operations_label: SharedString::from(g.allowed_operations.join(", ")),
+                ttl_label: SharedString::from(if st == "active" {
+                    format!("còn ~{}p", rem_min)
+                } else {
+                    lbl.to_string()
+                }),
+                status: SharedString::from(st),
+                status_label: SharedString::from(lbl),
+                status_tone: SharedString::from(tone),
+            }
+        })
+        .collect();
+    ui.set_v31_grants(ModelRc::new(VecModel::from(grants)));
+
+    let recs: Vec<V31RecoveryUiItem> = snap
+        .v31
+        .recovery_sessions
+        .iter()
+        .filter(|r| active_tid.is_empty() || r.workflow_id == active_tid)
+        .take(10)
+        .map(|r| V31RecoveryUiItem {
+            recovery_id: SharedString::from(r.recovery_session_id.as_str()),
+            agent: SharedString::from(r.orchestrator_agent.as_str()),
+            status: SharedString::from(r.status.as_str()),
+            status_label: SharedString::from(match r.status.as_str() {
+                "running" => "Đang chạy",
+                "completed" => "Hoàn tất",
+                "interrupted" => "Mất kết nối",
+                "revoked" => "Đã thu hồi",
+                other => other,
+            }),
+            summary: SharedString::from(r.returned_summary.as_str()),
+            evidence_id: SharedString::from(r.returned_evidence_id.as_str()),
+        })
+        .collect();
+    ui.set_v31_recovery_sessions(ModelRc::new(VecModel::from(recs)));
+
+    let evs: Vec<V31EvidenceUiItem> = snap
+        .v31
+        .evidence_ledger
+        .iter()
+        .filter(|e| active_tid.is_empty() || e.workflow_id == active_tid)
+        .rev()
+        .take(10)
+        .map(|e| V31EvidenceUiItem {
+            evidence_id: SharedString::from(e.evidence_id.as_str()),
+            title: SharedString::from(e.title.as_str()),
+            meta: SharedString::from(format!(
+                "{} · v{} · {} SHA-256",
+                e.agent,
+                e.plan_version,
+                e.source_digests.len()
+            )),
+        })
+        .collect();
+    ui.set_v31_evidence_items(ModelRc::new(VecModel::from(evs)));
+
+    let defs: Vec<V31DefectUiItem> = snap
+        .v31
+        .open_defects
+        .iter()
+        .filter(|d| active_tid.is_empty() || d.workflow_id == active_tid)
+        .take(10)
+        .map(|d| V31DefectUiItem {
+            code: SharedString::from(d.defect.defect_code.as_str()),
+            path: SharedString::from(d.defect.path.as_str()),
+            message: SharedString::from(d.defect.message.as_str()),
+        })
+        .collect();
+    ui.set_v31_open_defects(ModelRc::new(VecModel::from(defs)));
+
+    if let Some(ent) = snap.v31.commit_candidates.get(active_tid) {
+        ui.set_v31_has_commit_candidate(true);
+        ui.set_v31_commit_candidate_id(SharedString::from(ent.candidate.candidate_id.as_str()));
+        ui.set_v31_commit_candidate_status(SharedString::from(ent.status.as_str()));
+        ui.set_v31_commit_model_label(SharedString::from(format!(
+            "{} · {}",
+            ent.candidate.model_id, ent.candidate.effort
+        )));
+        ui.set_v31_commit_hash(SharedString::from(ent.last_commit_hash.as_str()));
+        ui.set_v31_commit_warning(SharedString::from(if !ent.user_staged_paths.is_empty() {
+            format!(
+                "USER_STAGED_INDEX_PRESENT: {} tệp staged riêng được bảo vệ.",
+                ent.user_staged_paths.len()
+            )
+        } else {
+            String::new()
+        }));
+        let hunks: Vec<V31HunkUiItem> = ent
+            .available_hunks
+            .iter()
+            .map(|h| {
+                let owned = h.owner_workflow_id == active_tid;
+                V31HunkUiItem {
+                    hunk_id: SharedString::from(h.hunk_id.as_str()),
+                    path: SharedString::from(h.path.as_str()),
+                    owner_label: SharedString::from(if owned { "Của task" } else { "Khóa (task khác)" }),
+                    owned_by_task: owned,
+                    selected: h.selected,
+                    preview: SharedString::from(
+                        h.patch_body.lines().take(3).collect::<Vec<_>>().join(" | "),
+                    ),
+                }
+            })
+            .collect();
+        ui.set_v31_commit_hunks(ModelRc::new(VecModel::from(hunks)));
+    } else {
+        ui.set_v31_has_commit_candidate(false);
+        ui.set_v31_commit_candidate_id(SharedString::new());
+        ui.set_v31_commit_candidate_status(SharedString::new());
+        ui.set_v31_commit_hash(SharedString::new());
+        ui.set_v31_commit_warning(SharedString::new());
+        ui.set_v31_commit_hunks(ModelRc::new(VecModel::from(Vec::<V31HunkUiItem>::new())));
+    }
+}
+
 fn sync_runtime_projection(
     ui: &MainWindow,
     snap: &RuntimeSnapshot,
@@ -4766,6 +4960,7 @@ fn sync_runtime_projection(
     db_path_str: &str,
 ) {
     let vi = is_vi(snap);
+    sync_v31_projection(ui, snap);
     let active_page = ui.get_active_page();
     let any_streaming = SlotId::ALL
         .iter()
@@ -9836,8 +10031,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 let raw_prompt = ui.get_interaction_draft().to_string();
                 let chat_mode = ui.get_interaction_chat_mode().to_string();
-                let ask_plan = ui.get_interaction_ask_plan_mode() || chat_mode == "plan";
-                let ask_plan_instruction = if ask_plan && !raw_prompt.trim().is_empty() {
+                let plan_wrapped = if chat_mode == "plan" && !raw_prompt.trim().is_empty() {
                     Some(append_plan_mode_instruction_with_docs(
                         &raw_prompt,
                         &sel_proj.name,
@@ -9848,18 +10042,19 @@ fn main() -> Result<(), slint::PlatformError> {
                 } else {
                     None
                 };
-                let send_res = rt.send_group_interaction_message(
-                    is_group,
-                    false,
-                    ask_plan_instruction,
+                let send_res = rt.v31_send_general_chat(
+                    "general",
+                    &chat_mode,
                     raw_prompt,
+                    plan_wrapped,
                     &ws,
                 );
                 match send_res {
-                    Ok(()) => {
+                    Ok(_) => {
                         drafts.borrow_mut().clear(target_slot, &sid);
                         ui.set_interaction_draft(SharedString::new());
                         ui.set_expanded_editor_open(false);
+                        sync_v31_projection(&ui, &rt.snapshot());
                     }
                     Err(err) => ui.set_interaction_error_text(SharedString::from(err)),
                 }
@@ -10928,54 +11123,288 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let ui_weak = ui.as_weak();
         let rt = Arc::clone(&runtime);
-        let pk = Arc::clone(&picker_state);
-        let md = Arc::clone(&md_cache);
-        let dbp = Arc::clone(&db_path_str);
+        let _pk = Arc::clone(&picker_state);
+        let _md = Arc::clone(&md_cache);
+        let _dbp = Arc::clone(&db_path_str);
         ui.on_wf_banner_vcp_commit(move || {
             let tid = rt.snapshot().orchestration.control.active_task_id;
-            let tid_for_msg = tid.clone();
-            let ui_done = ui_weak.clone();
-            let rt_done = Arc::clone(&rt);
-            let pk_done = Arc::clone(&pk);
-            let md_done = Arc::clone(&md);
-            let dbp_done = Arc::clone(&dbp);
-            if let Err(err) = rt.spawn_vcp_local_commit_async(tid, move |res| {
-                let _ = slint::invoke_from_event_loop(move || {
-                    let snap = rt_done.snapshot();
-                    let vi_now = is_vi(&snap);
-                    if let Some(ui) = ui_done.upgrade() {
-                        match res {
-                            Ok(hash) => {
-                                sync_runtime_projection(&ui, &snap, &pk_done, &md_done, &dbp_done);
-                                ui.set_wf_banner_kind(SharedString::from("vcp-committed"));
-                                ui.set_wf_banner_text(SharedString::from(if vi_now {
-                                    format!(
-                                        "Đã ghi nhận VCP Local Commit {} cho {} (chỉ commit các tệp mục tiêu; không bao giờ đẩy lên remote).",
-                                        hash, tid_for_msg
-                                    )
-                                } else {
-                                    format!(
-                                        "VCP Local Commit {} recorded for {} (scoped targets only; remote push never executed).",
-                                        hash, tid_for_msg
-                                    )
-                                }));
-                            }
-                            Err(e) => {
-                                ui.set_wf_banner_kind(SharedString::from("error"));
-                                ui.set_wf_banner_text(SharedString::from(e));
-                            }
-                        }
+            if let Some(ui) = ui_weak.upgrade() {
+                // V3.1: Eliminate direct legacy commit bypass — always prepare Luna-Low CommitCandidate for review!
+                match rt.v31_prepare_luna_commit_candidate(&tid, None, true, "pc-ui") {
+                    Ok(ent) => {
+                        sync_v31_projection(&ui, &rt.snapshot());
+                        ui.set_wf_banner_kind(SharedString::from("v31-commit-ready"));
+                        ui.set_wf_banner_text(SharedString::from(format!(
+                            "Đã tạo CommitCandidate {} (gpt-6-luna · low). Xem diff, chọn hunk và phê duyệt tại bảng Inspector.",
+                            ent.candidate.candidate_id
+                        )));
                     }
-                });
-            }) {
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_wf_banner_kind(SharedString::from("error"));
-                    ui.set_wf_banner_text(SharedString::from(err));
+                    Err(e) => {
+                        sync_v31_projection(&ui, &rt.snapshot());
+                        ui.set_wf_banner_kind(SharedString::from("error"));
+                        ui.set_wf_banner_text(SharedString::from(e));
+                    }
                 }
             }
         });
     }
 
+    // V3.1 RC2 Unified PC Callbacks (identical RuntimeManager paths as Mobile)
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_accept_mode_suggestion(move |_m| {
+            rt.v31_clear_mode_suggestion();
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_dismiss_mode_suggestion(move || {
+            rt.v31_clear_mode_suggestion();
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_ask_codex_step(move |q| {
+            let tid = rt.snapshot().orchestration.control.active_task_id;
+            let _ = rt.v31_ask_codex_flowcard(&tid, "step-active", q.as_str());
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_v31_ask_question(SharedString::new());
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_recheck_step(move || {
+            let tid = rt.snapshot().orchestration.control.active_task_id;
+            let _ = rt.v31_recheck_flowcard(&tid, "step-active", &std::collections::BTreeMap::new(), &[]);
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_analyze_rca(move || {
+            let tid = rt.snapshot().orchestration.control.active_task_id;
+            let _ = rt.v31_analyze_flowcard_rca(&tid, "step-active");
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_grant_approve(move |op, ttl| {
+            let tid = rt.snapshot().orchestration.control.active_task_id;
+            let _ = rt.v31_decide_grant(
+                &tid,
+                "",
+                "step-active",
+                "Carbon Orchestrator",
+                orchestration::v31_hardening::GrantKind::OrchestratorTempRescue,
+                "approve",
+                ttl as i64,
+                vec![op.to_string()],
+                vec![],
+                None,
+                "",
+                "pc-ui",
+            );
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_grant_deny(move || {
+            let tid = rt.snapshot().orchestration.control.active_task_id;
+            let _ = rt.v31_decide_grant(
+                &tid,
+                "",
+                "step-active",
+                "Carbon Orchestrator",
+                orchestration::v31_hardening::GrantKind::OrchestratorTempRescue,
+                "deny",
+                30,
+                vec![],
+                vec![],
+                None,
+                "",
+                "pc-ui",
+            );
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_grant_revoke(move |gid| {
+            let _ = rt.v31_revoke_grant(gid.as_str(), "pc-ui", "Thu hồi tức thì trên PC");
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_reconcile_lock(move || {
+            let snap = rt.snapshot();
+            let ws = selected_project_from_snap(&snap).1.workspace_path;
+            let _ = rt.v31_reconcile_interrupted_lock(&ws, true);
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_start_recovery(move |agent| {
+            let tid = rt.snapshot().orchestration.control.active_task_id;
+            let _ = rt.v31_start_orchestrator_recovery(
+                &tid,
+                "",
+                "step-active",
+                agent.as_str(),
+                "gui_control",
+                &[],
+                None,
+                "Phục hồi từ Inspector PC",
+            );
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_complete_recovery(move |rid| {
+            let mut digests = std::collections::BTreeMap::new();
+            digests.insert(
+                "recovery_bundle".to_string(),
+                orchestration::workspace::sha256_bytes(rid.as_bytes()),
+            );
+            let _ = rt.v31_complete_orchestrator_recovery(
+                rid.as_str(),
+                "Phục hồi hoàn tất trên PC",
+                digests,
+                "Carbon",
+            );
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_prepare_commit(move || {
+            let tid = rt.snapshot().orchestration.control.active_task_id;
+            let _ = rt.v31_prepare_luna_commit_candidate(&tid, None, true, "pc-ui");
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_toggle_hunk(move |hid| {
+            let snap = rt.snapshot();
+            let tid = snap.orchestration.control.active_task_id.clone();
+            if let Some(ent) = snap.v31.commit_candidates.get(&tid) {
+                let next_selected: Vec<String> = ent
+                    .available_hunks
+                    .iter()
+                    .filter(|h| h.owner_workflow_id == tid)
+                    .filter(|h| {
+                        if h.hunk_id == hid.as_str() {
+                            !h.selected
+                        } else {
+                            h.selected
+                        }
+                    })
+                    .map(|h| h.hunk_id.clone())
+                    .collect();
+                let _ = rt.v31_select_candidate_hunks(&tid, &next_selected, true, "pc-ui");
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_approve_commit(move || {
+            let snap = rt.snapshot();
+            let tid = snap.orchestration.control.active_task_id.clone();
+            if let Some(ent) = snap.v31.commit_candidates.get(&tid) {
+                let _ = rt.v31_approve_luna_commit_candidate(
+                    &ent.candidate.candidate_id,
+                    &ent.candidate.candidate_digest,
+                    "pc-ui",
+                );
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_execute_commit(move || {
+            let snap = rt.snapshot();
+            let tid = snap.orchestration.control.active_task_id.clone();
+            if let Some(ent) = snap.v31.commit_candidates.get(&tid) {
+                let req_id = format!("pc-commit-{}", uuid::Uuid::new_v4().simple());
+                let _ = rt.v31_execute_luna_commit(
+                    &ent.candidate.candidate_id,
+                    &req_id,
+                    true,
+                    false,
+                    "pc-ui",
+                );
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_reconcile_commit(move || {
+            let snap = rt.snapshot();
+            let tid = snap.orchestration.control.active_task_id.clone();
+            if let Some(ent) = snap.v31.commit_candidates.get(&tid) {
+                let _ = rt.v31_reconcile_luna_commit(&ent.candidate.candidate_id, "");
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
     // Artifacts & Settings Callbacks
     {
         let ui_weak = ui.as_weak();

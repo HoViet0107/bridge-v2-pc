@@ -148,7 +148,10 @@ export component InteractionPage inherits Rectangle {
     in-out property <bool> metadata-collapsed: false;
     in-out property <bool> ask-plan-mode: false;
     in-out property <string> chat-mode: "exchange";
+    in property <string> mode-suggestion: "";
     in-out property <string> draft-text: "";
+    callback accept-mode-suggestion(string);
+    callback dismiss-mode-suggestion();
 
     // Scroll-anchor preservation & Jump-to-Latest state (DEF-04) — preserved intact!
     property <bool> pending-prepend: false;
@@ -986,9 +989,13 @@ export component InteractionPage inherits Rectangle {
                                 ? "Kênh Chung hiển thị toàn bộ phản hồi của 6 Agent (Codex, Hydrogen, Neon, Carbon, Flexible, Agent 6) theo đúng thứ tự thời gian ai nói trước hiện trước. Khi bạn nhắn tin tại đây, tin nhắn sẽ gửi trực tiếp tới Codex với 4 chế độ rõ ràng (Trao đổi, Khảo sát, Lập kế hoạch, Điều chỉnh kế hoạch)."
                                 : "Group Chat displays every response across all 6 Agents (Codex, Hydrogen, Neon, Carbon, Flexible, Agent 6) in strict chronological order. Messages typed here send directly to Codex with 4 explicit modes (Exchange, Survey, Plan, Adjust Plan).")
                             : root.target-connected
-                                ? (I18n.vi
-                                    ? "Nhập tin nhắn bên dưới để trao đổi trực tiếp trên phiên đã gắn kết. Toàn bộ lịch sử được lưu bền vững theo từng phiên và cô lập riêng cho mỗi Slot đặc vụ."
-                                    : "Type a message below to send directly to this bound native session. All messages persist locally per session and remain isolated per Agent Slot.")
+                                ? (root.is-codex-recipient
+                                    ? (I18n.vi
+                                        ? "Nhập tin nhắn bên dưới để trao đổi trực tiếp với Codex trên phiên đã gắn kết."
+                                        : "Type a message below to chat directly with Codex on this bound native session.")
+                                    : (I18n.vi
+                                        ? "Kênh lịch sử chỉ đọc — chưa có dữ liệu hội thoại. Mọi yêu cầu mới gửi tại Kênh chung — Codex."
+                                        : "Read-only history channel — no messages yet. Send new requests from General — Codex."))
                                 : (I18n.vi
                                     ? ("Hãy chọn và kết nối phiên làm việc cho " + root.target-slot-name + " tại trang Đặc vụ để xem lịch sử hoặc bắt đầu trò chuyện.")
                                     : ("Select and connect a native session for " + root.target-slot-name + " in Agents to view native history or begin chatting."));
@@ -1943,9 +1950,14 @@ export component InteractionPage inherits Rectangle {
             spacing: 6px;
 
             // V3.1 Decision 2.1: 4 explicit chat modes ONLY on Kênh chung — Codex (`root.is-codex-recipient`).
-            // Zero auto mode-switch, zero call-subagent toggle.
+            // Wrapped in ScrollView so narrow window widths never clip pills. Zero auto mode-switch.
             if root.is-codex-recipient: VerticalLayout {
                 spacing: 5px;
+
+                ScrollView {
+                    height: 30px;
+                    horizontal-scrollbar-policy: as-needed;
+                    vertical-scrollbar-policy: always-off;
 
                 HorizontalLayout {
                     spacing: 6px;
@@ -2074,6 +2086,83 @@ export component InteractionPage inherits Rectangle {
                             clicked => {
                                 root.chat-mode = "adjust_plan";
                                 root.ask-plan-mode = false;
+                            }
+                        }
+                    }
+                }
+                } // end horizontal ScrollView
+
+                if root.mode-suggestion != "": Rectangle {
+                    height: 28px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.accent-blue-border;
+                    background: Theme.accent-blue-soft;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 6px;
+                        spacing: 8px;
+                        alignment: space-between;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: I18n.vi
+                                ? ("Gợi ý chuyển sang chế độ '" + (
+                                    root.mode-suggestion == "survey" ? "Khảo sát" :
+                                    root.mode-suggestion == "plan" ? "Lập kế hoạch" :
+                                    root.mode-suggestion == "adjust_plan" ? "Điều chỉnh kế hoạch" : "Trao đổi"
+                                ) + "' (không tự chuyển).")
+                                : ("Suggested mode: " + root.mode-suggestion + " (never auto-switched).");
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: Theme.accent-blue;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Rectangle {
+                            height: 20px;
+                            y: 4px;
+                            border-radius: 6px;
+                            background: Theme.accent-blue;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Text {
+                                    text: I18n.vi ? "Chuyển" : "Switch";
+                                    font-size: 10.5px;
+                                    font-weight: 700;
+                                    color: #ffffff;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.chat-mode = root.mode-suggestion;
+                                    root.ask-plan-mode = (root.mode-suggestion == "plan");
+                                    root.accept-mode-suggestion(root.mode-suggestion);
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 20px;
+                            height: 20px;
+                            y: 4px;
+                            border-radius: 6px;
+                            Text {
+                                text: "×";
+                                font-size: 13px;
+                                color: Theme.text-muted;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.dismiss-mode-suggestion(); }
                             }
                         }
                     }

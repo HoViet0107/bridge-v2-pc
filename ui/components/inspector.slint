@@ -9,6 +9,11 @@ import {
     PendingActionModel,
     ScopeExpansionUiModel,
     ScopePathItemModel,
+    V31DefectUiItem,
+    V31EvidenceUiItem,
+    V31GrantUiItem,
+    V31HunkUiItem,
+    V31RecoveryUiItem,
     WorkflowNodeModel,
 } from "../theme.slint";
 import { VectorIcon } from "icons.slint";
@@ -60,6 +65,26 @@ export component InspectorPanel inherits Rectangle {
     in property <string> scope-flowcard-error: "";
     in property <bool> can-request-manual-scope: false;
 
+    // V3.1 RC2 Flowcard & Luna-Low Commit Controls
+    in property <string> v31-business-status-label: "Chưa chạy";
+    in property <string> v31-business-status-tone: "gray";
+    in property <string> v31-code-preservation-label: "Chưa commit";
+    in property <int> v31-plan-version: 1;
+    in property <int> v31-acceptance-count: 0;
+    in-out property <string> v31-ask-question: "";
+    in property <string> v31-flowcard-answer: "";
+    in property <[V31GrantUiItem]> v31-grants;
+    in property <[V31RecoveryUiItem]> v31-recovery-sessions;
+    in property <[V31EvidenceUiItem]> v31-evidence-items;
+    in property <[V31DefectUiItem]> v31-open-defects;
+    in property <bool> v31-has-commit-candidate: false;
+    in property <string> v31-commit-candidate-id: "";
+    in property <string> v31-commit-candidate-status: "";
+    in property <string> v31-commit-model-label: "gpt-6-luna · low";
+    in property <string> v31-commit-hash: "";
+    in property <string> v31-commit-warning: "";
+    in property <[V31HunkUiItem]> v31-commit-hunks;
+
     // Interaction Runtime Orchestration & Pending Actions (`01 - interaction.png`)
     in property <string> orch-control-label: "READY";
     in property <string> orch-control-tone: "green";
@@ -88,6 +113,20 @@ export component InspectorPanel inherits Rectangle {
     callback open-scope-expansion-modal();
     callback run-repair-after-scope();
     callback open-manual-scope-modal();
+    callback v31-ask-codex-step(string);
+    callback v31-recheck-step();
+    callback v31-analyze-rca();
+    callback v31-grant-approve(string, int);
+    callback v31-grant-deny();
+    callback v31-grant-revoke(string);
+    callback v31-reconcile-lock();
+    callback v31-start-recovery(string);
+    callback v31-complete-recovery(string);
+    callback v31-prepare-commit();
+    callback v31-toggle-hunk(string);
+    callback v31-approve-commit();
+    callback v31-execute-commit();
+    callback v31-reconcile-commit();
 
     property <bool> show-step-prompt: false;
     property <bool> show-full-report: false;
@@ -1979,6 +2018,374 @@ export component InspectorPanel inherits Rectangle {
                                             font-weight: 600;
                                             color: #166534;
                                             wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                        // V3.1 RC2 Unified Control Deck (Grants/TTL, Orchestrator Recovery, Read-Only Q&A/Recheck/RCA, Evidence, Luna-Low Commit)
+                        if root.has-active-task: VerticalLayout {
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: I18n.vi ? "V3.1 · Kiểm soát & Phục hồi" : "V3.1 · Hardening & Recovery";
+                                    font-size: 12.5px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                }
+                                PillBadge {
+                                    text: root.v31-business-status-label;
+                                    tone: root.v31-business-status-tone;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: "Kế hoạch v" + root.v31-plan-version + " · Nghiệm thu: " + root.v31-acceptance-count;
+                                    font-size: 10.5px;
+                                    color: Theme.text-muted;
+                                }
+                                Text {
+                                    text: root.v31-code-preservation-label;
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                    color: Theme.accent-blue;
+                                }
+                            }
+
+                            // 1. Read-only Ask Codex + Recheck + RCA
+                            Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                background: Theme.bg-subtle;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 6px;
+                                    Text {
+                                        text: I18n.vi ? "Hỏi Codex (chỉ đọc) · Kiểm tra lại · RCA" : "Ask Codex (RO) · Recheck · RCA";
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                    }
+                                    Rectangle {
+                                        height: 28px;
+                                        border-radius: 6px;
+                                        border-width: 1px;
+                                        border-color: Theme.border-strong;
+                                        background: Theme.bg-surface;
+                                        TextInput {
+                                            x: 6px;
+                                            y: 5px;
+                                            width: parent.width - 12px;
+                                            height: parent.height - 10px;
+                                            font-size: 11px;
+                                            color: Theme.text-primary;
+                                            text <=> root.v31-ask-question;
+                                        }
+                                        if root.v31-ask-question == "": Text {
+                                            x: 6px;
+                                            y: 6px;
+                                            text: I18n.vi ? "Câu hỏi ngữ cảnh bước..." : "Question about this step...";
+                                            font-size: 11px;
+                                            color: Theme.text-subtle;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        LightActionButton {
+                                            text: I18n.vi ? "Hỏi Codex" : "Ask";
+                                            clicked => { root.v31-ask-codex-step(root.v31-ask-question); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Kiểm tra lại" : "Recheck";
+                                            clicked => { root.v31-recheck-step(); }
+                                        }
+                                        LightActionButton {
+                                            text: "RCA";
+                                            clicked => { root.v31-analyze-rca(); }
+                                        }
+                                    }
+                                    if root.v31-flowcard-answer != "": Text {
+                                        text: root.v31-flowcard-answer;
+                                        font-size: 10.5px;
+                                        color: Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+                                    for d in root.v31-open-defects: Rectangle {
+                                        border-radius: 6px;
+                                        border-width: 1px;
+                                        border-color: Theme.status-amber-border;
+                                        background: Theme.status-amber-bg;
+                                        VerticalLayout {
+                                            padding: 5px;
+                                            Text {
+                                                text: d.code + " · " + d.path;
+                                                font-size: 10px;
+                                                font-weight: 700;
+                                                color: #92400e;
+                                            }
+                                            Text {
+                                                text: d.message;
+                                                font-size: 10px;
+                                                color: #92400e;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 2. Grants / TTL / Revoke + Lock Reconcile
+                            Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                background: Theme.bg-subtle;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 5px;
+                                    Text {
+                                        text: I18n.vi ? "Quyền phiên & Thời hạn (TTL)" : "Session Grants & TTL";
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        LightActionButton {
+                                            text: I18n.vi ? "Cấp GUI 30p" : "Grant 30m";
+                                            clicked => { root.v31-grant-approve("gui_control", 30); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Từ chối" : "Deny";
+                                            clicked => { root.v31-grant-deny(); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Nhả khóa" : "Reconcile";
+                                            clicked => { root.v31-reconcile-lock(); }
+                                        }
+                                    }
+                                    for g in root.v31-grants: Rectangle {
+                                        border-radius: 6px;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+                                        background: Theme.bg-surface;
+                                        VerticalLayout {
+                                            padding: 6px;
+                                            spacing: 3px;
+                                            HorizontalLayout {
+                                                alignment: space-between;
+                                                Text {
+                                                    text: g.grantee-agent + " · " + g.grant-id;
+                                                    font-size: 10.5px;
+                                                    font-weight: 700;
+                                                    color: Theme.text-primary;
+                                                    overflow: elide;
+                                                }
+                                                PillBadge { text: g.status-label; tone: g.status-tone; }
+                                            }
+                                            Text {
+                                                text: g.operations-label + " · " + g.ttl-label;
+                                                font-size: 10px;
+                                                color: Theme.text-muted;
+                                            }
+                                            if g.status == "active": LightActionButton {
+                                                text: I18n.vi ? "Thu hồi tức thì" : "Revoke Now";
+                                                clicked => { root.v31-grant-revoke(g.grant-id); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 3. Orchestrator Recovery Sessions (Neon / Carbon)
+                            Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                background: Theme.bg-subtle;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 5px;
+                                    Text {
+                                        text: I18n.vi ? "Phục hồi Orchestrator (Neon / Carbon)" : "Orchestrator Recovery";
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        LightActionButton {
+                                            text: I18n.vi ? "Chạy Carbon Orch" : "Carbon Orch";
+                                            clicked => { root.v31-start-recovery("Carbon Orchestrator"); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Chạy Neon Orch" : "Neon Orch";
+                                            clicked => { root.v31-start-recovery("Neon Orchestrator"); }
+                                        }
+                                    }
+                                    for rs in root.v31-recovery-sessions: Rectangle {
+                                        border-radius: 6px;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+                                        background: Theme.bg-surface;
+                                        VerticalLayout {
+                                            padding: 6px;
+                                            spacing: 3px;
+                                            Text {
+                                                text: rs.agent + " · " + rs.status-label;
+                                                font-size: 10.5px;
+                                                font-weight: 700;
+                                                color: Theme.text-primary;
+                                            }
+                                            if rs.summary != "": Text {
+                                                text: rs.summary;
+                                                font-size: 10px;
+                                                color: Theme.text-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                            if rs.status == "running": LightActionButton {
+                                                text: I18n.vi ? "Hoàn tất & trả bằng chứng" : "Complete & Return";
+                                                primary: true;
+                                                clicked => { root.v31-complete-recovery(rs.recovery-id); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 4. Evidence Ledger
+                            if root.v31-evidence-items.length > 0: Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                background: Theme.bg-subtle;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 4px;
+                                    Text {
+                                        text: I18n.vi ? "Sổ cái bằng chứng (SHA-256)" : "Evidence Ledger";
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                    }
+                                    for ev in root.v31-evidence-items: VerticalLayout {
+                                        spacing: 1px;
+                                        Text {
+                                            text: ev.evidence-id + " · " + ev.title;
+                                            font-size: 10px;
+                                            font-weight: 600;
+                                            color: Theme.text-primary;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: ev.meta;
+                                            font-size: 9.5px;
+                                            color: Theme.text-muted;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 5. Codex Luna – Low Commit Candidate
+                            Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.accent-blue-border;
+                                background: Theme.accent-blue-soft;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 5px;
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text {
+                                            text: I18n.vi ? "Commit · Codex Luna – Low" : "Commit · Luna – Low";
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            color: Theme.accent-blue;
+                                        }
+                                        Text {
+                                            text: root.v31-commit-model-label;
+                                            font-size: 9.5px;
+                                            color: Theme.text-muted;
+                                        }
+                                    }
+                                    if root.v31-commit-warning != "": Text {
+                                        text: root.v31-commit-warning;
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                        color: #92400e;
+                                        wrap: word-wrap;
+                                    }
+                                    LightActionButton {
+                                        text: I18n.vi ? "Phân tích diff & Tạo Candidate" : "Prepare Candidate";
+                                        clicked => { root.v31-prepare-commit(); }
+                                    }
+                                    if root.v31-has-commit-candidate: VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: root.v31-commit-candidate-id + " · " + root.v31-commit-candidate-status;
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            color: Theme.text-primary;
+                                        }
+                                        for hk in root.v31-commit-hunks: Rectangle {
+                                            border-radius: 5px;
+                                            border-width: 1px;
+                                            border-color: hk.owned-by-task ? Theme.accent-blue-border : Theme.border-subtle;
+                                            background: Theme.bg-surface;
+                                            VerticalLayout {
+                                                padding: 5px;
+                                                spacing: 2px;
+                                                HorizontalLayout {
+                                                    alignment: space-between;
+                                                    Text {
+                                                        text: (hk.selected ? "[✓] " : "[ ] ") + hk.hunk-id + " · " + hk.path;
+                                                        font-size: 10px;
+                                                        font-weight: 700;
+                                                        color: hk.owned-by-task ? Theme.text-primary : Theme.text-muted;
+                                                        overflow: elide;
+                                                    }
+                                                    Text {
+                                                        text: hk.owner-label;
+                                                        font-size: 9px;
+                                                        color: hk.owned-by-task ? Theme.accent-blue : #b45309;
+                                                    }
+                                                }
+                                                if hk.owned-by-task: TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.v31-toggle-hunk(hk.hunk-id); }
+                                                }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            if root.v31-commit-candidate-status == "review_ready": LightActionButton {
+                                                text: I18n.vi ? "Phê duyệt" : "Approve";
+                                                clicked => { root.v31-approve-commit(); }
+                                            }
+                                            if root.v31-commit-candidate-status == "approved": LightActionButton {
+                                                text: I18n.vi ? "Thực thi Commit" : "Commit";
+                                                primary: true;
+                                                clicked => { root.v31-execute-commit(); }
+                                            }
+                                            if root.v31-commit-candidate-status == "lost_ack": LightActionButton {
+                                                text: I18n.vi ? "Đối soát ACK" : "Reconcile";
+                                                clicked => { root.v31-reconcile-commit(); }
+                                            }
+                                        }
+                                        if root.v31-commit-hash != "": Text {
+                                            text: "SHA: " + root.v31-commit-hash;
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            color: #166534;
                                         }
                                     }
                                 }

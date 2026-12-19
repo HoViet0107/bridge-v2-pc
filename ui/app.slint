@@ -15,6 +15,11 @@ import {
     WorkflowNodeModel,
     WorkflowEdgeModel,
     ScopePathItemModel,
+    V31DefectUiItem,
+    V31EvidenceUiItem,
+    V31GrantUiItem,
+    V31HunkUiItem,
+    V31RecoveryUiItem,
     ScopeCandidateItemModel,
     ScopeExpansionUiModel,
     ArtifactModel,
@@ -70,6 +75,11 @@ export {
     HandoverGateModel,
     OrchestrationOpModel,
     ScopePathItemModel,
+    V31DefectUiItem,
+    V31EvidenceUiItem,
+    V31GrantUiItem,
+    V31HunkUiItem,
+    V31RecoveryUiItem,
     ScopeCandidateItemModel,
     ScopeExpansionUiModel,
     ConversationChannelModel,
@@ -150,6 +160,7 @@ export component MainWindow inherits Window {
     in-out property <bool> interaction-metadata-collapsed: false;
     in-out property <bool> interaction-ask-plan-mode: false;
     in-out property <string> interaction-chat-mode: "exchange";
+    in-out property <string> interaction-mode-suggestion: "";
     in-out property <bool> expanded-editor-open: false;
     in-out property <string> copied-notice-code: "";
     in-out property <string> copied-message-key: "";
@@ -487,6 +498,41 @@ export component MainWindow inherits Window {
     callback wf-banner-vcp-commit();
     callback wf-fast-accept-verified();
     callback inspector-retry-selected-step();
+    // V3.1 RC2 callbacks & properties
+    in-out property <string> v31-business-status-label: "Chưa chạy";
+    in-out property <string> v31-business-status-tone: "gray";
+    in-out property <string> v31-code-preservation-label: "Chưa commit";
+    in-out property <int> v31-plan-version: 1;
+    in-out property <int> v31-acceptance-count: 0;
+    in-out property <string> v31-ask-question: "";
+    in-out property <string> v31-flowcard-answer: "";
+    in-out property <[V31GrantUiItem]> v31-grants;
+    in-out property <[V31RecoveryUiItem]> v31-recovery-sessions;
+    in-out property <[V31EvidenceUiItem]> v31-evidence-items;
+    in-out property <[V31DefectUiItem]> v31-open-defects;
+    in-out property <bool> v31-has-commit-candidate: false;
+    in-out property <string> v31-commit-candidate-id: "";
+    in-out property <string> v31-commit-candidate-status: "";
+    in-out property <string> v31-commit-model-label: "gpt-6-luna · low";
+    in-out property <string> v31-commit-hash: "";
+    in-out property <string> v31-commit-warning: "";
+    in-out property <[V31HunkUiItem]> v31-commit-hunks;
+    callback accept-mode-suggestion(string);
+    callback dismiss-mode-suggestion();
+    callback v31-ask-codex-step(string);
+    callback v31-recheck-step();
+    callback v31-analyze-rca();
+    callback v31-grant-approve(string, int);
+    callback v31-grant-deny();
+    callback v31-grant-revoke(string);
+    callback v31-reconcile-lock();
+    callback v31-start-recovery(string);
+    callback v31-complete-recovery(string);
+    callback v31-prepare-commit();
+    callback v31-toggle-hunk(string);
+    callback v31-approve-commit();
+    callback v31-execute-commit();
+    callback v31-reconcile-commit();
 
     // Flowcard Scope Expansion State & Callbacks
     in-out property <ScopeExpansionUiModel> scope-expansion;
@@ -809,6 +855,9 @@ export component MainWindow inherits Window {
                         metadata-collapsed <=> root.interaction-metadata-collapsed;
                         ask-plan-mode <=> root.interaction-ask-plan-mode;
                         chat-mode <=> root.interaction-chat-mode;
+                        mode-suggestion: root.interaction-mode-suggestion;
+                        accept-mode-suggestion(m) => { root.accept-mode-suggestion(m); }
+                        dismiss-mode-suggestion => { root.dismiss-mode-suggestion(); }
                         draft-text <=> root.interaction-draft;
                         select-target-slot(idx) => { root.select-target-slot(idx); }
                         select-target-slot-option(idx, id) => { root.select-target-slot-option(idx, id); }
@@ -1144,6 +1193,38 @@ export component MainWindow inherits Window {
                 scope-current-items: root.scope-current-items;
                 scope-flowcard-error: root.scope-flowcard-error;
                 can-request-manual-scope: root.scope-can-request-manual;
+                v31-business-status-label: root.v31-business-status-label;
+                v31-business-status-tone: root.v31-business-status-tone;
+                v31-code-preservation-label: root.v31-code-preservation-label;
+                v31-plan-version: root.v31-plan-version;
+                v31-acceptance-count: root.v31-acceptance-count;
+                v31-ask-question <=> root.v31-ask-question;
+                v31-flowcard-answer: root.v31-flowcard-answer;
+                v31-grants: root.v31-grants;
+                v31-recovery-sessions: root.v31-recovery-sessions;
+                v31-evidence-items: root.v31-evidence-items;
+                v31-open-defects: root.v31-open-defects;
+                v31-has-commit-candidate: root.v31-has-commit-candidate;
+                v31-commit-candidate-id: root.v31-commit-candidate-id;
+                v31-commit-candidate-status: root.v31-commit-candidate-status;
+                v31-commit-model-label: root.v31-commit-model-label;
+                v31-commit-hash: root.v31-commit-hash;
+                v31-commit-warning: root.v31-commit-warning;
+                v31-commit-hunks: root.v31-commit-hunks;
+                v31-ask-codex-step(q) => { root.v31-ask-codex-step(q); }
+                v31-recheck-step => { root.v31-recheck-step(); }
+                v31-analyze-rca => { root.v31-analyze-rca(); }
+                v31-grant-approve(op, ttl) => { root.v31-grant-approve(op, ttl); }
+                v31-grant-deny => { root.v31-grant-deny(); }
+                v31-grant-revoke(gid) => { root.v31-grant-revoke(gid); }
+                v31-reconcile-lock => { root.v31-reconcile-lock(); }
+                v31-start-recovery(agent) => { root.v31-start-recovery(agent); }
+                v31-complete-recovery(rid) => { root.v31-complete-recovery(rid); }
+                v31-prepare-commit => { root.v31-prepare-commit(); }
+                v31-toggle-hunk(hid) => { root.v31-toggle-hunk(hid); }
+                v31-approve-commit => { root.v31-approve-commit(); }
+                v31-execute-commit => { root.v31-execute-commit(); }
+                v31-reconcile-commit => { root.v31-reconcile-commit(); }
                 orch-control-label: root.orch-control-label;
                 orch-control-tone: root.orch-control-tone;
                 write-holder-slot-id: root.write-holder-slot-id;

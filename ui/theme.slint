@@ -296,6 +296,46 @@ export struct ScopeExpansionUiModel {
     expected-base-paths-csv: string,
 }
 
+export struct V31GrantUiItem {
+    grant-id: string,
+    grantee-agent: string,
+    operations-label: string,
+    ttl-label: string,
+    status: string,       // "active" | "expired" | "revoked"
+    status-label: string,
+    status-tone: string,
+}
+
+export struct V31RecoveryUiItem {
+    recovery-id: string,
+    agent: string,
+    status: string,
+    status-label: string,
+    summary: string,
+    evidence-id: string,
+}
+
+export struct V31EvidenceUiItem {
+    evidence-id: string,
+    title: string,
+    meta: string,
+}
+
+export struct V31DefectUiItem {
+    code: string,
+    path: string,
+    message: string,
+}
+
+export struct V31HunkUiItem {
+    hunk-id: string,
+    path: string,
+    owner-label: string,
+    owned-by-task: bool,
+    selected: bool,
+    preview: string,
+}
+
 export struct ArtifactModel {
     id: string,
     name: string,

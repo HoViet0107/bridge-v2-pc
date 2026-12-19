@@ -5927,6 +5927,308 @@ impl StateStore {
             )
             .ok())
     }
+
+    pub fn v31_upsert_stage(
+        &self,
+        stage: &crate::orchestration::v31_hardening::WorkflowStageRecord,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        let steps_json = serde_json::to_string(&stage.step_ids).unwrap_or_else(|_| "[]".into());
+        conn.execute(
+            "INSERT OR REPLACE INTO v31_workflow_stages (stage_id, workflow_id, title, order_index, step_ids_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                stage.stage_id,
+                stage.workflow_id,
+                stage.title,
+                stage.order_index as i64,
+                steps_json
+            ],
+        )
+        .map_err(|e| format!("Failed saving v31_workflow_stages: {}", e))?;
+        Ok(())
+    }
+
+    pub fn v31_save_plan_version(
+        &self,
+        rec: &crate::orchestration::v31_hardening::PlanVersionRecord,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO v31_plan_versions (workflow_id, version, summary, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![rec.workflow_id, rec.version as i64, rec.summary, rec.created_at_ms],
+        )
+        .map_err(|e| format!("Failed saving v31_plan_versions: {}", e))?;
+        Ok(())
+    }
+
+    pub fn v31_list_plan_versions(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Vec<crate::orchestration::v31_hardening::PlanVersionRecord>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT workflow_id, version, summary, created_at_ms
+                 FROM v31_plan_versions WHERE workflow_id = ?1 ORDER BY version ASC",
+            )
+            .map_err(|e| format!("Failed querying v31_plan_versions: {}", e))?;
+        let rows = stmt
+            .query_map(params![workflow_id], |r| {
+                Ok(crate::orchestration::v31_hardening::PlanVersionRecord {
+                    workflow_id: r.get(0)?,
+                    version: r.get::<_, i64>(1)? as u32,
+                    summary: r.get(2)?,
+                    created_at_ms: r.get(3)?,
+                })
+            })
+            .map_err(|e| format!("Failed mapping v31_plan_versions: {}", e))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn v31_list_all_plan_versions(
+        &self,
+    ) -> Result<Vec<crate::orchestration::v31_hardening::PlanVersionRecord>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT workflow_id, version, summary, created_at_ms
+                 FROM v31_plan_versions ORDER BY workflow_id ASC, version ASC",
+            )
+            .map_err(|e| format!("Failed querying all v31_plan_versions: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(crate::orchestration::v31_hardening::PlanVersionRecord {
+                    workflow_id: r.get(0)?,
+                    version: r.get::<_, i64>(1)? as u32,
+                    summary: r.get(2)?,
+                    created_at_ms: r.get(3)?,
+                })
+            })
+            .map_err(|e| format!("Failed mapping all v31_plan_versions: {}", e))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn v31_list_all_acceptance_history(
+        &self,
+    ) -> Result<Vec<crate::orchestration::v31_hardening::AcceptanceHistoryRecord>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT acceptance_id, workflow_id, plan_version, accepted_at_ms, accepted_by, note
+                 FROM v31_acceptance_history ORDER BY accepted_at_ms ASC",
+            )
+            .map_err(|e| format!("Failed querying v31_acceptance_history: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(crate::orchestration::v31_hardening::AcceptanceHistoryRecord {
+                    acceptance_id: r.get(0)?,
+                    workflow_id: r.get(1)?,
+                    plan_version: r.get::<_, i64>(2)? as u32,
+                    accepted_at_ms: r.get(3)?,
+                    accepted_by: r.get(4)?,
+                    note: r.get(5)?,
+                })
+            })
+            .map_err(|e| format!("Failed mapping v31_acceptance_history: {}", e))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn v31_list_all_stages(
+        &self,
+    ) -> Result<Vec<crate::orchestration::v31_hardening::WorkflowStageRecord>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT stage_id, workflow_id, title, order_index, step_ids_json
+                 FROM v31_workflow_stages ORDER BY workflow_id ASC, order_index ASC",
+            )
+            .map_err(|e| format!("Failed querying v31_workflow_stages: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let steps_s: String = r.get(4)?;
+                Ok(crate::orchestration::v31_hardening::WorkflowStageRecord {
+                    stage_id: r.get(0)?,
+                    workflow_id: r.get(1)?,
+                    title: r.get(2)?,
+                    order_index: r.get::<_, i64>(3)? as u32,
+                    step_ids: serde_json::from_str(&steps_s).unwrap_or_default(),
+                })
+            })
+            .map_err(|e| format!("Failed mapping v31_workflow_stages: {}", e))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn v31_list_all_grants(
+        &self,
+    ) -> Result<Vec<crate::orchestration::v31_hardening::GrantRecord>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT grant_id, host_id, workspace_root, workflow_id, stage_id, step_id, recovery_session_id,
+                        grantee_agent, grant_kind, file_scope_json, allowed_operations_json, command_spec,
+                        expires_at_ms, status, audit_history_json
+                 FROM v31_grants ORDER BY expires_at_ms DESC",
+            )
+            .map_err(|e| format!("Failed querying all v31_grants: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let kind_s: String = r.get(8)?;
+                let scope_s: String = r.get(9)?;
+                let ops_s: String = r.get(10)?;
+                let status_s: String = r.get(13)?;
+                let hist_s: String = r.get(14)?;
+                Ok(crate::orchestration::v31_hardening::GrantRecord {
+                    grant_id: r.get(0)?,
+                    host_id: r.get(1)?,
+                    workspace_root: r.get(2)?,
+                    workflow_id: r.get(3)?,
+                    stage_id: r.get(4)?,
+                    step_id: r.get(5)?,
+                    recovery_session_id: r.get(6)?,
+                    grantee_agent: r.get(7)?,
+                    grant_kind: if kind_s == "orchestrator_temp_rescue" {
+                        crate::orchestration::v31_hardening::GrantKind::OrchestratorTempRescue
+                    } else {
+                        crate::orchestration::v31_hardening::GrantKind::StepNormalScope
+                    },
+                    file_scope: serde_json::from_str(&scope_s).unwrap_or_default(),
+                    allowed_operations: serde_json::from_str(&ops_s).unwrap_or_default(),
+                    command_spec: r.get(11)?,
+                    expires_at_ms: r.get(12)?,
+                    status: match status_s.as_str() {
+                        "expired" => crate::orchestration::v31_hardening::GrantStatus::Expired,
+                        "revoked" => crate::orchestration::v31_hardening::GrantStatus::Revoked,
+                        _ => crate::orchestration::v31_hardening::GrantStatus::Active,
+                    },
+                    audit_history: serde_json::from_str(&hist_s).unwrap_or_default(),
+                })
+            })
+            .map_err(|e| format!("Failed mapping all v31_grants: {}", e))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn v31_list_all_evidence(
+        &self,
+    ) -> Result<Vec<crate::orchestration::v31_hardening::EvidenceLedgerRecord>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT evidence_id, workflow_id, stage_id, step_id, attempt_no, operation_id,
+                        agent, plan_version, kind, title, source_digests_json, content_ref, created_at_ms
+                 FROM v31_evidence_ledger ORDER BY created_at_ms ASC",
+            )
+            .map_err(|e| format!("Failed querying all v31_evidence_ledger: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let d_s: String = r.get(10)?;
+                Ok(crate::orchestration::v31_hardening::EvidenceLedgerRecord {
+                    evidence_id: r.get(0)?,
+                    workflow_id: r.get(1)?,
+                    stage_id: r.get(2)?,
+                    step_id: r.get(3)?,
+                    attempt_no: r.get::<_, i64>(4)? as u32,
+                    operation_id: r.get(5)?,
+                    agent: r.get(6)?,
+                    plan_version: r.get::<_, i64>(7)? as u32,
+                    kind: r.get(8)?,
+                    title: r.get(9)?,
+                    source_digests: serde_json::from_str(&d_s).unwrap_or_default(),
+                    content_ref: r.get(11)?,
+                    created_at_ms: r.get(12)?,
+                })
+            })
+            .map_err(|e| format!("Failed mapping all v31_evidence_ledger: {}", e))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn v31_list_all_open_defects(
+        &self,
+    ) -> Result<Vec<(String, String, crate::orchestration::v31_hardening::OpenDefectRecord)>, String>
+    {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT workflow_id, step_id, defect_code, path, detected_at_sha, message, detected_at_ms
+                 FROM v31_open_defects ORDER BY detected_at_ms ASC",
+            )
+            .map_err(|e| format!("Failed querying all v31_open_defects: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    crate::orchestration::v31_hardening::OpenDefectRecord {
+                        defect_code: r.get(2)?,
+                        path: r.get(3)?,
+                        detected_at_sha: r.get(4)?,
+                        message: r.get(5)?,
+                        detected_at_ms: r.get(6)?,
+                    },
+                ))
+            })
+            .map_err(|e| format!("Failed mapping all v31_open_defects: {}", e))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn v31_list_all_commit_candidates(
+        &self,
+    ) -> Result<Vec<(String, String, String, String)>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT candidate_id, status, candidate_digest, payload_json
+                 FROM v31_commit_candidates ORDER BY created_at_ms DESC",
+            )
+            .map_err(|e| format!("Failed querying v31_commit_candidates: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| format!("Failed mapping v31_commit_candidates: {}", e))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn v31_list_commit_hashes_for_workflow(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Vec<(String, String, i64)>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT commit_hash, candidate_id, committed_at_ms
+                 FROM v31_commit_journal WHERE workflow_id = ?1 ORDER BY committed_at_ms DESC",
+            )
+            .map_err(|e| format!("Failed querying v31_commit_journal: {}", e))?;
+        let rows = stmt
+            .query_map(params![workflow_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| format!("Failed mapping v31_commit_journal: {}", e))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn v31_update_commit_candidate_status(
+        &self,
+        candidate_id: &str,
+        status: &str,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE v31_commit_candidates SET status = ?2 WHERE candidate_id = ?1",
+            params![candidate_id, status],
+        )
+        .map_err(|e| format!("Failed updating v31_commit_candidates status: {}", e))?;
+        Ok(())
+    }
+
+    pub fn v31_find_latest_commit_hash(&self, candidate_id: &str) -> Result<Option<String>, String> {
+        let conn = self.connect()?;
+        Ok(conn
+            .query_row(
+                "SELECT commit_hash FROM v31_commit_journal WHERE candidate_id = ?1 ORDER BY committed_at_ms DESC LIMIT 1",
+                params![candidate_id],
+                |r| r.get(0),
+            )
+            .ok())
+    }
 }
 
 #[cfg(test)]

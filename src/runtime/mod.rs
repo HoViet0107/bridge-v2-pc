@@ -1,5 +1,6 @@
 pub mod bridge_docs;
 pub mod commit_luna;
+pub mod v31_ops;
 pub mod translator;
 
 #[cfg(not(test))]
@@ -522,6 +523,7 @@ pub struct RuntimeSnapshot {
     pub retry_backoff_in_flight: bool,
     pub auto_transition_in_flight: bool,
     pub cached_fs: CachedWorkspaceFsInfo,
+    pub v31: v31_ops::V31RuntimeState,
 }
 
 impl RuntimeSnapshot {
@@ -831,6 +833,7 @@ impl RuntimeInner {
                 retry_backoff_in_flight: false,
                 auto_transition_in_flight: false,
                 cached_fs: initial_cached_fs,
+                v31: v31_ops::V31RuntimeState::from_store(store),
             },
             governance,
             orchestration,
@@ -1497,6 +1500,16 @@ impl RuntimeManager {
             #[cfg(test)]
             test_codex_da2_fn: Arc::new(Mutex::new(None)),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_task_for_test(&self, task: OrchestratedTask) {
+        let mut g = self.inner.lock().unwrap();
+        let tid = task.task_id.clone();
+        g.orchestration.tasks.push(task);
+        g.orchestration.control.active_task_id = tid;
+        g.orchestration.control.execution_mode = ExecutionMode::SelectedTaskExecution;
+        g.sync_orchestration_snapshot();
     }
 
     #[cfg(test)]
@@ -3754,6 +3767,24 @@ impl RuntimeManager {
             );
         }
         self.persist_slot(slot_id, workspace);
+        // V3.1 P0-05: Mark any running Orchestrator recovery session for this slot as Interrupted (keep lock until confirmed stopped)
+        let interrupted_rs: Vec<String> = {
+            let g = self.inner.lock().unwrap();
+            let slot_name = slot_id.display_name().to_lowercase();
+            g.snapshot
+                .v31
+                .recovery_sessions
+                .iter()
+                .filter(|r| {
+                    r.status == "running"
+                        && r.orchestrator_agent.to_lowercase().contains(&slot_name)
+                })
+                .map(|r| r.recovery_session_id.clone())
+                .collect()
+        };
+        for rs_id in interrupted_rs {
+            self.v31_mark_recovery_interrupted(workspace, &rs_id);
+        }
         self.emit();
 
         let handle_slot = Arc::clone(self.handles.get(&slot_id).expect("fixed 5 slots"));
@@ -6163,6 +6194,13 @@ impl RuntimeManager {
                 Ok(r) => r,
                 Err(e) => Err(format!("Plan creation worker aborted: {}", e)),
             };
+            if let Ok((ref task, ref ops, _)) = res {
+                let _ = rt_clone.v31_record_initial_plan_metadata(
+                    &task.task_id,
+                    &task.title,
+                    ops.iter().map(|o| o.operation_id.clone()).collect(),
+                );
+            }
             {
                 let mut g = inner.lock().unwrap();
                 g.snapshot.approving_plan_uids.remove(&plan_uid);
@@ -6606,6 +6644,24 @@ impl RuntimeManager {
         }
         let _ = self.store.append_governance_decision(&dec);
         self.persist_slot(slot_id, workspace);
+        // V3.1 P0-05: Mark any running Orchestrator recovery session for this slot as Interrupted (keep lock until confirmed stopped)
+        let interrupted_rs: Vec<String> = {
+            let g = self.inner.lock().unwrap();
+            let slot_name = slot_id.display_name().to_lowercase();
+            g.snapshot
+                .v31
+                .recovery_sessions
+                .iter()
+                .filter(|r| {
+                    r.status == "running"
+                        && r.orchestrator_agent.to_lowercase().contains(&slot_name)
+                })
+                .map(|r| r.recovery_session_id.clone())
+                .collect()
+        };
+        for rs_id in interrupted_rs {
+            self.v31_mark_recovery_interrupted(workspace, &rs_id);
+        }
         self.emit();
         Ok(new_role)
     }
@@ -6691,6 +6747,24 @@ impl RuntimeManager {
         };
         let _ = self.store.append_governance_decision(&decision_rec);
         self.persist_slot(slot_id, workspace);
+        // V3.1 P0-05: Mark any running Orchestrator recovery session for this slot as Interrupted (keep lock until confirmed stopped)
+        let interrupted_rs: Vec<String> = {
+            let g = self.inner.lock().unwrap();
+            let slot_name = slot_id.display_name().to_lowercase();
+            g.snapshot
+                .v31
+                .recovery_sessions
+                .iter()
+                .filter(|r| {
+                    r.status == "running"
+                        && r.orchestrator_agent.to_lowercase().contains(&slot_name)
+                })
+                .map(|r| r.recovery_session_id.clone())
+                .collect()
+        };
+        for rs_id in interrupted_rs {
+            self.v31_mark_recovery_interrupted(workspace, &rs_id);
+        }
         self.emit();
 
         if is_connected && provider == ProviderKind::Agy && !clean_model.is_empty() {
@@ -6812,6 +6886,24 @@ impl RuntimeManager {
         };
         let _ = self.store.append_governance_decision(&decision_rec);
         self.persist_slot(slot_id, workspace);
+        // V3.1 P0-05: Mark any running Orchestrator recovery session for this slot as Interrupted (keep lock until confirmed stopped)
+        let interrupted_rs: Vec<String> = {
+            let g = self.inner.lock().unwrap();
+            let slot_name = slot_id.display_name().to_lowercase();
+            g.snapshot
+                .v31
+                .recovery_sessions
+                .iter()
+                .filter(|r| {
+                    r.status == "running"
+                        && r.orchestrator_agent.to_lowercase().contains(&slot_name)
+                })
+                .map(|r| r.recovery_session_id.clone())
+                .collect()
+        };
+        for rs_id in interrupted_rs {
+            self.v31_mark_recovery_interrupted(workspace, &rs_id);
+        }
         self.emit();
 
         if is_connected && provider == ProviderKind::Agy && !clean_effort.is_empty() {
@@ -7653,6 +7745,31 @@ impl RuntimeManager {
         let _ = self.store.append_governance_decision(&decision_rec);
         if let Some(ap) = consumed_approval {
             let _ = self.store.upsert_governance_approval(&ap);
+        }
+        // V3.1 P0-02/P0-06: Record blocker + ResumeCheckpoint without burning MAX_NO_PROGRESS_ATTEMPTS
+        if !task_id.trim().is_empty()
+            && matches!(
+                eval.outcome,
+                PermissionOutcome::ApprovalRequired | PermissionOutcome::Denied
+            )
+        {
+            let cat = if eval.explanation.to_lowercase().contains("gui") {
+                crate::orchestration::v31_hardening::BlockerCategory::ToolGapGui
+            } else if eval.explanation.to_lowercase().contains("scope")
+                || eval.explanation.to_lowercase().contains("target")
+            {
+                crate::orchestration::v31_hardening::BlockerCategory::OutOfScope
+            } else {
+                crate::orchestration::v31_hardening::BlockerCategory::WaitingPermission
+            };
+            let _ = self.v31_raise_blocker_and_checkpoint(
+                task_id,
+                "",
+                "",
+                "",
+                cat,
+                &eval.explanation,
+            );
         }
         self.emit();
         eval
@@ -10941,17 +11058,75 @@ impl RuntimeManager {
     }
 
     pub fn accept_task_as_user(&self, task_id: &str) -> Result<OrchestratedTask, String> {
-        let (prev_task, task) = {
+        let (prev_task, task, acc_rec) = {
             let mut g = self.inner.lock().unwrap();
             let prev_task = g
                 .orchestration
                 .task(task_id)
                 .cloned()
                 .ok_or_else(|| format!("Task '{}' not found.", task_id))?;
+            // V3.1 P0-01/P0-03: Block user acceptance if V3.1 open defects or blocking pending requests exist
+            let has_open_defects = g
+                .snapshot
+                .v31
+                .open_defects
+                .iter()
+                .any(|d| d.workflow_id == task_id);
+            let has_blocking_pending = g
+                .snapshot
+                .v31
+                .pending_requests
+                .iter()
+                .any(|p| p.workflow_id == task_id && p.blocking);
+            if has_open_defects || has_blocking_pending {
+                let host_id = self.v31_host_id();
+                if let Err(code) = v31_ops::check_v31_transition_gate(
+                    &g.snapshot,
+                    task_id,
+                    "",
+                    "",
+                    "accept_workflow",
+                    "User",
+                    "accept",
+                    &[],
+                    None,
+                    &prev_task.workspace_path,
+                    &host_id,
+                    "",
+                ) {
+                    return Err(format!(
+                        "V31_ACCEPT_BLOCKED ({}): Còn lỗi mở hoặc yêu cầu cấp quyền chưa xử lý.",
+                        code
+                    ));
+                }
+            }
             let t = g.orchestration.record_user_acceptance_and_complete(task_id)?;
+            let pv = g.snapshot.v31.current_plan_version(task_id);
+            let acc_rec = crate::orchestration::v31_hardening::AcceptanceHistoryRecord {
+                acceptance_id: format!(
+                    "ACC-{}",
+                    &Uuid::new_v4().simple().to_string()[..8].to_uppercase()
+                ),
+                workflow_id: task_id.to_string(),
+                plan_version: pv,
+                accepted_at_ms: Utc::now().timestamp_millis(),
+                accepted_by: "User (DA3)".to_string(),
+                note: format!("Nghiệm thu hoàn tất v{} cho '{}'.", pv, t.title),
+            };
+            g.snapshot
+                .v31
+                .acceptance_history
+                .entry(task_id.to_string())
+                .or_default()
+                .push(acc_rec.clone());
+            g.snapshot.v31.business_status.insert(
+                task_id.to_string(),
+                crate::orchestration::v31_hardening::BusinessStatus::Accepted,
+            );
             g.sync_orchestration_snapshot();
-            (prev_task, t)
+            (prev_task, t, acc_rec)
         };
+        let _ = self.store.v31_insert_acceptance_history(&acc_rec);
         if let Err(err) = self.store.upsert_orchestrated_task(&task) {
             let mut g = self.inner.lock().unwrap();
             if let Some(t) = g.orchestration.task_mut(&prev_task.task_id) {
@@ -11840,6 +12015,85 @@ impl OrchestrationRuntimeCtx {
                     "Cannot dispatch while orchestration is '{}' (manual pause requires explicit Resume).",
                     g.orchestration.control.control_state.label()
                 ));
+            }
+            // V3.1 P0-01/P0-06: Enforce centralized fail-closed `authorize_transition` gate on active task before dispatch
+            let active_tid_check = g.orchestration.control.active_task_id.clone();
+            if !active_tid_check.is_empty() {
+                let is_auto = g
+                    .orchestration
+                    .control
+                    .execution_mode
+                    .auto_continues_after_operation();
+                let has_blocking_pending = g
+                    .snapshot
+                    .v31
+                    .pending_requests
+                    .iter()
+                    .any(|p| p.workflow_id == active_tid_check && p.blocking);
+                let has_open_defects = g
+                    .snapshot
+                    .v31
+                    .open_defects
+                    .iter()
+                    .any(|d| d.workflow_id == active_tid_check);
+                if has_blocking_pending || has_open_defects {
+                    let host_id = std::env::var("COMPUTERNAME")
+                        .or_else(|_| std::env::var("HOSTNAME"))
+                        .unwrap_or_else(|_| "local-pc".to_string());
+                    let step_id = g
+                        .snapshot
+                        .v31
+                        .pending_requests
+                        .iter()
+                        .find(|p| p.workflow_id == active_tid_check && p.blocking)
+                        .map(|p| p.step_id.as_str())
+                        .unwrap_or("");
+                    if let Err(code) = v31_ops::check_v31_transition_gate(
+                        &g.snapshot,
+                        &active_tid_check,
+                        "",
+                        step_id,
+                        "dispatch_step",
+                        "Runtime",
+                        "dispatch",
+                        &[],
+                        None,
+                        workspace,
+                        &host_id,
+                        "",
+                    ) {
+                        return Err(format!(
+                            "V31_GATE_BLOCKED ({}): Cần xử lý yêu cầu đang chờ hoặc lỗi mở trước khi tiếp tục.",
+                            code
+                        ));
+                    }
+                }
+                if is_auto {
+                    let no_prog = *g
+                        .snapshot
+                        .v31
+                        .no_progress_counts
+                        .get(&active_tid_check)
+                        .unwrap_or(&0);
+                    if no_prog >= crate::orchestration::v31_hardening::MAX_NO_PROGRESS_ATTEMPTS {
+                        let cancelled = g
+                            .orchestration
+                            .task(&active_tid_check)
+                            .is_some_and(|t| t.state == TaskState::Cancelled);
+                        let outcome = crate::orchestration::v31_hardening::classify_auto_mode_step(
+                            cancelled, true, true, no_prog, false, None, "blocked", true,
+                        );
+                        g.snapshot
+                            .v31
+                            .last_auto_outcome
+                            .insert(active_tid_check.clone(), outcome.clone());
+                        return Err(format!(
+                            "AUTO_MODE_STOPPED ({}): {}",
+                            outcome.action,
+                            outcome.reason.label_vi()
+                        ));
+                    }
+                }
             }
             let mut scope_task = match g.orchestration.control.execution_mode {
                 ExecutionMode::BoundedAutonomousExecution => None,
@@ -16696,19 +16950,6 @@ pub struct ValidatedBridgeDelegation {
     pub target_paths: Vec<String>,
     pub workspace_path: String,
     pub approval_id: String,
-}
-
-pub fn append_subagent_delegation_instruction(user_prompt: &str, workspace: &str) -> String {
-    format!(
-        "{}\n\n[BRIDGE SUBAGENT DELEGATION MODE — CHỈ ÁP DỤNG KHI CÔNG TẮC 'GỌI AGENT CON' ĐANG BẬT Ở KÊNH CHUNG]\n\
-        Hãy chuyển yêu cầu tiếng Việt của người dùng thành ĐÚNG 1 khối JSON theo mẫu dưới đây để Bridge gọi tối đa 1 lượt tới đúng 1 Agent con bên ngoài quy trình (không tự sửa tệp, không tạo Task quy trình, không tự duyệt quyền thay User):\n\
-        ```bridge-delegate\n\
-        {{\n  \"delegation_id\": \"del-<id_duy_nhat>\",\n  \"target_slot\": \"agent6 | hydrogen | neon | carbon | flexible\",\n  \"prompt\": \"<chỉ dẫn rõ ràng cho Agent con trong workspace '{}'>\",\n  \"ambiguous_candidates\": [],\n  \"requires_user_approval\": false,\n  \"permission_kind\": \"ad_hoc_chat | read_workspace | modify_task_target_scope | write_workspace_source\",\n  \"task_id\": \"\",\n  \"target_paths\": [],\n  \"workspace_path\": \"\",\n  \"approval_id\": \"\"\n}}\n\
-        ```\n\
-        Nếu yêu cầu mơ hồ nhiều Agent đích, liệt kê các ứng viên vào `ambiguous_candidates` để Bridge hỏi lại người dùng. Nếu cần quyền ghi/đổi phạm vi task cho Agent 6, đặt `requires_user_approval: true`.",
-        user_prompt.trim(),
-        workspace.trim()
-    )
 }
 
 pub fn parse_and_validate_bridge_delegation(

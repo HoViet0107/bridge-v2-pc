@@ -473,6 +473,121 @@ pub struct MobileWorkflowsDto {
     pub vcp_commit_summary: String,
     pub tasks: Vec<MobileTaskDto>,
     pub active_task_steps: Vec<MobileStepDto>,
+    // V3.1 RC2 pure in-memory projections (`#[serde(default)]` for backwards compatibility)
+    #[serde(default)]
+    pub v31_business_status_label: String,
+    #[serde(default)]
+    pub v31_business_status_tone: String,
+    #[serde(default)]
+    pub v31_code_preservation_label: String,
+    #[serde(default)]
+    pub v31_plan_version: u32,
+    #[serde(default)]
+    pub v31_acceptance_count: usize,
+    #[serde(default)]
+    pub v31_grants: Vec<V31GrantDto>,
+    #[serde(default)]
+    pub v31_recovery_sessions: Vec<V31RecoverySessionDto>,
+    #[serde(default)]
+    pub v31_evidence: Vec<V31EvidenceDto>,
+    #[serde(default)]
+    pub v31_open_defects: Vec<V31DefectDto>,
+    #[serde(default)]
+    pub v31_commit_candidate: Option<V31CommitCandidateDto>,
+    #[serde(default)]
+    pub v31_flowcard_answer: Option<V31FlowcardAnswerDto>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V31GrantDto {
+    pub grant_id: String,
+    pub workflow_id: String,
+    pub step_id: String,
+    pub grantee_agent: String,
+    pub grant_kind: String,
+    pub allowed_operations: Vec<String>,
+    pub file_scope: Vec<String>,
+    pub command_spec: String,
+    pub expires_at_ms: i64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V31RecoverySessionDto {
+    pub recovery_session_id: String,
+    pub workflow_id: String,
+    pub step_id: String,
+    pub orchestrator_agent: String,
+    pub required_op: String,
+    pub reason: String,
+    pub grant_id: String,
+    pub status: String,
+    pub returned_summary: String,
+    pub returned_evidence_id: String,
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V31EvidenceDto {
+    pub evidence_id: String,
+    pub workflow_id: String,
+    pub step_id: String,
+    pub agent: String,
+    pub plan_version: u32,
+    pub kind: String,
+    pub title: String,
+    pub source_digests_count: usize,
+    pub content_ref: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V31DefectDto {
+    pub workflow_id: String,
+    pub step_id: String,
+    pub defect_code: String,
+    pub path: String,
+    pub detected_at_sha: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V31DiffHunkDto {
+    pub hunk_id: String,
+    pub path: String,
+    pub owner_workflow_id: String,
+    pub owned_by_task: bool,
+    pub selected: bool,
+    pub overlapping: bool,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V31CommitCandidateDto {
+    pub candidate_id: String,
+    pub workflow_id: String,
+    pub plan_version: u32,
+    pub acceptance_id: String,
+    pub base_head_sha: String,
+    pub commit_message: String,
+    pub model_id: String,
+    pub effort: String,
+    pub candidate_digest: String,
+    pub status: String,
+    pub last_commit_hash: String,
+    pub user_staged_paths: Vec<String>,
+    pub hunks: Vec<V31DiffHunkDto>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V31FlowcardAnswerDto {
+    pub workflow_id: String,
+    pub step_id: String,
+    pub kind: String,
+    pub verdict: String,
+    pub text: String,
+    pub created_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -647,6 +762,8 @@ pub struct MobileSyncStateDto {
     pub allow_subagent_direct_call: bool,
     #[serde(default)]
     pub domain_revisions: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub v31_mode_suggestion: String,
 }
 
 fn default_v31_chat_mode() -> String {
@@ -3917,6 +4034,7 @@ fn extract_operation_id_from_text(text: &str) -> Option<String> {
     None
 }
 
+#[cfg(test)]
 fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(raw.trim())
         .ok()
@@ -6087,6 +6205,173 @@ pub fn project_mobile_sync_state(
         .unwrap_or_else(|| "gray".to_string());
     let tech_accepted = active_task.is_some_and(|t| t.technical_accepted);
     let user_accepted = active_task.is_some_and(|t| t.user_accepted);
+    let active_wf_id = active_task.map(|t| t.task_id.as_str()).unwrap_or("");
+    let (v31_business_status_label, v31_business_status_tone) = if let Some(t) = active_task {
+        let (lbl, tone) = snap.v31.status_badge(&t.task_id, t.state);
+        (lbl.to_string(), tone.to_string())
+    } else {
+        ("Chưa chạy".to_string(), "gray".to_string())
+    };
+    let v31_code_preservation_label = if !active_wf_id.is_empty() {
+        snap.v31.code_preservation_label(active_wf_id).to_string()
+    } else {
+        "Chưa commit".to_string()
+    };
+    let v31_plan_version = if !active_wf_id.is_empty() {
+        snap.v31.current_plan_version(active_wf_id)
+    } else {
+        1
+    };
+    let v31_acceptance_count = if !active_wf_id.is_empty() {
+        snap.v31
+            .acceptance_history
+            .get(active_wf_id)
+            .map(|v| v.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let now_proj_ms = Utc::now().timestamp_millis();
+    let v31_grants: Vec<V31GrantDto> = snap
+        .v31
+        .grants
+        .iter()
+        .filter(|g| active_wf_id.is_empty() || g.workflow_id == active_wf_id)
+        .take(20)
+        .map(|g| {
+            let eff_status = match g.status {
+                crate::orchestration::v31_hardening::GrantStatus::Revoked => "revoked",
+                crate::orchestration::v31_hardening::GrantStatus::Expired => "expired",
+                crate::orchestration::v31_hardening::GrantStatus::Active
+                    if now_proj_ms >= g.expires_at_ms =>
+                {
+                    "expired"
+                }
+                crate::orchestration::v31_hardening::GrantStatus::Active => "active",
+            };
+            V31GrantDto {
+                grant_id: g.grant_id.clone(),
+                workflow_id: g.workflow_id.clone(),
+                step_id: g.step_id.clone(),
+                grantee_agent: g.grantee_agent.clone(),
+                grant_kind: match g.grant_kind {
+                    crate::orchestration::v31_hardening::GrantKind::OrchestratorTempRescue => {
+                        "orchestrator_temp_rescue".into()
+                    }
+                    crate::orchestration::v31_hardening::GrantKind::StepNormalScope => {
+                        "step_normal_scope".into()
+                    }
+                },
+                allowed_operations: g.allowed_operations.clone(),
+                file_scope: g.file_scope.clone(),
+                command_spec: g.command_spec.clone().unwrap_or_default(),
+                expires_at_ms: g.expires_at_ms,
+                status: eff_status.into(),
+            }
+        })
+        .collect();
+    let v31_recovery_sessions: Vec<V31RecoverySessionDto> = snap
+        .v31
+        .recovery_sessions
+        .iter()
+        .filter(|r| active_wf_id.is_empty() || r.workflow_id == active_wf_id)
+        .take(20)
+        .map(|r| V31RecoverySessionDto {
+            recovery_session_id: r.recovery_session_id.clone(),
+            workflow_id: r.workflow_id.clone(),
+            step_id: r.step_id.clone(),
+            orchestrator_agent: r.orchestrator_agent.clone(),
+            required_op: r.required_op.clone(),
+            reason: r.reason.clone(),
+            grant_id: r.grant_id.clone(),
+            status: r.status.clone(),
+            returned_summary: r.returned_summary.clone(),
+            returned_evidence_id: r.returned_evidence_id.clone(),
+            started_at_ms: r.started_at_ms,
+            finished_at_ms: r.finished_at_ms,
+        })
+        .collect();
+    let v31_evidence: Vec<V31EvidenceDto> = snap
+        .v31
+        .evidence_ledger
+        .iter()
+        .filter(|e| active_wf_id.is_empty() || e.workflow_id == active_wf_id)
+        .rev()
+        .take(30)
+        .map(|e| V31EvidenceDto {
+            evidence_id: e.evidence_id.clone(),
+            workflow_id: e.workflow_id.clone(),
+            step_id: e.step_id.clone(),
+            agent: e.agent.clone(),
+            plan_version: e.plan_version,
+            kind: e.kind.clone(),
+            title: e.title.clone(),
+            source_digests_count: e.source_digests.len(),
+            content_ref: e.content_ref.clone(),
+            created_at_ms: e.created_at_ms,
+        })
+        .collect();
+    let v31_open_defects: Vec<V31DefectDto> = snap
+        .v31
+        .open_defects
+        .iter()
+        .filter(|d| active_wf_id.is_empty() || d.workflow_id == active_wf_id)
+        .take(30)
+        .map(|d| V31DefectDto {
+            workflow_id: d.workflow_id.clone(),
+            step_id: d.step_id.clone(),
+            defect_code: d.defect.defect_code.clone(),
+            path: d.defect.path.clone(),
+            detected_at_sha: d.defect.detected_at_sha.clone(),
+            message: d.defect.message.clone(),
+        })
+        .collect();
+    let v31_commit_candidate: Option<V31CommitCandidateDto> = if !active_wf_id.is_empty() {
+        snap.v31.commit_candidates.get(active_wf_id).map(|ent| {
+            V31CommitCandidateDto {
+                candidate_id: ent.candidate.candidate_id.clone(),
+                workflow_id: ent.candidate.workflow_id.clone(),
+                plan_version: ent.candidate.plan_version,
+                acceptance_id: ent.candidate.acceptance_id.clone(),
+                base_head_sha: ent.candidate.base_head_sha.clone(),
+                commit_message: ent.candidate.commit_message.clone(),
+                model_id: ent.candidate.model_id.clone(),
+                effort: ent.candidate.effort.clone(),
+                candidate_digest: ent.candidate.candidate_digest.clone(),
+                status: ent.status.clone(),
+                last_commit_hash: ent.last_commit_hash.clone(),
+                user_staged_paths: ent.user_staged_paths.clone(),
+                hunks: ent
+                    .available_hunks
+                    .iter()
+                    .map(|h| V31DiffHunkDto {
+                        hunk_id: h.hunk_id.clone(),
+                        path: h.path.clone(),
+                        owner_workflow_id: h.owner_workflow_id.clone(),
+                        owned_by_task: h.owner_workflow_id == active_wf_id,
+                        selected: h.selected,
+                        overlapping: h.overlapping,
+                        preview: h.patch_body.lines().take(6).collect::<Vec<_>>().join("\n"),
+                    })
+                    .collect(),
+            }
+        })
+    } else {
+        None
+    };
+    let v31_flowcard_answer = snap
+        .v31
+        .last_flowcard_answer
+        .as_ref()
+        .filter(|a| active_wf_id.is_empty() || a.workflow_id == active_wf_id)
+        .map(|a| V31FlowcardAnswerDto {
+            workflow_id: a.workflow_id.clone(),
+            step_id: a.step_id.clone(),
+            kind: a.kind.clone(),
+            verdict: a.verdict.clone(),
+            text: a.text.clone(),
+            created_at_ms: a.created_at_ms,
+        });
 
     let workflows = MobileWorkflowsDto {
         control_state: format!("{:?}", ctrl.control_state).to_ascii_lowercase(),
@@ -6131,6 +6416,17 @@ pub fn project_mobile_sync_state(
         vcp_commit_summary,
         tasks: tasks_dto,
         active_task_steps,
+        v31_business_status_label,
+        v31_business_status_tone,
+        v31_code_preservation_label,
+        v31_plan_version,
+        v31_acceptance_count,
+        v31_grants,
+        v31_recovery_sessions,
+        v31_evidence,
+        v31_open_defects,
+        v31_commit_candidate,
+        v31_flowcard_answer,
     };
 
     // Governance rules, approvals & ownerships
@@ -6432,6 +6728,11 @@ pub fn project_mobile_sync_state(
             }
             revs
         },
+        v31_mode_suggestion: snap
+            .v31
+            .last_mode_suggestion
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default(),
     }
 }
 

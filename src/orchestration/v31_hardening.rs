@@ -341,7 +341,7 @@ fn norm_rel_path(raw: &str) -> Result<String, &'static str> {
     Ok(s)
 }
 
-fn norm_agent_id(raw: &str) -> String {
+pub(crate) fn norm_agent_id(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "carbon" | "slot4" | "slot-4" => "carbon".to_string(),
         "carbon orchestrator" | "carbon_orch" | "carbon-orch" => "carbon_orch".to_string(),
