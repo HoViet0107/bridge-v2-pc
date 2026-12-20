@@ -4792,6 +4792,28 @@ fn perm_selected_files_store(
     PERM_SELECTED_FILES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+/// P1-4: Resolve the real active/latest non-cancelled operation ID for a workflow
+/// (avoiding hardcoded `"step-active"` mismatches against `OP-*`-keyed records!).
+fn resolve_active_v31_step_id(snap: &RuntimeSnapshot, active_tid: &str) -> String {
+    if active_tid.is_empty() {
+        return String::new();
+    }
+    snap.orchestration
+        .operations
+        .iter()
+        .rev()
+        .find(|o| o.task_id == active_tid && o.state != OperationState::Cancelled)
+        .or_else(|| {
+            snap.orchestration
+                .operations
+                .iter()
+                .rev()
+                .find(|o| o.task_id == active_tid)
+        })
+        .map(|o| o.operation_id.clone())
+        .unwrap_or_default()
+}
+
 fn compute_v31_ui_fingerprint(snap: &RuntimeSnapshot, active_tid: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -4839,6 +4861,10 @@ fn compute_v31_ui_fingerprint(snap: &RuntimeSnapshot, active_tid: &str) -> u64 {
             hk.selected.hash(&mut h);
         }
     }
+    snap.v31.code_preservation.len().hash(&mut h);
+    if let Some(cp) = snap.v31.code_preservation.get(active_tid) {
+        cp.label_vi().hash(&mut h);
+    }
     if let Some(ref ans) = snap.v31.last_flowcard_answer {
         ans.created_at_ms.hash(&mut h);
         ans.text.len().hash(&mut h);
@@ -4847,6 +4873,7 @@ fn compute_v31_ui_fingerprint(snap: &RuntimeSnapshot, active_tid: &str) -> u64 {
         format!("{:?}", t.state).hash(&mut h);
         t.technical_accepted.hash(&mut h);
         t.user_accepted.hash(&mut h);
+        t.reassessment_required.hash(&mut h);
         t.blocker_reason.hash(&mut h);
     }
     snap.codex_env
@@ -5761,7 +5788,9 @@ fn sync_runtime_projection(
     } else {
         target_slot_id.as_index() as i32 + 1
     };
-    let is_codex_recipient = is_group_chat || target_slot_id == SlotId::Codex;
+    // V3.1 Decision 2.1 / Section 11 (P1-1): ONLY `Kênh chung — Codex` allows user chat input;
+    // every individual agent channel (`01 Codex` .. `08 Carbon Orchestrator`) is strictly read-only history!
+    let is_codex_recipient = is_group_chat;
     ui.set_interaction_slot_dropdown_index(dropdown_idx);
     ui.set_interaction_is_codex_recipient(is_codex_recipient);
 
@@ -10427,7 +10456,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let ws = sel_proj.workspace_path.clone();
             let sid = slot_bound_session_key(snap.slot(target_slot)).to_string();
             if let Some(ui) = ui_weak.upgrade() {
-                if !is_group && target_slot != SlotId::Codex {
+                if !is_group {
                     ui.set_interaction_error_text(SharedString::from(
                         "Kênh chỉ đọc (V3.1) — vui lòng gửi yêu cầu tại Kênh chung — Codex.",
                     ));
@@ -11301,34 +11330,20 @@ fn main() -> Result<(), slint::PlatformError> {
                     let vi = is_vi(&rt_done.snapshot());
                     if let Some(ui) = ui_done.upgrade() {
                         match res {
-                            Ok((t, auto_dispatched_msg)) => {
+                            Ok((t, _auto_dispatched_msg)) => {
                                 ui.set_wf_banner_kind(SharedString::from("info"));
-                                if let Some(d_msg) = auto_dispatched_msg {
-                                    ui.set_wf_banner_text(SharedString::from(if vi {
-                                        format!(
-                                            "Đã ghi nhận tái đánh giá cho {} và tự động tiếp tục Bước Sửa đổi ({}).",
-                                            t.task_id,
-                                            localize_handover_blocker(&d_msg, true)
-                                        )
-                                    } else {
-                                        format!(
-                                            "Reassessment recorded for {} and resumed Revision step ({}).",
-                                            t.task_id, d_msg
-                                        )
-                                    }));
+                                ui.set_wf_banner_text(SharedString::from(if vi {
+                                    format!(
+                                        "Codex đã phân tích nguyên nhân gốc và tạo đề xuất xử lý cho {} — hãy xem ngay trên Flowcard.",
+                                        t.task_id
+                                    )
                                 } else {
-                                    ui.set_wf_banner_text(SharedString::from(if vi {
-                                        format!(
-                                            "Đã ghi nhận tái đánh giá cho {}. Nhấn Chạy Bước để tiếp tục Bước Sửa đổi, hoặc nhấn Chốt Đạt nếu kết quả Kiểm chứng trước đó đã đủ.",
-                                            t.task_id
-                                        )
-                                    } else {
-                                        format!(
-                                            "Reassessment recorded for {}. Click Run Step to continue Revision, or click Accept Verified if prior IndependentVerification already passed.",
-                                            t.task_id
-                                        )
-                                    }));
-                                }
+                                    format!(
+                                        "Codex analyzed the root cause and generated a structured proposal for {} — review it on the Flowcard.",
+                                        t.task_id
+                                    )
+                                }));
+                                sync_v31_projection(&ui, &rt_done.snapshot());
                             }
                             Err(err) => {
                                 ui.set_wf_banner_kind(SharedString::from("error"));
@@ -11578,8 +11593,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
         ui.on_v31_ask_codex_step(move |q| {
-            let tid = rt.snapshot().orchestration.control.active_task_id;
-            let _ = rt.v31_ask_codex_flowcard(&tid, "step-active", q.as_str());
+            let snap = rt.snapshot();
+            let tid = snap.orchestration.control.active_task_id.clone();
+            let step_id = resolve_active_v31_step_id(&snap, &tid);
+            let _ = rt.v31_ask_codex_flowcard(&tid, &step_id, q.as_str());
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_v31_ask_question(SharedString::new());
                 sync_v31_projection(&ui, &rt.snapshot());
@@ -11590,8 +11607,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
         ui.on_v31_recheck_step(move || {
-            let tid = rt.snapshot().orchestration.control.active_task_id;
-            let _ = rt.v31_recheck_flowcard(&tid, "step-active", &std::collections::BTreeMap::new(), &[]);
+            let snap = rt.snapshot();
+            let tid = snap.orchestration.control.active_task_id.clone();
+            let step_id = resolve_active_v31_step_id(&snap, &tid);
+            let _ = rt.v31_recheck_flowcard(&tid, &step_id, &std::collections::BTreeMap::new(), &[]);
             if let Some(ui) = ui_weak.upgrade() {
                 sync_v31_projection(&ui, &rt.snapshot());
             }
@@ -11601,8 +11620,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
         ui.on_v31_analyze_rca(move || {
-            let tid = rt.snapshot().orchestration.control.active_task_id;
-            let _ = rt.v31_analyze_flowcard_rca(&tid, "step-active");
+            let snap = rt.snapshot();
+            let tid = snap.orchestration.control.active_task_id.clone();
+            let step_id = resolve_active_v31_step_id(&snap, &tid);
+            let _ = rt.v31_analyze_flowcard_rca(&tid, &step_id);
             if let Some(ui) = ui_weak.upgrade() {
                 sync_v31_projection(&ui, &rt.snapshot());
             }
@@ -11612,11 +11633,13 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
         ui.on_v31_grant_approve(move |op, ttl| {
-            let tid = rt.snapshot().orchestration.control.active_task_id;
+            let snap = rt.snapshot();
+            let tid = snap.orchestration.control.active_task_id.clone();
+            let step_id = resolve_active_v31_step_id(&snap, &tid);
             let _ = rt.v31_decide_grant(
                 &tid,
                 "",
-                "step-active",
+                &step_id,
                 "Carbon Orchestrator",
                 orchestration::v31_hardening::GrantKind::OrchestratorTempRescue,
                 "approve",
@@ -11636,11 +11659,13 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
         ui.on_v31_grant_deny(move || {
-            let tid = rt.snapshot().orchestration.control.active_task_id;
+            let snap = rt.snapshot();
+            let tid = snap.orchestration.control.active_task_id.clone();
+            let step_id = resolve_active_v31_step_id(&snap, &tid);
             let _ = rt.v31_decide_grant(
                 &tid,
                 "",
-                "step-active",
+                &step_id,
                 "Carbon Orchestrator",
                 orchestration::v31_hardening::GrantKind::OrchestratorTempRescue,
                 "deny",
@@ -11681,26 +11706,76 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
-        ui.on_v31_start_recovery(move |agent| {
+        ui.on_v31_start_recovery(move |arg| {
             let snap = rt.snapshot();
-            let tid = snap.orchestration.control.active_task_id.clone();
-            let scope = snap
-                .orchestration
-                .tasks
+            let arg_s = arg.as_str().trim();
+            // P0-3 & P1-4: If `arg` is an approved Flowcard Permission Request ID, launch the exact
+            // authorized Orchestrator with its real `workflow_id`, `stage_id`, `step_id`, `required_op`,
+            // and `approved_files` (supporting Partial File Approval cleanly)!
+            let res = if let Some(prm) = snap
+                .v31
+                .permission_requests
                 .iter()
-                .find(|t| t.task_id == tid)
-                .map(|t| t.target_paths.clone())
-                .unwrap_or_default();
-            let res = rt.v31_start_orchestrator_recovery(
-                &tid,
-                "",
-                "step-active",
-                agent.as_str(),
-                "gui_control",
-                &scope,
-                None,
-                "Phục hồi từ Inspector PC",
-            );
+                .find(|p| p.request_id == arg_s)
+            {
+                let eff_scope = if !prm.approved_files.is_empty() {
+                    prm.approved_files.clone()
+                } else if !prm.file_scope.is_empty() {
+                    prm.file_scope.clone()
+                } else {
+                    snap.orchestration
+                        .tasks
+                        .iter()
+                        .find(|t| t.task_id == prm.workflow_id)
+                        .map(|t| t.target_paths.clone())
+                        .unwrap_or_default()
+                };
+                let cmd_opt = if prm.command_spec.trim().is_empty() {
+                    None
+                } else {
+                    Some(prm.command_spec.as_str())
+                };
+                let eff_step = if prm.step_id.trim().is_empty() {
+                    resolve_active_v31_step_id(&snap, &prm.workflow_id)
+                } else {
+                    prm.step_id.clone()
+                };
+                let desc = if !prm.work_description.trim().is_empty() {
+                    prm.work_description.as_str()
+                } else {
+                    prm.reason.as_str()
+                };
+                rt.v31_start_orchestrator_recovery(
+                    &prm.workflow_id,
+                    &prm.stage_id,
+                    &eff_step,
+                    &prm.orchestrator_agent,
+                    &prm.required_op,
+                    &eff_scope,
+                    cmd_opt,
+                    desc,
+                )
+            } else {
+                let tid = snap.orchestration.control.active_task_id.clone();
+                let step_id = resolve_active_v31_step_id(&snap, &tid);
+                let scope = snap
+                    .orchestration
+                    .tasks
+                    .iter()
+                    .find(|t| t.task_id == tid)
+                    .map(|t| t.target_paths.clone())
+                    .unwrap_or_default();
+                rt.v31_start_orchestrator_recovery(
+                    &tid,
+                    "",
+                    &step_id,
+                    arg_s,
+                    "gui_control",
+                    &scope,
+                    None,
+                    "Phục hồi từ Inspector PC",
+                )
+            };
             if let Some(ui) = ui_weak.upgrade() {
                 sync_v31_projection(&ui, &rt.snapshot());
                 if let Err(err) = res {

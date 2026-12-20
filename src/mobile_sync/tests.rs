@@ -5462,9 +5462,9 @@ fn fix3_multi_approved_scope_expansions_and_reassessment_gate_unblock_cleanly() 
     let reassess_act = banner
         .actions
         .iter()
-        .find(|a| a.command == "reassess_task")
-        .expect("reassessment banner action must exist");
-    assert!(reassess_act.label.contains("Ghi nhận tái đánh giá ("));
+        .find(|a| a.command == "v31_diagnose_propose")
+        .expect("Codex diagnosis banner action must exist");
+    assert!(reassess_act.label.contains("Codex phân tích"));
     let step_before = dto_before
         .workflows
         .original_steps

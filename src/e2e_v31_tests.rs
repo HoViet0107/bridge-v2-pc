@@ -988,6 +988,10 @@ fn e2e_11_prod_17_step_generalized_gui_product_scope_commit_sync() {
         true,
     );
     let proj_done = crate::runtime::v31_ops::project_flowcard_view(&rt.snapshot(), tid, step_id);
+    assert_eq!(
+        proj_done.state_key, "completed",
+        "P0-5 guard: No duplicate stuck pending PRM-* may leave completed workflow in waiting_permission!"
+    );
     assert!(proj_done.workflow_commit_eligible, "Accepted workflow MUST unlock workflow-level commit bar");
 
     // Step 16: Codex Luna - Low prepares candidate (excluding `unrelated_user.ts`), approves, and commits locally
@@ -1052,6 +1056,7 @@ fn e2e_11_prod_17_step_generalized_gui_product_scope_commit_sync() {
     );
     let pc_proj = crate::runtime::v31_ops::project_flowcard_view(&rt.snapshot(), tid, "");
     let mob_proj = mob_dto.workflows.v31_flowcard_projection.expect("mobile must receive authoritative projection");
+    assert_eq!(pc_proj.state_key, "completed");
     assert_eq!(pc_proj.state_key, mob_proj.state_key);
     assert_eq!(pc_proj.workflow_commit_eligible, mob_proj.workflow_commit_eligible);
     assert_eq!(
@@ -1326,5 +1331,197 @@ fn e2e_13_prod_general_scenarios_restart_luna_runtime_deny_multi_workflow_legacy
     );
     drop(rt3);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression lock for EVERY P0 & P1 defect uncovered by Carbon's independent audit:
+/// - P0-1: Mobile `set_execution_mode` accepts `"auto"` and `"selected_task"`.
+/// - P0-2 + P1-2: Mobile commit approve/execute/reconcile route through `RuntimeManager`, persist approval across restart, and return updated state.
+/// - P0-4: `v31_reconcile_interrupted_lock` transitions interrupted `recovery_sessions` -> `"reconciled"` and exits `Disconnected`.
+/// - P0-6: Post-acceptance plan adjustment (`v1 -> v2`) blocks `Completed`, sets `workflow_commit_eligible=false`, and fails `PLAN_VERSION_NOT_ACCEPTED`.
+/// - P1-1: Individual channel `"codex"` is strictly read-only (`READ_ONLY_CHANNEL`); only `"group"` is writable.
+/// - P1-6: Pre-dispatch SoD blocks verifier before acquiring workspace lock or spawning turn.
+#[test]
+fn e2e_14_carbon_p0_p1_audit_regression_guard() {
+    let (dir, db_path, store, rt, ctrl) = setup_e2e("carbon_p0p1");
+    git_run(&dir, &["init"]);
+    git_run(&dir, &["config", "user.name", "Bridge Audit"]);
+    git_run(&dir, &["config", "user.email", "audit@bridge.local"]);
+    std::fs::write(dir.join("mod.ts"), "export const a = 1;\n").unwrap();
+    git_run(&dir, &["add", "."]);
+    git_run(&dir, &["commit", "-m", "init"]);
+
+    let tid = "TASK-CARBON-P0P1";
+    seed_task(&rt, &store, &dir, tid, TaskState::Completed, vec!["mod.ts".into()], true, true);
+
+    // P0-1: Mobile Auto Mode toggle accepts both "auto" and "selected_task"
+    let r_auto = ctrl.execute_mobile_command("iphone-13", "p01-auto", "set_execution_mode", &json!({"mode": "auto"}));
+    assert!(r_auto.ok, "P0-1: set_execution_mode('auto') must succeed: {}", r_auto.message);
+    let r_sel = ctrl.execute_mobile_command("iphone-13", "p01-sel", "set_execution_mode", &json!({"mode": "selected_task"}));
+    assert!(r_sel.ok, "P0-1: set_execution_mode('selected_task') must succeed: {}", r_sel.message);
+
+    // P1-1: Individual channel "codex" MUST reject direct write with READ_ONLY_CHANNEL
+    let ro_codex = ctrl.execute_mobile_command(
+        "iphone-13",
+        "p11-codex-ro",
+        "send_message",
+        &json!({"target": "codex", "text": "Direct write to 01 Codex must fail"}),
+    );
+    assert!(
+        !ro_codex.ok && ro_codex.message.contains("READ_ONLY_CHANNEL"),
+        "P1-1: Individual 01 Codex channel must be read-only, got: {:?}",
+        ro_codex.message
+    );
+
+    // P0-4: Interrupted recovery session MUST exit `Disconnected` after `v31_reconcile_interrupted_lock`
+    rt.set_slot_connected_for_test(SlotId::NeonOrchestrator, "neon-p04");
+    rt.set_test_live_turn_fn(Arc::new(|_s, _op, _p, _tx| {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        adapters::TurnOutcome {
+            turn_id: "t-p04".into(),
+            end_kind: adapters::TurnEndKind::Interrupted,
+            final_text: String::new(),
+            model_observed: None, effort_observed: None, quota_snapshot: None,
+            error_detail: Some("disconnect".into()),
+            uncertain_dispatch: true, process_exited: false, reused_connection: true,
+        }
+    }));
+    let _ = rt.v31_decide_grant(
+        tid, "STG-1", "step-p04", "Neon Orchestrator",
+        crate::orchestration::v31_hardening::GrantKind::OrchestratorTempRescue,
+        "approve", 30, vec!["gui_control".into()], vec![], None, "", "pc-ui",
+    ).unwrap();
+    let rs = rt.v31_start_orchestrator_recovery(
+        tid, "STG-1", "step-p04", "Neon Orchestrator", "gui_control", &[], None, "Test disconnect P0-4",
+    ).unwrap();
+    rt.v31_mark_recovery_interrupted(&dir.to_string_lossy(), &rs.recovery_session_id);
+    assert_eq!(
+        crate::runtime::v31_ops::project_flowcard_view(&rt.snapshot(), tid, "step-p04").state_key,
+        "disconnected"
+    );
+    rt.v31_reconcile_interrupted_lock(&dir.to_string_lossy(), true).unwrap();
+    let proj_after_rec = crate::runtime::v31_ops::project_flowcard_view(&rt.snapshot(), tid, "step-p04");
+    assert_ne!(
+        proj_after_rec.state_key, "disconnected",
+        "P0-4: Reconciling interrupted lock MUST transition recovery_sessions out of Disconnected!"
+    );
+
+    // P1-6: Pre-dispatch SoD blocks Carbon Orchestrator from self-verifying AFTER it authored ProductSource!
+    // Step 1: Carbon Orchestrator is explicitly granted `write_source` -> `check_agent_write_sod` records
+    // `carbon_orch` in `code_authors` (revoking self-verification authority).
+    let _ = rt.v31_decide_grant(
+        tid, "STG-1", "step-p16", "Carbon Orchestrator",
+        crate::orchestration::v31_hardening::GrantKind::OrchestratorTempRescue,
+        "approve", 30, vec!["write_source".into(), "gui_control".into()], vec!["mod.ts".into()], None, "", "pc-ui",
+    ).unwrap();
+    rt.set_slot_connected_for_test(SlotId::CarbonOrchestrator, "carbon-p16");
+    rt.set_test_live_turn_fn(Arc::new(|_s, _op, _p, _tx| adapters::TurnOutcome {
+        turn_id: "t-p16-write".into(),
+        end_kind: adapters::TurnEndKind::Completed,
+        final_text: "Edited mod.ts under explicit user grant".into(),
+        model_observed: None, effort_observed: None, quota_snapshot: None,
+        error_detail: None, uncertain_dispatch: false, process_exited: false, reused_connection: true,
+    }));
+    let rs_write = rt.v31_start_orchestrator_recovery(
+        tid, "STG-1", "step-p16", "Carbon Orchestrator", "write_source", &["mod.ts".into()], None, "Author write",
+    ).unwrap();
+    for _ in 0..60 {
+        if rt.snapshot().v31.recovery_sessions.iter().any(|r| r.recovery_session_id == rs_write.recovery_session_id && r.status != "running") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    // Step 2: Now Carbon Orchestrator attempts independent verification (`gui_control`) on the SAME workflow ->
+    // MUST be rejected PRE-DISPATCH with `SOD_SELF_VERIFY_BLOCKED` BEFORE acquiring workspace lock!
+    let sod_err = rt
+        .v31_start_orchestrator_recovery(
+            tid, "STG-1", "step-p16", "Carbon Orchestrator", "gui_control", &["mod.ts".into()], None, "Self-verify attempt",
+        )
+        .expect_err("P1-6: Carbon Orchestrator must be blocked PRE-DISPATCH from self-verifying code it authored");
+    assert!(
+        sod_err.contains("SOD_SELF_VERIFY_BLOCKED"),
+        "expected SOD_SELF_VERIFY_BLOCKED, got: {}",
+        sod_err
+    );
+    assert!(
+        !rt.snapshot().v31.locks.locks.contains_key(&dir.to_string_lossy().to_string()),
+        "P1-6: Rejected SoD dispatch must NEVER leave workspace lock acquired"
+    );
+
+    // P0-6: Post-acceptance plan adjustment (v1 -> v2, NeedsReverify) blocks Completed & Luna commit!
+    std::fs::write(dir.join("mod.ts"), "export const a = 2;\n").unwrap();
+    let _adj = rt
+        .v31_adjust_plan_post_acceptance("general", "adjust_plan", tid, "Đổi yêu cầu v2", vec!["mod.ts".into()], "pc-ui")
+        .unwrap();
+    let proj_v2 = crate::runtime::v31_ops::project_flowcard_view(&rt.snapshot(), tid, "");
+    assert_ne!(proj_v2.state_key, "completed", "P0-6: Adjusted plan v2 must NOT show Completed");
+    assert!(!proj_v2.workflow_commit_eligible, "P0-6: Adjusted plan v2 must NOT unlock workflow commit");
+    let err_v2 = rt
+        .v31_prepare_luna_commit_candidate(tid, Some("unaccepted v2"), true, "pc-ui")
+        .expect_err("P0-6: Luna commit MUST reject unaccepted plan v2!");
+    assert!(err_v2.contains("PLAN_VERSION_NOT_ACCEPTED"), "got: {}", err_v2);
+
+    // P0-2 + P1-2: Mobile approve -> PC restart -> Mobile execute -> Lost-ACK reconcile all through RuntimeManager!
+    let tid2 = "TASK-CARBON-COMMIT";
+    seed_task(&rt, &store, &dir, tid2, TaskState::Completed, vec!["mod.ts".into()], true, true);
+    let prep = ctrl.execute_mobile_command(
+        "iphone-13", "p02-prep", "v31_prepare_commit_candidate",
+        &json!({"task_id": tid2, "luna_available": true}),
+    );
+    assert!(prep.ok, "prep failed: {}", prep.message);
+    let cand_id = prep.data.as_ref().unwrap()["candidate"]["candidate_id"].as_str().unwrap().to_string();
+    let cand_dig = prep.data.as_ref().unwrap()["candidate"]["candidate_digest"].as_str().unwrap().to_string();
+
+    let app = ctrl.execute_mobile_command(
+        "iphone-13", "p02-app", "v31_approve_commit_candidate",
+        &json!({"candidate_id": cand_id, "candidate_digest": cand_dig}),
+    );
+    assert!(app.ok, "P0-2: mobile approve failed: {}", app.message);
+    assert_eq!(
+        rt.snapshot().v31.commit_candidates.get(tid2).unwrap().status,
+        "approved",
+        "P0-2: mobile approve MUST update RuntimeManager in-memory commit_candidates immediately!"
+    );
+
+    // Simulate FULL PC restart (P1-2): reload StateStore + new RuntimeManager + new MobileSyncController
+    drop(ctrl);
+    drop(rt);
+    drop(store);
+    let store2 = StateStore::open_at(db_path.clone()).unwrap();
+    let rt2 = Arc::new(RuntimeManager::new(store2.clone(), Arc::new(|_| {})).unwrap());
+    let ctrl2 = MobileSyncController::new(Arc::clone(&rt2), store2.clone(), db_path.to_string_lossy().to_string());
+    assert!(
+        rt2.snapshot().v31.commit_approvals.contains_key(&cand_id),
+        "P1-2: CommitApproval MUST rehydrate across PC restart!"
+    );
+
+    // Execute via Mobile AFTER restart -> succeeds & updates RuntimeManager in-memory state to "committed"!
+    let exec = ctrl2.execute_mobile_command(
+        "iphone-13", "p02-exec-post-restart", "v31_execute_luna_commit",
+        &json!({
+            "candidate_id": cand_id,
+            "request_id": "req-p02-restart",
+            "luna_available": true
+        }),
+    );
+    assert!(exec.ok, "P0-2/P1-2: mobile execute after restart failed: {}", exec.message);
+    assert_eq!(
+        rt2.snapshot().v31.commit_candidates.get(tid2).unwrap().status,
+        "committed",
+        "P0-2: mobile execute MUST update RuntimeManager state to committed!"
+    );
+
+    // Mobile reconcile with empty request_id (simulating iOS app restart clearing in-memory map) still finds committed hash & returns inline state!
+    let rec = ctrl2.execute_mobile_command(
+        "iphone-13", "p02-reconcile", "v31_reconcile_commit",
+        &json!({"candidate_id": cand_id, "request_id": ""}),
+    );
+    assert!(rec.ok, "P0-2: reconcile failed: {}", rec.message);
+    assert_eq!(rec.data.as_ref().unwrap()["committed"], true);
+    assert!(rec.state.is_some(), "P0-2: v31_reconcile_commit MUST return inline updated state!");
+
+    drop(ctrl2);
+    drop(rt2);
+    drop(store2);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -167,7 +167,7 @@ export component AgentsPage inherits VerticalLayout {
                     min-height: 0px;
                     content-width: self.width;
                 VerticalLayout {
-                    spacing: 7px;
+                    spacing: 5px;
 
                     Text {
                         text: I18n.vi ? "Đội hình điều phối (01–05)" : "Orchestration Roster (01–05)";
@@ -180,7 +180,7 @@ export component AgentsPage inherits VerticalLayout {
                         spacing: 0px;
                         if idx < 5: Rectangle {
                             property <bool> sel: idx == root.selected-agent-index;
-                            height: 50px;
+                            height: 44px;
                             border-radius: 10px;
                             border-width: sel ? 1.5px : 1px;
                             border-color: sel ? Theme.accent-blue : Theme.border-subtle;
@@ -405,8 +405,8 @@ export component AgentsPage inherits VerticalLayout {
 
                         Text {
                             text: I18n.vi
-                                ? "Mở trang Tương tác để xem lịch sử và tiếp tục hội thoại trực tiếp với Slot này."
-                                : "Open the Interaction page to view history and continue conversations.";
+                                ? "Mở trang Tương tác để xem lịch sử Slot này hoặc gửi yêu cầu tại Kênh chung — Codex."
+                                : "Open Interaction to view this Slot's read-only history or chat in General — Codex.";
                             font-size: 10.5px;
                             color: Theme.text-secondary;
                             wrap: word-wrap;

@@ -104,7 +104,9 @@ impl SlotId {
     }
 
     pub fn is_read_only_channel(self) -> bool {
-        !matches!(self, SlotId::Codex)
+        // V3.1 Decision 2.1 / Section 11: ONLY `Kênh chung — Codex` allows user chat input;
+        // every individual agent channel (01 Codex .. 08 Carbon Orchestrator) is read-only history!
+        true
     }
 
     pub fn is_workflow_slot(self) -> bool {
@@ -418,7 +420,7 @@ impl AgentSlotRuntimeView {
                     "AGY ACP 1.6 · Orchestrator (Carbon) · session/resume · loadSession · Kiểm chứng độc lập GUI/WAV & bằng chứng (cấp quyền TTL)".into()
                 }
                 SlotId::Codex => {
-                    "Codex CLI · Điều phối Kênh chung (4 chế độ V3.1) · Không sửa mã trực tiếp".into()
+                    "Codex CLI · Điều phối Kênh chung (5 chế độ V3.1) · Không sửa mã trực tiếp".into()
                 }
                 _ => {
                     "AGY ACP 1.6 · session/resume · loadSession · Kênh lịch sử chỉ đọc".into()
@@ -10654,6 +10656,21 @@ impl OrchestrationRuntimeCtx {
                         &format!("{} requested revision: {}", op_rec.kind.short_label(), verdict_reason),
                         reassess_threshold,
                     );
+                    // P1-7: Feed real no-progress AttemptMetrics into Auto Mode evaluator on revision verdict too
+                    let rev_metrics = crate::orchestration::v31_hardening::AttemptMetrics {
+                        tests_passed: 0,
+                        tests_failed: 1,
+                        tree_sha: finalized_candidate_json.clone(),
+                        error_code: verdict_reason.clone(),
+                    };
+                    let _ = v31_ops::v31_evaluate_auto_mode_locked(
+                        &mut g,
+                        &task_id,
+                        Some(rev_metrics),
+                        true,
+                        true,
+                        "failed",
+                    );
                     if let Ok(enqueued) = g
                         .orchestration
                         .enqueue_bounded_revision_cycle(&task_id, op_id)
@@ -10687,11 +10704,28 @@ impl OrchestrationRuntimeCtx {
                     let reason = error_detail
                         .clone()
                         .unwrap_or_else(|| "Revision/verification failed".into());
-                    g.orchestration.record_revision_failure_with_threshold(
+                    let updated_fail = g.orchestration.record_revision_failure_with_threshold(
                         &task_id,
                         &reason,
                         reassess_threshold,
-                    )
+                    );
+                    // P1-7: Feed real no-progress AttemptMetrics into Auto Mode evaluator so 3 consecutive
+                    // no-progress turns halt Auto Mode deterministically at MAX_NO_PROGRESS_ATTEMPTS = 3!
+                    let metrics = crate::orchestration::v31_hardening::AttemptMetrics {
+                        tests_passed: 0,
+                        tests_failed: 1,
+                        tree_sha: finalized_candidate_json.clone(),
+                        error_code: reason.clone(),
+                    };
+                    let _ = v31_ops::v31_evaluate_auto_mode_locked(
+                        &mut g,
+                        &task_id,
+                        Some(metrics),
+                        true,
+                        true,
+                        "failed",
+                    );
+                    updated_fail
                 } else if let Some(task) = g.orchestration.task_mut(&task_id) {
                     match op_rec.state {
                         OperationState::Completed => {
@@ -11035,7 +11069,7 @@ fn sync_task_bridge_docs_shared(
 
 impl RuntimeManager {
     /// Triggers mandatory reassessment after consecutive revision failures (`IV.8`, `5.4.2`, `Stage 4B AUD-22` atomic tx + rollback).
-    pub fn reassess_orchestrated_task(
+    pub(crate) fn reassess_orchestrated_task(
         &self,
         task_id: &str,
         rationale: &str,

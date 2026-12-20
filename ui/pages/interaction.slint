@@ -2383,8 +2383,12 @@ export component InteractionPage inherits Rectangle {
                             : ("Codex will analyze '" + root.selected-project-name + "' & return an interactive Workflow Plan Card."))
                         : root.chat-mode == "survey"
                         ? (I18n.vi
-                            ? "Chế độ Khảo sát: chỉ đọc và phân tích, không tự tạo workflow."
-                            : "Survey mode: read-only analysis, no workflow auto-creation.")
+                            ? "Chế độ Khảo sát: chỉ đọc và phân tích (kể cả nghiên cứu công nghệ ngoài dự án), không tự sửa mã hay tạo workflow."
+                            : "Survey mode: read-only codebase & external tech research, no code edits or workflow auto-creation.")
+                        : root.chat-mode == "quality_check"
+                        ? (I18n.vi
+                            ? "Chế độ Kiểm tra chất lượng: chỉ đọc đối với mã sản phẩm, tạo báo cáo & đề xuất kế hoạch khi có phát hiện (không tự sửa mã)."
+                            : "Quality & Security Check mode: read-only audit, produces persistent report & plan proposal without editing code.")
                         : root.chat-mode == "adjust_plan"
                         ? (I18n.vi
                             ? "Chế độ Điều chỉnh kế hoạch: đề xuất thay đổi cho kế hoạch hiện có (không tự chạy)."

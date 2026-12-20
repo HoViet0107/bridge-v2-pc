@@ -5205,12 +5205,6 @@ pub fn project_mobile_sync_state(
         task_ops.sort_by_key(|o| o.sequence_order);
 
         let needs_reassessment = task.reassessment_required && !task.reassessment_completed;
-        let reassessment_budget_label = snap
-            .budgets
-            .iter()
-            .find(|b| b.key == "reassessment")
-            .map(|b| format!("{}/{}", b.used, clamp_shared_budget_limit(b.limit)))
-            .unwrap_or_else(|| "0/2".to_string());
         let gates_eval = snap.orchestration.last_handover_eval.as_ref();
 
         for op in &task_ops {
@@ -5564,45 +5558,41 @@ pub fn project_mobile_sync_state(
             banner_text = if let Some(path_count) = approved_scope_len {
                 if vi {
                     format!(
-                        "Đã lưu phạm vi · {} tệp, nhưng {} đang cần xác nhận Tái đánh giá ({} lần sửa liên tiếp · hạn mức {}). Bấm 'Ghi nhận tái đánh giá' trước rồi mới bấm 'Chạy bước sửa'.",
+                        "Đã lưu phạm vi · {} tệp, nhưng {} đang tạm dừng sau {} lần sửa chưa đạt. Hãy để Codex phân tích nguyên nhân gốc và đề xuất hướng xử lý trước khi chạy tiếp.",
                         path_count,
                         task.task_id,
-                        task.consecutive_revision_failures.max(1),
-                        reassessment_budget_label
+                        task.consecutive_revision_failures.max(1)
                     )
                 } else {
                     format!(
-                        "Scope saved · {} file(s), but {} requires Reassessment ({} consecutive revisions · budget {}). Confirm Reassessment first, then click 'Run Repair Step'.",
+                        "Scope saved · {} file(s), but {} paused after {} unsuccessful turns. Run Codex root-cause diagnosis & proposal before continuing.",
                         path_count,
                         task.task_id,
-                        task.consecutive_revision_failures.max(1),
-                        reassessment_budget_label
+                        task.consecutive_revision_failures.max(1)
                     )
                 }
             } else if !task.blocker_reason.trim().is_empty() {
                 task.blocker_reason.clone()
             } else if vi {
                 format!(
-                    "{} đã chạm ngưỡng {} lần sửa đổi liên tiếp — cần xác nhận Tái đánh giá ({}) hoặc Chốt Đạt (DA3).",
-                    task.task_id, task.consecutive_revision_failures, reassessment_budget_label
+                    "{} đã tạm dừng sau {} lần sửa chưa đạt — hãy bấm 'Codex phân tích & đề xuất xử lý' để xác định nguyên nhân gốc.",
+                    task.task_id, task.consecutive_revision_failures
                 )
             } else {
                 format!(
-                    "{} reached {} consecutive revisions — confirm Reassessment ({}) or DA3 Fast-Accept.",
-                    task.task_id, task.consecutive_revision_failures, reassessment_budget_label
+                    "{} paused after {} consecutive unsuccessful turns — run Codex Diagnosis & Proposal to identify the root cause.",
+                    task.task_id, task.consecutive_revision_failures
                 )
             };
-            let reassess_btn_vi = format!("Ghi nhận tái đánh giá ({})", reassessment_budget_label);
-            let reassess_btn_en = format!("Confirm Reassessment ({})", reassessment_budget_label);
             let mut actions = vec![mk_action(
                 "reassess",
-                &reassess_btn_vi,
-                &reassess_btn_en,
-                "Đang tái đánh giá...",
-                "Reassessing...",
+                "Codex phân tích & đề xuất xử lý",
+                "Codex Diagnose & Propose",
+                "Codex đang phân tích...",
+                "Codex analyzing...",
                 "primary",
-                "reassess_task",
-                json!({ "task_id": task.task_id }),
+                "v31_diagnose_propose",
+                json!({ "workflow_id": task.task_id, "step_id": "" }),
                 None,
                 None,
                 !action_busy,
@@ -6284,32 +6274,9 @@ pub fn project_mobile_sync_state(
             } else {
                 format!("Workflow {} is completed and accepted.", task.task_id)
             };
-            let mut actions = Vec::new();
-            if can_vcp_commit {
-                actions.push(mk_action(
-                    "vcp_commit",
-                    "💾 Tạo VCP Local Commit",
-                    "💾 Record VCP Local Commit",
-                    "Đang tạo commit...",
-                    "Committing...",
-                    "primary",
-                    "vcp_local_commit",
-                    json!({ "task_id": task.task_id }),
-                    Some(if vi {
-                        format!(
-                            "Tạo bản ghi Git Commit nội bộ (VCP — không tự động git push) cho các tệp mục tiêu của {}?",
-                            task.task_id
-                        )
-                    } else {
-                        format!(
-                            "Create a local-only VCP Git commit (never auto-pushes) for {} target files?",
-                            task.task_id
-                        )
-                    }),
-                    None,
-                    !action_busy,
-                ));
-            }
+            // P1-8: Commit is triggered exclusively from the single Workflow-level Luna-Low Commit Bar
+            // (`v31_workflow_commit_eligible`) — never duplicate a second legacy VCP button on the Completed banner!
+            let actions: Vec<MobileBannerActionDto> = Vec::new();
             banner = Some(MobileBannerDto {
                 kind: banner_kind.clone(),
                 tone: "green".to_string(),

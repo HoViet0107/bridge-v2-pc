@@ -213,6 +213,11 @@ fn compute_milestone_fingerprint(snap: &RuntimeSnapshot) -> u64 {
         v.status.hash(&mut h);
         v.last_commit_hash.hash(&mut h);
     }
+    snap.v31.code_preservation.len().hash(&mut h);
+    for (k, v) in &snap.v31.code_preservation {
+        k.hash(&mut h);
+        v.label_vi().hash(&mut h);
+    }
     if let Some(ref ans) = snap.v31.last_flowcard_answer {
         ans.created_at_ms.hash(&mut h);
         ans.verdict.hash(&mut h);
@@ -451,7 +456,6 @@ struct HubState {
     known_plan_proposals: HashMap<String, WorkflowPlanProposal>,
     seen_translation_errors: HashMap<String, String>,
     domain_revisions: std::collections::BTreeMap<String, u64>,
-    commit_locks: crate::orchestration::v31_hardening::WorkspaceLockTable,
     sync_hub: crate::orchestration::v31_hardening::SyncHubState,
 }
 
@@ -573,7 +577,6 @@ impl MobileSyncController {
                 known_plan_proposals: initial_plans,
                 seen_translation_errors: initial_snap.translation_errors.clone(),
                 domain_revisions: initial_revs.clone(),
-                commit_locks: crate::orchestration::v31_hardening::WorkspaceLockTable::default(),
                 sync_hub: crate::orchestration::v31_hardening::SyncHubState {
                     server_seq: 1,
                     domain_revisions: initial_revs,
@@ -2300,7 +2303,6 @@ impl MobileSyncController {
                 | "v31_ask_codex_step"
                 | "v31_recheck_step"
                 | "v31_analyze_rca"
-                | "v31_reconcile_commit"
                 | "v31_set_device_view"
                 | "test_mobile_push"
         );
@@ -2642,9 +2644,12 @@ impl MobileSyncController {
                 if call_subagent {
                     return Err("Tính năng 'Gọi agent con trực tiếp' đã bị loại bỏ theo V3.1. Hãy gửi yêu cầu tại Kênh chung — Codex.".into());
                 }
-                let is_group = target_raw.eq_ignore_ascii_case("group") || target_raw.is_empty();
-                // V3.1 Decision 2.1: ONLY `Kênh chung — Codex` (`group`) allows input; agent channels are read-only history!
-                let channel_for_v31 = if is_group || slot == SlotId::Codex {
+                let is_group = target_raw.eq_ignore_ascii_case("group")
+                    || target_raw.eq_ignore_ascii_case("general")
+                    || target_raw.is_empty();
+                // V3.1 Decision 2.1 / Section 11 (P1-1): ONLY `Kênh chung — Codex` (`group`/`general`) allows input;
+                // every individual agent channel (`01 Codex` .. `08 Carbon Orchestrator`) is strictly read-only history!
+                let channel_for_v31 = if is_group {
                     "general"
                 } else {
                     slot.id_str()
@@ -2838,7 +2843,7 @@ impl MobileSyncController {
                 let mode = match raw.as_str() {
                     "read_only" | "review_only" => ExecutionMode::ReviewOnly,
                     "manual" | "manual_task" => ExecutionMode::ManualTaskExecution,
-                    "selected_task" => ExecutionMode::SelectedTaskExecution,
+                    "selected_task" | "auto" => ExecutionMode::SelectedTaskExecution,
                     "bounded_auto" | "bounded_autonomous" => {
                         ExecutionMode::BoundedAutonomousExecution
                     }
@@ -2973,10 +2978,10 @@ impl MobileSyncController {
                 let ctrl_cb = Arc::clone(self);
                 rt.spawn_reassess_task_async(tid, ws, move |res| {
                     if let Err(e) = res {
-                        ctrl_cb.notify_async_error("Tái đánh giá quy trình", e);
+                        ctrl_cb.notify_async_error("Phân tích điểm chặn bởi Codex", e);
                     }
                 })?;
-                Ok(("Đang ghi nhận tái đánh giá & tiếp tục...".into(), None))
+                Ok(("Codex đang phân tích nguyên nhân gốc và lập đề xuất xử lý...".into(), None))
             }
             "accept_task_tech" => {
                 let tid = self.resolve_target_task_id(&snap, payload)?;
@@ -3001,10 +3006,7 @@ impl MobileSyncController {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                let luna_available = payload
-                    .get("luna_available")
-                    .and_then(Value::as_bool)
-                    .unwrap_or_else(|| rt.v31_is_luna_low_runtime_available());
+                let luna_available = resolve_luna_available_for_mobile(rt, payload);
                 if !cand_id.is_empty() && !req_id.is_empty() {
                     let res = rt.v31_execute_luna_commit(
                         cand_id,
@@ -3831,11 +3833,8 @@ impl MobileSyncController {
                 if ws_path.is_empty() || !is_registered {
                     return Err("UNREGISTERED_WORKSPACE: workspace_path không thuộc dự án đã đăng ký.".into());
                 }
-                // Fail-closed defaults: NEVER default accepted_plan_version or evidence_all_valid to passing!
-                let luna_available = payload
-                    .get("luna_available")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                // Fail-closed defaults: NEVER trust client-spoofed `luna_available` in production (P1-3)!
+                let luna_available = resolve_luna_available_for_mobile(rt, payload);
                 let plan_version = payload
                     .get("plan_version")
                     .and_then(Value::as_u64)
@@ -3920,41 +3919,21 @@ impl MobileSyncController {
                 ))
             }
             "v31_approve_commit_candidate" => {
+                // P0-2: Route strictly through RuntimeManager so RAM commit_candidates/commit_approvals,
+                // SQLite approval_json, and live WS emit stay 100% authoritative and synchronized!
                 let cid = payload.get("candidate_id").and_then(Value::as_str).unwrap_or("");
                 let cdig = payload.get("candidate_digest").and_then(Value::as_str).unwrap_or("");
-                let (_, db_digest, raw_json) = self
-                    .store
-                    .v31_get_commit_candidate(cid)?
-                    .ok_or_else(|| "CANDIDATE_NOT_FOUND".to_string())?;
-                if db_digest != cdig {
-                    return Err("CANDIDATE_STALE: digest không khớp bản đã lưu trong SQLite.".into());
-                }
-                let cand: crate::runtime::commit_luna::CommitCandidate =
-                    serde_json::from_str(&raw_json).map_err(|e| e.to_string())?;
-                let approval = crate::runtime::commit_luna::approve_commit_candidate(
-                    &cand, cid, cdig, device_id,
-                )
-                .map_err(|e| e.to_string())?;
-                self.store.v31_save_commit_candidate(
-                    &cand.candidate_id,
-                    &cand.workflow_id,
-                    cand.plan_version,
-                    &cand.acceptance_id,
-                    &cand.base_head_sha,
-                    &cand.commit_message,
-                    &cand.candidate_fingerprint,
-                    &cand.candidate_digest,
-                    &raw_json,
-                    "approved",
-                    cand.created_at_ms,
-                )?;
+                let approval = rt.v31_approve_luna_commit_candidate(cid, cdig, device_id)?;
                 Ok((
-                    format!("Đã duyệt candidate {}.", cand.candidate_id),
+                    format!("Đã duyệt gói commit {}.", approval.candidate_id),
                     Some(serde_json::to_value(&approval).unwrap_or_else(|_| json!({}))),
                 ))
             }
             "v31_execute_luna_commit" => {
-                let cid = payload.get("candidate_id").and_then(Value::as_str).unwrap_or("");
+                // P0-2 & P1-3: Route strictly through RuntimeManager so Single-Writer workspace lock
+                // (`rt.inner.snapshot.v31.locks`), `task.workspace_path`, `commit_candidates`,
+                // `code_preservation`, and real runtime Luna availability are 100% unified across PC & Mobile!
+                let cid = payload.get("candidate_id").and_then(Value::as_str).unwrap_or("").trim();
                 let req_id = payload
                     .get("request_id")
                     .and_then(Value::as_str)
@@ -3963,75 +3942,23 @@ impl MobileSyncController {
                 if req_id.is_empty() {
                     return Err("MISSING_REQUEST_ID".into());
                 }
-                let selected_ws = snap
-                    .registered_projects
-                    .iter()
-                    .find(|p| p.is_selected)
-                    .map(|p| p.workspace_path.clone())
-                    .unwrap_or_default();
-                let ws_path = payload
-                    .get("workspace_path")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .unwrap_or(selected_ws);
-                if ws_path.is_empty()
-                    || !snap
-                        .registered_projects
-                        .iter()
-                        .any(|p| p.workspace_path.eq_ignore_ascii_case(&ws_path))
-                {
-                    return Err("UNREGISTERED_WORKSPACE: workspace_path không thuộc dự án đã đăng ký.".into());
+                // Optional message/plan-version tamper guard when supplied by caller
+                if let Some((_st, _dig, raw_json)) = self.store.v31_get_commit_candidate(cid)? {
+                    if let Ok(cand) = serde_json::from_str::<crate::runtime::commit_luna::CommitCandidate>(&raw_json) {
+                        if let Some(cur_msg) = payload.get("current_commit_message").and_then(Value::as_str) {
+                            if !cur_msg.trim().is_empty() && cur_msg.trim() != cand.commit_message.trim() {
+                                return Err("COMMIT_MESSAGE_DRIFT: Nội dung commit không khớp bản đã duyệt.".into());
+                            }
+                        }
+                        if let Some(cur_pv) = payload.get("current_plan_version").and_then(Value::as_u64) {
+                            if (cur_pv as u32) != cand.plan_version {
+                                return Err("PLAN_VERSION_DRIFT: Phiên bản kế hoạch không khớp bản đã duyệt.".into());
+                            }
+                        }
+                    }
                 }
-                let (status_s, db_digest, raw_json) = self
-                    .store
-                    .v31_get_commit_candidate(cid)?
-                    .ok_or_else(|| "CANDIDATE_NOT_FOUND".to_string())?;
-                let cand: crate::runtime::commit_luna::CommitCandidate =
-                    serde_json::from_str(&raw_json).map_err(|e| e.to_string())?;
-                if cand.candidate_digest != db_digest {
-                    return Err("CANDIDATE_TAMPERED: digest JSON không khớp cột SQLite.".into());
-                }
-                let approval = if status_s == "approved" {
-                    Some(crate::runtime::commit_luna::CommitApproval {
-                        candidate_id: cand.candidate_id.clone(),
-                        candidate_digest: db_digest,
-                        approved_at_ms: Utc::now().timestamp_millis(),
-                        approved_by: device_id.to_string(),
-                    })
-                } else {
-                    None
-                };
-                // Fail-closed: require explicit current_commit_message, current_plan_version & luna_available!
-                let cur_msg = payload
-                    .get("current_commit_message")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "MISSING_CURRENT_COMMIT_MESSAGE".to_string())?;
-                let cur_pv = payload
-                    .get("current_plan_version")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| "MISSING_CURRENT_PLAN_VERSION".to_string())? as u32;
-                let luna_available = payload
-                    .get("luna_available")
-                    .and_then(Value::as_bool)
-                    .unwrap_or_else(|| rt.v31_is_luna_low_runtime_available());
-                // Shared PC-wide Single-Writer lock table (NOT ephemeral per-call!)
-                let res = {
-                    let mut h = self.hub.lock().unwrap();
-                    crate::runtime::commit_luna::execute_local_commit(
-                        std::path::Path::new(&ws_path),
-                        &self.store,
-                        &mut h.commit_locks,
-                        &cand,
-                        approval.as_ref(),
-                        cur_msg,
-                        cur_pv,
-                        req_id,
-                        luna_available,
-                        false,
-                    )
-                };
+                let luna_available = resolve_luna_available_for_mobile(rt, payload);
+                let res = rt.v31_execute_luna_commit(cid, req_id, luna_available, false, device_id)?;
                 if !res.ok {
                     return Err(format!(
                         "{}: {}",
@@ -4039,19 +3966,6 @@ impl MobileSyncController {
                         res.message
                     ));
                 }
-                let _ = self.store.v31_save_commit_candidate(
-                    &cand.candidate_id,
-                    &cand.workflow_id,
-                    cand.plan_version,
-                    &cand.acceptance_id,
-                    &cand.base_head_sha,
-                    &cand.commit_message,
-                    &cand.candidate_fingerprint,
-                    &cand.candidate_digest,
-                    &raw_json,
-                    "committed",
-                    cand.created_at_ms,
-                );
                 Ok((
                     res.message.clone(),
                     Some(serde_json::to_value(&res).unwrap_or_else(|_| json!({}))),
@@ -4073,10 +3987,7 @@ impl MobileSyncController {
             "v31_prepare_commit_candidate" => {
                 let tid = self.resolve_target_task_id(&snap, payload)?;
                 let msg_ov = payload.get("commit_message").and_then(Value::as_str);
-                let luna_available = payload
-                    .get("luna_available")
-                    .and_then(Value::as_bool)
-                    .unwrap_or_else(|| rt.v31_is_luna_low_runtime_available());
+                let luna_available = resolve_luna_available_for_mobile(rt, payload);
                 let entry = rt.v31_prepare_luna_commit_candidate(
                     &tid,
                     msg_ov,
@@ -4100,10 +4011,7 @@ impl MobileSyncController {
                             .collect()
                     })
                     .unwrap_or_default();
-                let luna_available = payload
-                    .get("luna_available")
-                    .and_then(Value::as_bool)
-                    .unwrap_or_else(|| rt.v31_is_luna_low_runtime_available());
+                let luna_available = resolve_luna_available_for_mobile(rt, payload);
                 let entry = rt.v31_select_candidate_hunks(
                     &tid,
                     &hunk_ids,
@@ -4301,25 +4209,56 @@ impl MobileSyncController {
                 ))
             }
             "v31_reconcile_commit" => {
-                let req_id = payload.get("request_id").and_then(Value::as_str).unwrap_or("");
+                // P0-2: Route through `rt.v31_reconcile_luna_commit` when `candidate_id` is present
+                // (or resolvable from active workflow) so `lost_ack -> committed` updates RAM, SQLite, & emits!
+                let cid_raw = payload
+                    .get("candidate_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let req_id = payload.get("request_id").and_then(Value::as_str).unwrap_or("").trim();
                 let fp = payload
                     .get("candidate_fingerprint")
                     .and_then(Value::as_str)
-                    .unwrap_or("");
-                let hit = crate::runtime::commit_luna::reconcile_commit_after_disconnect(
-                    &self.store,
-                    req_id,
-                    fp,
-                );
-                match hit {
-                    Some(hash) => Ok((
-                        format!("Đã đối soát commit cục bộ #{}.", hash),
-                        Some(json!({"committed": true, "commit_hash": hash})),
-                    )),
-                    None => Ok((
-                        "Chưa ghi nhận commit trong commitJournal — an toàn để thử lại.".into(),
-                        Some(json!({"committed": false})),
-                    )),
+                    .unwrap_or("")
+                    .trim();
+                let resolved_cid = if !cid_raw.is_empty() {
+                    cid_raw
+                } else {
+                    let active_tid = snap.orchestration.control.active_task_id.as_str();
+                    snap.v31
+                        .commit_candidates
+                        .get(active_tid)
+                        .map(|e| e.candidate.candidate_id.clone())
+                        .unwrap_or_default()
+                };
+                if !resolved_cid.is_empty() {
+                    let res = rt.v31_reconcile_luna_commit(&resolved_cid, req_id)?;
+                    Ok((
+                        res.message.clone(),
+                        Some(json!({
+                            "committed": res.ok,
+                            "commit_hash": res.commit_hash,
+                            "status": res.status.label_vi()
+                        })),
+                    ))
+                } else {
+                    let hit = crate::runtime::commit_luna::reconcile_commit_after_disconnect(
+                        &self.store,
+                        req_id,
+                        fp,
+                    );
+                    match hit {
+                        Some(hash) => Ok((
+                            format!("Đã đối soát commit cục bộ #{}.", hash),
+                            Some(json!({"committed": true, "commit_hash": hash})),
+                        )),
+                        None => Ok((
+                            "Chưa ghi nhận commit trong commitJournal — an toàn để thử lại.".into(),
+                            Some(json!({"committed": false})),
+                        )),
+                    }
                 }
             }
             other => Err(format!("Hành động không được hỗ trợ: '{}'", other)),
@@ -4603,4 +4542,19 @@ fn write_http_json<T: Serialize>(
     stream.write_all(head.as_bytes())?;
     stream.write_all(&body)?;
     stream.flush()
+}
+
+/// P1-3: Production callers MUST NEVER spoof `luna_available` via request payload;
+/// always query real runtime availability from `RuntimeManager` (`#[cfg(test)]` allows test injection).
+#[cfg(test)]
+fn resolve_luna_available_for_mobile(rt: &RuntimeManager, payload: &Value) -> bool {
+    payload
+        .get("luna_available")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| rt.v31_is_luna_low_runtime_available())
+}
+
+#[cfg(not(test))]
+fn resolve_luna_available_for_mobile(rt: &RuntimeManager, _payload: &Value) -> bool {
+    rt.v31_is_luna_low_runtime_available()
 }

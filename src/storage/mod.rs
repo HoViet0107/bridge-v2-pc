@@ -1153,6 +1153,27 @@ impl StateStore {
             .map_err(|e| format!("Failed migrating v31_permission_requests.meta_json: {}", e))?;
         }
 
+        // Additive non-destructive column check for `v31_commit_candidates.approval_json`
+        // (persists CommitApproval across restarts while preserving `CURRENT_SCHEMA_VERSION = 10` rollback safety).
+        let has_cand_approval: bool = {
+            let mut stmt = tx
+                .prepare("PRAGMA table_info(v31_commit_candidates)")
+                .map_err(|e| format!("Failed inspecting v31_commit_candidates columns: {}", e))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| format!("Failed reading v31_commit_candidates columns: {}", e))?
+                .filter_map(Result::ok)
+                .collect();
+            cols.iter().any(|c| c == "approval_json")
+        };
+        if !has_cand_approval {
+            tx.execute(
+                "ALTER TABLE v31_commit_candidates ADD COLUMN approval_json TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| format!("Failed migrating v31_commit_candidates.approval_json: {}", e))?;
+        }
+
         // Ensure v4 column `assigned_role` exists on migrated v1/v2/v3 databases without touching existing rows.
         let has_assigned_role: bool = {
             let mut stmt = tx
@@ -6291,6 +6312,32 @@ impl StateStore {
         )
         .map_err(|e| format!("Failed updating v31_commit_candidates status: {}", e))?;
         Ok(())
+    }
+
+    pub fn v31_save_commit_approval(
+        &self,
+        candidate_id: &str,
+        approval_json: &str,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE v31_commit_candidates SET status = 'approved', approval_json = ?2 WHERE candidate_id = ?1",
+            params![candidate_id, approval_json],
+        )
+        .map_err(|e| format!("Failed saving v31_commit_candidates approval_json: {}", e))?;
+        Ok(())
+    }
+
+    pub fn v31_load_commit_approval(&self, candidate_id: &str) -> Result<Option<String>, String> {
+        let conn = self.connect()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT approval_json FROM v31_commit_candidates WHERE candidate_id = ?1",
+                params![candidate_id],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok(raw.filter(|s| !s.trim().is_empty()))
     }
 
     pub fn v31_upsert_permission_request(

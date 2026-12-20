@@ -857,7 +857,6 @@ pub fn classify_blocker_from_signals(
     if low.contains("quyết định sản phẩm")
         || low.contains("product decision")
         || low.contains("chính sách sản phẩm")
-        || low.contains("basic/voice")
         || low.contains("chọn phương án")
     {
         return (BlockerCategory::ProductPolicy, false);

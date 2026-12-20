@@ -1542,6 +1542,15 @@ export component InspectorPanel inherits Rectangle {
                                                     }
                                                 }
                                             }
+                                            // P0-3: Contextual state-gated CTA after permission approval to launch the authorized Orchestrator directly!
+                                            if pr.status == "approved" || pr.status == "approved_partial": LightActionButton {
+                                                icon: "play";
+                                                text: I18n.vi
+                                                    ? ("Chạy " + pr.orchestrator-agent + " theo quyền đã duyệt")
+                                                    : ("Run " + pr.orchestrator-agent + " with approved grant");
+                                                primary: true;
+                                                clicked => { root.v31-start-recovery(pr.request-id); }
+                                            }
                                         }
                                     }
                                 }
@@ -2478,23 +2487,13 @@ export component InspectorPanel inherits Rectangle {
                                         Text { text: I18n.vi ? "4. Lưu giữ mã đã kiểm chứng (VCP)" : "4. Preserve Verified Code (VCP)"; font-size: 12px; font-weight: 600; color: Theme.text-primary; }
                                         Text {
                                             text: gate4-row.g4-done ? (I18n.vi ? "(Đã ghi commit cục bộ)" : "(Local commit recorded)")
-                                                : root.can-vcp-local-commit ? (I18n.vi ? "(Sẵn sàng ghi commit cục bộ)" : "(Ready for local commit)")
+                                                : root.can-vcp-local-commit ? (I18n.vi ? "(Sẵn sàng — thực hiện tại thanh Bảo toàn mã Luna – Low phía trên)" : "(Ready — execute from Workflow Luna – Low Commit Bar above)")
                                                 : (I18n.vi ? "(Mở sau khi nghiệm thu cuối)" : "(Unlocks after DA3)");
                                             font-size: 11px;
                                             color: gate4-row.g4-done ? Theme.status-green : Theme.text-muted;
+                                            wrap: word-wrap;
                                         }
                                     }
-                                }
-
-                                if root.can-vcp-local-commit: LightActionButton {
-                                    wrap-text: true;
-                                    icon: root.action-busy ? "refresh" : "shield";
-                                    text: root.action-busy
-                                        ? (I18n.vi ? "Đang tạo VCP Commit..." : "Recording VCP Commit...")
-                                        : (I18n.vi ? "Lưu giữ mã đã kiểm chứng (VCP Commit cục bộ)" : "Preserve Verified Code (VCP Local Commit)");
-                                    primary: true;
-                                    enabled: !root.action-busy;
-                                    clicked => { root.preserve-verified-code-vcp(); }
                                 }
 
                                 if root.vcp-commit-summary != "": Rectangle {
