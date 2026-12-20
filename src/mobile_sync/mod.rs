@@ -3249,6 +3249,11 @@ impl MobileSyncController {
                     Some(json!({"task_id": tid, "commit_hash": sha})),
                 ))
             }
+            "streamlined_apply_gitignore" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let msg = rt.streamlined_apply_gitignore_suggestions(&tid)?;
+                Ok((msg, Some(json!({"task_id": tid}))))
+            }
             "streamlined_dismiss_commit" => {
                 let tid = self.resolve_target_task_id(&snap, payload)?;
                 rt.streamlined_dismiss_commit_suggestion(&tid);

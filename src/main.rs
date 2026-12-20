@@ -7763,15 +7763,28 @@ fn sync_orchestration_projection(
                 } else {
                     String::new()
                 };
+                let ignore_note = if cs.suggested_ignore_rules.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "Đã tự loại trừ {} tệp rác build/cache khỏi commit ({}). Bấm nút dưới để thêm vào .gitignore.",
+                        cs.excluded_junk_count.max(1),
+                        cs.suggested_ignore_rules.join(", ")
+                    )
+                };
                 ui.set_streamlined_commit(StreamlinedCommitUiModel {
                     has_value: true,
                     task_id: SharedString::from(cs.task_id.as_str()),
                     scope_label: SharedString::from(cs.scope_label.as_str()),
                     commit_message: SharedString::from(cs.commit_message.as_str()),
                     files_summary: SharedString::from(cs.designated_files.join(", ")),
+                    files_count: cs.designated_files.len() as i32,
                     staged_note: SharedString::from(staged_note),
                     luna_available: cs.luna_available,
                     committed_hash: SharedString::from(cs.committed_hash.as_str()),
+                    commit_error: SharedString::from(cs.commit_error.as_str()),
+                    ignore_note: SharedString::from(ignore_note),
+                    ignore_rules_count: cs.suggested_ignore_rules.len() as i32,
                 });
             } else {
                 ui.set_streamlined_commit(StreamlinedCommitUiModel::default());
@@ -12172,7 +12185,19 @@ fn main() -> Result<(), slint::PlatformError> {
                             &format!("Mã commit: {} (chỉ commit đúng tệp chỉ định, không push)", short),
                         );
                     }
-                    Err(err) => show_action_toast(&ui, "error", "Commit thất bại", &err),
+                    Err(err) => show_action_toast(&ui, "error", "Commit thất bại (xem chi tiết trên thẻ)", &err),
+                }
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_apply_gitignore(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                match rt.streamlined_apply_gitignore_suggestions(&tid) {
+                    Ok(msg) => show_action_toast(&ui, "success", "Đã cập nhật .gitignore", &msg),
+                    Err(err) => show_action_toast(&ui, "error", "Lỗi cập nhật .gitignore", &err),
                 }
             });
         }

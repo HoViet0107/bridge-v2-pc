@@ -34,6 +34,8 @@ pub struct StreamlinedRuntimeState {
     pub dismissed_replans: HashSet<String>,
     pub committed_hashes: HashMap<String, String>,
     pub dismissed_commits: HashSet<String>,
+    #[serde(default)]
+    pub commit_errors: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +80,12 @@ pub struct CommitSuggestionDto {
     pub already_staged_files: Vec<String>,
     pub luna_available: bool,
     pub committed_hash: String,
+    #[serde(default)]
+    pub commit_error: String,
+    #[serde(default)]
+    pub excluded_junk_count: usize,
+    #[serde(default)]
+    pub suggested_ignore_rules: Vec<String>,
 }
 
 fn git_cmd_quiet(repo: &Path) -> Command {
@@ -355,6 +363,8 @@ struct CachedCommitProbe {
     key: String,
     designated_files: Vec<String>,
     already_staged_files: Vec<String>,
+    excluded_junk_count: usize,
+    suggested_ignore_rules: Vec<String>,
 }
 
 fn commit_probe_cache() -> &'static StdMutex<HashMap<String, CachedCommitProbe>> {
@@ -368,47 +378,236 @@ pub fn invalidate_commit_probe_cache() {
     }
 }
 
+/// Classifies generated build/cache junk paths that MUST NEVER be staged or committed,
+/// returning the canonical `.gitignore` rule to add when unignored junk is detected.
+pub fn classify_build_cache_junk_pattern(repo: &Path, rel_path: &str) -> Option<&'static str> {
+    let norm = rel_path.trim().replace('\\', "/");
+    let clean = norm.trim_start_matches("./").trim_end_matches('/');
+    if clean.is_empty() {
+        return None;
+    }
+    let low = clean.to_ascii_lowercase();
+    if low == ".bridge" || low.starts_with(".bridge/") {
+        return Some(".bridge/");
+    }
+    if low == "node_modules"
+        || low.starts_with("node_modules/")
+        || low.contains("/node_modules/")
+        || low.ends_with("/node_modules")
+    {
+        return Some("node_modules/");
+    }
+    if low == "__pycache__"
+        || low.starts_with("__pycache__/")
+        || low.contains("/__pycache__/")
+        || low.ends_with("/__pycache__")
+    {
+        return Some("__pycache__/");
+    }
+    if low.ends_with(".pyc") || low.ends_with(".pyo") || low.ends_with(".pyd") {
+        return Some("*.py[cod]");
+    }
+    if low.ends_with(".tsbuildinfo") {
+        return Some("*.tsbuildinfo");
+    }
+    if low == ".eslintcache" || low.ends_with("/.eslintcache") {
+        return Some(".eslintcache");
+    }
+    if low == ".nyc_output"
+        || low.starts_with(".nyc_output/")
+        || low.contains("/.nyc_output/")
+        || low.ends_with("/.nyc_output")
+    {
+        return Some(".nyc_output/");
+    }
+    if low == ".json" {
+        return Some("/.json");
+    }
+    if low.ends_with(".rlib") || low.ends_with(".rmeta") || low.ends_with(".pdb") {
+        return Some("**/target/");
+    }
+    // Check `target` segment when it belongs to a Rust/Cargo build directory!
+    let segments: Vec<&str> = clean.split('/').collect();
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg.eq_ignore_ascii_case("target") {
+            let parent_rel = segments[..idx].join("/");
+            let parent_dir = if parent_rel.is_empty() {
+                repo.to_path_buf()
+            } else {
+                repo.join(&parent_rel)
+            };
+            let target_dir = parent_dir.join(seg);
+            let is_cargo_target = parent_dir.join("Cargo.toml").exists()
+                || target_dir.join("CACHEDIR.TAG").exists()
+                || target_dir.join(".rustc_info.json").exists()
+                || segments
+                    .get(idx + 1)
+                    .is_some_and(|next| {
+                        next.eq_ignore_ascii_case("debug") || next.eq_ignore_ascii_case("release")
+                    });
+            if is_cargo_target {
+                return Some("**/target/");
+            }
+        }
+    }
+    None
+}
+
+fn strip_ansi_escape_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                while let Some(&c) = chars.peek() {
+                    let _ = chars.next();
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_git_failure_clear_vi(action_vi: &str, out: &std::process::Output) -> String {
+    let stderr = strip_ansi_escape_codes(&String::from_utf8_lossy(&out.stderr));
+    let stdout = strip_ansi_escape_codes(&String::from_utf8_lossy(&out.stdout));
+    let mut combined = String::new();
+    if !stderr.trim().is_empty() {
+        combined.push_str(stderr.trim());
+    }
+    if !stdout.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(stdout.trim());
+    }
+    let low = combined.to_ascii_lowercase();
+    let reason_header = if low.contains("husky")
+        || low.contains("lint-staged")
+        || low.contains("pre-commit")
+        || low.contains("eslint")
+        || low.contains("error ts")
+    {
+        format!(
+            "{} — bị chặn bởi kiểm tra trước commit (Husky / ESLint / TypeScript):",
+            action_vi
+        )
+    } else if low.contains("index.lock") {
+        format!(
+            "{} — kho Git đang bận do tồn tại tệp khóa '.git/index.lock' (có tiến trình Git khác đang chạy). Chờ vài giây rồi bấm lại:",
+            action_vi
+        )
+    } else if low.contains("please tell me who you are")
+        || low.contains("author identity unknown")
+        || low.contains("unable to auto-detect email")
+    {
+        format!(
+            "{} — Git trên máy chưa cấu hình user.name / user.email:",
+            action_vi
+        )
+    } else if low.contains("ignored by one of your .gitignore") {
+        format!(
+            "{} — có đường dẫn đang nằm trong .gitignore nên Git từ chối đưa vào commit:",
+            action_vi
+        )
+    } else if low.contains("nothing to commit") || low.contains("working tree clean") {
+        format!(
+            "{} — các tệp chỉ định đã khớp với commit hiện tại (không còn dòng thay đổi mới):",
+            action_vi
+        )
+    } else {
+        format!(
+            "{} (mã thoát Git {}):",
+            action_vi,
+            out.status.code().unwrap_or(1)
+        )
+    };
+
+    let clean_detail: String = combined
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .take(18)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut clipped: String = clean_detail.chars().take(1100).collect();
+    if clean_detail.chars().count() > 1100 {
+        clipped.push_str("\n...");
+    }
+    if clipped.is_empty() {
+        reason_header
+    } else {
+        format!("{}\n{}", reason_header, clipped)
+    }
+}
+
 /// Inspects Git status strictly for `target_paths` inside `workspace_path` (memoized per task update epoch).
-/// Returns `(designated_changed_files, already_staged_subset)`.
-pub fn probe_designated_git_changes_cached(
+/// Automatically excludes generated build/cache junk (`target/`, `__pycache__/`, `node_modules/`, etc.),
+/// skips ghost `MM` index entries whose working-tree bytes already match `HEAD`, and reports suggested `.gitignore` rules.
+pub fn probe_designated_git_changes_full_cached(
     workspace_path: &str,
     cache_id: &str,
     updated_marker: &str,
     target_paths: &[String],
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<String>, usize, Vec<String>) {
     let ws = workspace_path.trim();
     if ws.is_empty() || target_paths.is_empty() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), 0, Vec::new());
     }
     let repo = Path::new(ws);
     if !repo.join(".git").exists() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), 0, Vec::new());
     }
-    let clean_targets: Vec<String> = target_paths
-        .iter()
-        .map(|p| p.trim().replace('\\', "/").trim_start_matches("./").to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
-    if clean_targets.is_empty() {
-        return (Vec::new(), Vec::new());
+    let mut expanded_targets: Vec<String> = Vec::new();
+    for raw in target_paths {
+        let p = raw.trim().replace('\\', "/").trim_start_matches("./").to_string();
+        if p.is_empty() || p.starts_with(".bridge/") {
+            continue;
+        }
+        if p.ends_with("/Cargo.toml") || p == "Cargo.toml" {
+            let lock_p = format!("{}lock", &p[..p.len() - 4]);
+            if repo.join(&lock_p).is_file() && !expanded_targets.contains(&lock_p) {
+                expanded_targets.push(lock_p);
+            }
+        }
+        if !expanded_targets.contains(&p) {
+            expanded_targets.push(p);
+        }
+    }
+    if expanded_targets.is_empty() {
+        return (Vec::new(), Vec::new(), 0, Vec::new());
     }
 
-    let full_key = format!("{}|{}|{}|{}", ws, cache_id, updated_marker, clean_targets.join(";"));
+    let full_key = format!("{}|{}|{}|{}", ws, cache_id, updated_marker, expanded_targets.join(";"));
     if let Ok(guard) = commit_probe_cache().lock() {
         if let Some(hit) = guard.get(cache_id) {
             if hit.key == full_key {
-                return (hit.designated_files.clone(), hit.already_staged_files.clone());
+                return (
+                    hit.designated_files.clone(),
+                    hit.already_staged_files.clone(),
+                    hit.excluded_junk_count,
+                    hit.suggested_ignore_rules.clone(),
+                );
             }
         }
     }
 
+    let has_head = crate::runtime::commit_luna::git_head_sha(repo).is_ok();
     let mut cmd = git_cmd_quiet(repo);
-    cmd.args(["status", "--porcelain", "--"]);
-    for t in &clean_targets {
+    cmd.args(["status", "--porcelain", "-uall", "--"]);
+    for t in &expanded_targets {
         cmd.arg(t);
     }
     let mut designated: BTreeSet<String> = BTreeSet::new();
     let mut already_staged: BTreeSet<String> = BTreeSet::new();
+    let mut ignore_rules: BTreeSet<String> = BTreeSet::new();
+    let mut excluded_junk_count = 0usize;
 
     if let Ok(out) = cmd.output() {
         if out.status.success() {
@@ -428,10 +627,25 @@ pub fn probe_designated_git_changes_cached(
                 if final_path.is_empty() || final_path.starts_with(".bridge/") {
                     continue;
                 }
+                if let Some(rule) = classify_build_cache_junk_pattern(repo, &final_path) {
+                    excluded_junk_count += 1;
+                    ignore_rules.insert(rule.to_string());
+                    continue;
+                }
                 let x = xy.chars().next().unwrap_or(' ');
                 let y = xy.chars().nth(1).unwrap_or(' ');
+                // Guard against ghost `MM` index drift where working tree already equals `HEAD`!
+                if has_head && x != '?' && y != '?' {
+                    let matches_head = git_cmd_quiet(repo)
+                        .args(["diff", "--quiet", "HEAD", "--", &final_path])
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false);
+                    if matches_head {
+                        continue;
+                    }
+                }
                 if x != ' ' && y == ' ' && x != '?' {
-                    // Already staged cleanly with zero unstaged modifications!
                     already_staged.insert(final_path.clone());
                 }
                 designated.insert(final_path);
@@ -439,8 +653,62 @@ pub fn probe_designated_git_changes_cached(
         }
     }
 
+    // Also do a fast non-`-uall` top-level `git status --porcelain` check (plus shallow walk into
+    // collapsed `?? dir/` untracked directories) to surface any unignored `target/` or `__pycache__/`
+    // or `node_modules/` directories anywhere in the workspace!
+    if let Ok(ws_out) = git_cmd_quiet(repo).args(["status", "--porcelain"]).output() {
+        if ws_out.status.success() {
+            let text = String::from_utf8_lossy(&ws_out.stdout);
+            for line in text.lines() {
+                if line.len() < 4 {
+                    continue;
+                }
+                let xy = &line[..2];
+                let raw_path = line[3..].trim().trim_matches('"').replace('\\', "/");
+                if let Some(rule) = classify_build_cache_junk_pattern(repo, &raw_path) {
+                    if rule != ".bridge/" {
+                        excluded_junk_count = excluded_junk_count.max(1);
+                        ignore_rules.insert(rule.to_string());
+                    }
+                } else if xy == "??" && raw_path.ends_with('/') {
+                    // Collapsed untracked directory (e.g. `?? src/main/tts/omnivoice-sidecar/`):
+                    // shallowly inspect subdirectories up to depth 4, stopping immediately at any junk dir!
+                    let mut stack: Vec<(String, usize)> =
+                        vec![(raw_path.trim_end_matches('/').to_string(), 0)];
+                    while let Some((rel_dir, depth)) = stack.pop() {
+                        if depth >= 4 {
+                            continue;
+                        }
+                        let Ok(entries) = std::fs::read_dir(repo.join(&rel_dir)) else {
+                            continue;
+                        };
+                        for entry in entries.flatten() {
+                            let name = entry.file_name().to_string_lossy().to_string();
+                            if name == ".git" || name == ".bridge" {
+                                continue;
+                            }
+                            let child_rel = format!("{}/{}", rel_dir, name);
+                            if let Some(rule) = classify_build_cache_junk_pattern(repo, &child_rel) {
+                                if rule != ".bridge/" {
+                                    excluded_junk_count += 1;
+                                    ignore_rules.insert(rule.to_string());
+                                }
+                                // Do not descend into `target/` or `node_modules/` or `__pycache__/`!
+                                continue;
+                            }
+                            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                                stack.push((child_rel, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let designated_vec: Vec<String> = designated.into_iter().collect();
     let staged_vec: Vec<String> = already_staged.into_iter().collect();
+    let rules_vec: Vec<String> = ignore_rules.into_iter().collect();
     if let Ok(mut guard) = commit_probe_cache().lock() {
         if guard.len() > 128 {
             guard.clear();
@@ -451,10 +719,23 @@ pub fn probe_designated_git_changes_cached(
                 key: full_key,
                 designated_files: designated_vec.clone(),
                 already_staged_files: staged_vec.clone(),
+                excluded_junk_count,
+                suggested_ignore_rules: rules_vec.clone(),
             },
         );
     }
-    (designated_vec, staged_vec)
+    (designated_vec, staged_vec, excluded_junk_count, rules_vec)
+}
+
+pub fn probe_designated_git_changes_cached(
+    workspace_path: &str,
+    cache_id: &str,
+    updated_marker: &str,
+    target_paths: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let (d, s, _, _) =
+        probe_designated_git_changes_full_cached(workspace_path, cache_id, updated_marker, target_paths);
+    (d, s)
 }
 
 /// Builds a Codex Commit Suggestion Card when a completed step (or completed workflow) has
@@ -511,6 +792,9 @@ pub fn build_commit_suggestion_for_completed_step(
             already_staged_files: Vec::new(),
             luna_available,
             committed_hash: committed_sha.clone(),
+            commit_error: String::new(),
+            excluded_junk_count: 0,
+            suggested_ignore_rules: Vec::new(),
         });
     }
 
@@ -524,17 +808,29 @@ pub fn build_commit_suggestion_for_completed_step(
         task.updated_at,
         crate::mobile_sync::dto::disk_sha_completed_epoch()
     );
-    let (designated, already_staged) = probe_designated_git_changes_cached(
-        &task.workspace_path,
-        task_id,
-        &marker,
-        scope_targets,
-    );
-    if designated.is_empty() {
+    let (designated, already_staged, excluded_junk_count, suggested_ignore_rules) =
+        probe_designated_git_changes_full_cached(
+            &task.workspace_path,
+            task_id,
+            &marker,
+            scope_targets,
+        );
+    let commit_error = snap
+        .streamlined
+        .commit_errors
+        .get(task_id)
+        .cloned()
+        .unwrap_or_default();
+    if designated.is_empty() && commit_error.is_empty() && suggested_ignore_rules.is_empty() {
         return None;
     }
 
-    let scope_label = if all_steps_passed && total_steps > 1 {
+    let scope_label = if designated.is_empty() && !suggested_ignore_rules.is_empty() {
+        format!(
+            "Phát hiện {} mục rác build/cache chưa có trong .gitignore",
+            suggested_ignore_rules.len()
+        )
+    } else if all_steps_passed && total_steps > 1 {
         format!(
             "Codex gợi ý lưu code toàn quy trình ({}/{} bước đã xong · {} tệp)",
             total_steps,
@@ -570,19 +866,51 @@ pub fn build_commit_suggestion_for_completed_step(
         already_staged_files: already_staged,
         luna_available,
         committed_hash: String::new(),
+        commit_error,
+        excluded_junk_count,
+        suggested_ignore_rules,
     })
+}
+
+/// Heals ghost `MM` entries in `.git/index` whose working-tree bytes on disk already match `HEAD`
+/// byte-for-byte (left behind by old temp-index commits). Never touches working-tree files or real staged changes!
+pub fn heal_ghost_index_entries_matching_head(repo: &Path) -> usize {
+    if crate::runtime::commit_luna::git_head_sha(repo).is_err() {
+        return 0;
+    }
+    let Ok(all_staged) = crate::runtime::commit_luna::git_staged_paths(repo) else {
+        return 0;
+    };
+    let mut ghosts = Vec::new();
+    for s in all_staged {
+        let matches_head = git_cmd_quiet(repo)
+            .args(["diff", "--quiet", "HEAD", "--", &s])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if matches_head {
+            ghosts.push(s);
+        }
+    }
+    if !ghosts.is_empty() {
+        let mut cmd = git_cmd_quiet(repo);
+        cmd.args(["reset", "-q", "HEAD", "--"]);
+        for g in &ghosts {
+            cmd.arg(g);
+        }
+        let _ = cmd.output();
+    }
+    ghosts.len()
 }
 
 /// Executes local Git commit strictly for `designated_files` ONLY:
 /// - Never runs `git add .`, `git push`, `git pull`, or `git reset --hard`.
+/// - Automatically excludes generated build/cache junk (`target/`, `__pycache__/`, `node_modules/`, etc.)
+///   and untracked `.gitignore`-matched paths (so `.future/...` in `target_paths` never triggers exit code 1).
+/// - Heals ghost `MM` entries in `.git/index` whose working-tree bytes already match `HEAD`.
 /// - If a designated file is ALREADY in `staged` with zero unstaged working-tree edits,
 ///   it is NOT re-added ("nếu có sẵn trong staged thì không cần thêm vào").
-/// - If unrelated user-staged files ALSO exist in `.git/index`, uses an isolated temporary
-///   `GIT_INDEX_FILE` initialized from `HEAD`, copies already-staged designated blobs directly
-///   from the real index (`git ls-files -s` -> `git update-index --cacheinfo`), stages any
-///   unstaged designated files into the temp index, commits to `HEAD`, and syncs ONLY
-///   `designated_files` in the real index (`git reset -q HEAD -- <designated_files>`), leaving
-///   unrelated user-staged files 100% intact without any `USER_STAGED_INDEX_PRESENT` error!
+/// - Captures BOTH `stderr` and `stdout` on failure so Husky / `lint-staged` / ESLint / TypeScript errors are shown in full!
 pub fn execute_selective_designated_git_commit(
     repo: &Path,
     designated_files: &[String],
@@ -591,22 +919,68 @@ pub fn execute_selective_designated_git_commit(
     if !repo.join(".git").exists() {
         return Err("Thư mục dự án chưa phải kho Git nên không thể commit.".into());
     }
-    let clean_files: Vec<String> = designated_files
+    let raw_candidates: Vec<String> = designated_files
         .iter()
         .map(|f| f.trim().replace('\\', "/").trim_start_matches("./").to_string())
-        .filter(|f| !f.is_empty() && !f.starts_with(".bridge/"))
+        .filter(|f| !f.is_empty() && classify_build_cache_junk_pattern(repo, f).is_none())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    if clean_files.is_empty() {
-        return Err("Không có tệp chỉ định nào cần commit.".into());
+    if raw_candidates.is_empty() {
+        return Err("Không có tệp mã nguồn hợp lệ nào cần commit (đã loại trừ tệp rác build/cache).".into());
     }
-    if !crate::governance::paths_within_workspace(&repo.to_string_lossy(), &clean_files) {
+    if !crate::governance::paths_within_workspace(&repo.to_string_lossy(), &raw_candidates) {
         return Err("Phát hiện đường dẫn nằm ngoài thư mục dự án — đã chặn commit an toàn.".into());
     }
     let msg = commit_message.trim();
     if msg.is_empty() {
         return Err("Nội dung commit message không được để trống.".into());
+    }
+
+    // First auto-heal any ghost `MM` index entries where working-tree bytes already match `HEAD`!
+    let _ = heal_ghost_index_entries_matching_head(repo);
+    let has_head = crate::runtime::commit_luna::git_head_sha(repo).is_ok();
+
+    let is_tracked = |rel: &str| -> bool {
+        git_cmd_quiet(repo)
+            .args(["ls-files", "--error-unmatch", "--", rel])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    let is_git_ignored = |rel: &str| -> bool {
+        git_cmd_quiet(repo)
+            .args(["check-ignore", "-q", "--", rel])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+
+    // Filter out untracked `.gitignore`-matched paths and tracked files that already equal `HEAD`
+    let mut clean_files: Vec<String> = Vec::new();
+    for rel in raw_candidates {
+        let tracked = is_tracked(&rel);
+        if !tracked {
+            if !repo.join(&rel).exists() || is_git_ignored(&rel) {
+                continue;
+            }
+        } else if has_head {
+            let matches_head = git_cmd_quiet(repo)
+                .args(["diff", "--quiet", "HEAD", "--", &rel])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if matches_head {
+                continue;
+            }
+        }
+        clean_files.push(rel);
+    }
+    if clean_files.is_empty() {
+        return Err(
+            "Các tệp chỉ định của bước này đều đã khớp với HEAD hoặc nằm trong .gitignore — không còn thay đổi mới cần commit."
+                .into(),
+        );
     }
 
     let all_staged = crate::runtime::commit_luna::git_staged_paths(repo)?;
@@ -617,13 +991,7 @@ pub fn execute_selective_designated_git_commit(
 
     let has_unstaged_diff = |rel: &str| -> bool {
         let full = repo.join(rel);
-        // Check if untracked (`git ls-files --error-unmatch`) or has working-tree diff (`git diff --quiet -- rel`)
-        let tracked = git_cmd_quiet(repo)
-            .args(["ls-files", "--error-unmatch", "--", rel])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !tracked {
+        if !is_tracked(rel) {
             return full.exists();
         }
         !git_cmd_quiet(repo)
@@ -646,10 +1014,9 @@ pub fn execute_selective_designated_git_commit(
                 .output()
                 .map_err(|e| format!("Lỗi chạy git add cho '{}': {}", rel, e))?;
             if !add_out.status.success() {
-                return Err(format!(
-                    "Không thể chuẩn bị tệp '{}': {}",
-                    rel,
-                    String::from_utf8_lossy(&add_out.stderr).trim()
+                return Err(format_git_failure_clear_vi(
+                    &format!("Không thể chuẩn bị tệp '{}'", rel),
+                    &add_out,
                 ));
             }
         }
@@ -666,10 +1033,7 @@ pub fn execute_selective_designated_git_commit(
             .output()
             .map_err(|e| format!("Lỗi chạy git commit: {}", e))?;
         if !commit_out.status.success() {
-            return Err(format!(
-                "Commit thất bại: {}",
-                String::from_utf8_lossy(&commit_out.stderr).trim()
-            ));
+            return Err(format_git_failure_clear_vi("Commit thất bại", &commit_out));
         }
     } else {
         // Isolated temporary index path: preserves 100% of unrelated user-staged files in `.git/index`!
@@ -678,7 +1042,6 @@ pub fn execute_selective_designated_git_commit(
             .join(format!("bridge_designated_idx_{}", Uuid::new_v4().simple()));
         let _cleanup = TempFileDropGuard(tmp_index.clone());
 
-        let has_head = crate::runtime::commit_luna::git_head_sha(repo).is_ok();
         if has_head {
             let rt_out = git_cmd_quiet(repo)
                 .env("GIT_INDEX_FILE", &tmp_index)
@@ -686,9 +1049,9 @@ pub fn execute_selective_designated_git_commit(
                 .output()
                 .map_err(|e| format!("Lỗi khởi tạo chỉ mục tạm từ HEAD: {}", e))?;
             if !rt_out.status.success() {
-                return Err(format!(
-                    "Không đọc được cây HEAD: {}",
-                    String::from_utf8_lossy(&rt_out.stderr).trim()
+                return Err(format_git_failure_clear_vi(
+                    "Không đọc được cây HEAD",
+                    &rt_out,
                 ));
             }
         }
@@ -714,16 +1077,14 @@ pub fn execute_selective_designated_git_commit(
                             .output()
                             .map_err(|e| format!("Lỗi sao chép staged blob '{}': {}", rel, e))?;
                         if !ui_out.status.success() {
-                            return Err(format!(
-                                "Không sao chép được staged entry '{}': {}",
-                                rel,
-                                String::from_utf8_lossy(&ui_out.stderr).trim()
+                            return Err(format_git_failure_clear_vi(
+                                &format!("Không sao chép được staged entry '{}'", rel),
+                                &ui_out,
                             ));
                         }
                         continue;
                     }
                 }
-                // If file was staged as deletion (`git rm`), mirror removal in temp index
                 let _ = git_cmd_quiet(repo)
                     .env("GIT_INDEX_FILE", &tmp_index)
                     .args(["update-index", "--force-remove", "--", rel])
@@ -735,10 +1096,9 @@ pub fn execute_selective_designated_git_commit(
                     .output()
                     .map_err(|e| format!("Lỗi stage tệp chỉ định '{}': {}", rel, e))?;
                 if !add_out.status.success() {
-                    return Err(format!(
-                        "Không thể chuẩn bị tệp '{}': {}",
-                        rel,
-                        String::from_utf8_lossy(&add_out.stderr).trim()
+                    return Err(format_git_failure_clear_vi(
+                        &format!("Không thể chuẩn bị tệp '{}'", rel),
+                        &add_out,
                     ));
                 }
             }
@@ -750,10 +1110,7 @@ pub fn execute_selective_designated_git_commit(
             .output()
             .map_err(|e| format!("Lỗi chạy git commit chỉ mục riêng: {}", e))?;
         if !commit_out.status.success() {
-            return Err(format!(
-                "Commit thất bại: {}",
-                String::from_utf8_lossy(&commit_out.stderr).trim()
-            ));
+            return Err(format_git_failure_clear_vi("Commit thất bại", &commit_out));
         }
 
         // Sync real index ONLY for the committed designated files so unrelated user-staged files remain 100% staged!
@@ -2015,18 +2372,34 @@ impl RuntimeManager {
         task_id: &str,
         custom_message: Option<String>,
     ) -> Result<String, String> {
-        let (target_tid, ws_path, designated_files, commit_msg) = {
+        let resolved_tid = {
             let g = self.inner.lock().unwrap();
-            let tid = if task_id.trim().is_empty() {
+            if task_id.trim().is_empty() {
                 g.orchestration.control.active_task_id.clone()
             } else {
                 task_id.trim().to_string()
+            }
+        };
+
+        let record_err = |err: String| -> String {
+            if !resolved_tid.is_empty() {
+                let mut g = self.inner.lock().unwrap();
+                g.snapshot
+                    .streamlined
+                    .commit_errors
+                    .insert(resolved_tid.clone(), err.clone());
+            }
+            self.emit();
+            err
+        };
+
+        let (target_tid, ws_path, designated_files, commit_msg) = {
+            let g = self.inner.lock().unwrap();
+            let tid = resolved_tid.clone();
+            let task = match g.orchestration.task(&tid).cloned() {
+                Some(t) => t,
+                None => return Err(record_err("Không tìm thấy bước/quy trình cần lưu code.".into())),
             };
-            let task = g
-                .orchestration
-                .task(&tid)
-                .cloned()
-                .ok_or_else(|| "Không tìm thấy bước/quy trình cần lưu code.".to_string())?;
 
             let proj_refs: Vec<&OrchestratedTask> = g
                 .orchestration
@@ -2050,7 +2423,9 @@ impl RuntimeManager {
                     || matches!(t.state, TaskState::Completed | TaskState::Accepted)
             };
             if !is_done(&task) {
-                return Err("Chỉ có thể lưu code (commit) sau khi bước này đã hoàn thành/đạt kiểm chứng.".into());
+                return Err(record_err(
+                    "Chỉ có thể lưu code (commit) sau khi bước này đã hoàn thành/đạt kiểm chứng.".into(),
+                ));
             }
 
             let all_group_done = !group.is_empty() && group.iter().all(|t| is_done(t));
@@ -2072,6 +2447,7 @@ impl RuntimeManager {
             } else {
                 task.target_paths.clone()
             };
+            invalidate_commit_probe_cache();
             let (designated, _) = probe_designated_git_changes_cached(
                 &task.workspace_path,
                 &tid,
@@ -2079,7 +2455,11 @@ impl RuntimeManager {
                 &scope_targets,
             );
             if designated.is_empty() {
-                return Err("Không còn thay đổi mới nào trong các tệp chỉ định cần commit.".into());
+                drop(g);
+                return Err(record_err(
+                    "Không còn thay đổi mã nguồn mới nào trong các tệp chỉ định cần commit (tệp đã khớp HEAD hoặc đã nằm trong .gitignore)."
+                        .into(),
+                ));
             }
 
             let clean_title = strip_step_prefix_clean(&task.title);
@@ -2099,15 +2479,19 @@ impl RuntimeManager {
             (tid, task.workspace_path, designated, final_msg)
         };
 
-        let commit_sha = execute_selective_designated_git_commit(
+        let commit_sha = match execute_selective_designated_git_commit(
             Path::new(ws_path.trim()),
             &designated_files,
             &commit_msg,
-        )?;
+        ) {
+            Ok(sha) => sha,
+            Err(err) => return Err(record_err(err)),
+        };
         let short_sha: String = commit_sha.chars().take(8).collect();
 
         {
             let mut g = self.inner.lock().unwrap();
+            g.snapshot.streamlined.commit_errors.remove(&target_tid);
             g.snapshot
                 .streamlined
                 .committed_hashes
@@ -2139,13 +2523,100 @@ impl RuntimeManager {
         Ok(commit_sha)
     }
 
+    /// 1-click `.gitignore` hygiene + ghost `MM` index cleanup directly from the Flowcard Commit Card!
+    pub fn streamlined_apply_gitignore_suggestions(&self, task_id: &str) -> Result<String, String> {
+        let (tid, ws_path, scope_targets) = {
+            let g = self.inner.lock().unwrap();
+            let tid = if task_id.trim().is_empty() {
+                g.orchestration.control.active_task_id.clone()
+            } else {
+                task_id.trim().to_string()
+            };
+            let task = g
+                .orchestration
+                .task(&tid)
+                .cloned()
+                .ok_or_else(|| "Không tìm thấy bước hiện tại để cập nhật .gitignore.".to_string())?;
+            let all_targets: Vec<String> = g
+                .orchestration
+                .tasks
+                .iter()
+                .filter(|t| t.project_id == task.project_id)
+                .flat_map(|t| t.target_paths.iter().cloned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let targets = if all_targets.is_empty() {
+                task.target_paths
+            } else {
+                all_targets
+            };
+            (tid, task.workspace_path, targets)
+        };
+
+        let repo = Path::new(ws_path.trim());
+        if !repo.is_dir() {
+            return Err("Thư mục dự án không tồn tại.".into());
+        }
+        invalidate_commit_probe_cache();
+        let (_, _, _, rules) = probe_designated_git_changes_full_cached(
+            &ws_path,
+            &tid,
+            &Utc::now().to_rfc3339(),
+            &scope_targets,
+        );
+        let gitignore_path = repo.join(".gitignore");
+        let existing = std::fs::read_to_string(&gitignore_path).unwrap_or_default();
+        let existing_lines: HashSet<String> = existing
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+
+        let mut to_add: Vec<String> = Vec::new();
+        for r in rules {
+            if !existing_lines.contains(r.trim()) {
+                to_add.push(r);
+            }
+        }
+        if !to_add.is_empty() {
+            let mut next_content = existing;
+            if !next_content.is_empty() && !next_content.ends_with('\n') {
+                next_content.push('\n');
+            }
+            next_content.push_str("\n# Auto-ignored build/cache artifacts (Bridge V2)\n");
+            for r in &to_add {
+                next_content.push_str(r);
+                next_content.push('\n');
+            }
+            std::fs::write(&gitignore_path, next_content)
+                .map_err(|e| format!("Không ghi được tệp .gitignore: {}", e))?;
+        }
+        let healed = heal_ghost_index_entries_matching_head(repo);
+        invalidate_commit_probe_cache();
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.snapshot.streamlined.commit_errors.remove(&tid);
+        }
+        self.emit();
+        Ok(format!(
+            "Đã thêm {} quy tắc vào .gitignore ({}) và đồng bộ {} mục index cũ.",
+            to_add.len(),
+            if to_add.is_empty() {
+                "đã đầy đủ".to_string()
+            } else {
+                to_add.join(", ")
+            },
+            healed
+        ))
+    }
+
     pub fn streamlined_dismiss_commit_suggestion(&self, task_id: &str) {
         {
             let mut g = self.inner.lock().unwrap();
-            g.snapshot
-                .streamlined
-                .dismissed_commits
-                .insert(task_id.trim().to_string());
+            let tid = task_id.trim().to_string();
+            g.snapshot.streamlined.commit_errors.remove(&tid);
+            g.snapshot.streamlined.dismissed_commits.insert(tid);
         }
         self.emit();
     }
@@ -2904,6 +3375,178 @@ mod tests {
         // Verify unrelated unstaged file `src/unrelated_dirty.ts` is STILL untouched in working tree!
         let remaining_unstaged = git_run_test(&dir, &["diff", "--name-only"]);
         assert_eq!(remaining_unstaged.trim(), "src/unrelated_dirty.ts");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_commit_excludes_rust_target_junk_heals_ghost_mm_ignores_gitignored_targets_and_persists_precommit_stdout_error() {
+        let (dir, rt, pid) = setup_streamlined_test("commit_traps_vidisub");
+        git_run_test(&dir, &["init"]);
+        git_run_test(&dir, &["config", "user.email", "bridge-test@local"]);
+        git_run_test(&dir, &["config", "user.name", "Bridge Luna Test"]);
+
+        std::fs::write(dir.join(".gitignore"), "state.sqlite*\n/.future/\n").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/ghost_mm.ts"), "export const v = 2;\n").unwrap();
+        git_run_test(&dir, &["add", "."]);
+        git_run_test(&dir, &["commit", "-m", "initial commit"]);
+
+        // 1. Create a ghost `MM` entry on `src/ghost_mm.ts`: stage v1 into `.git/index`, then restore v2 (= HEAD) on disk!
+        std::fs::write(dir.join("src/ghost_mm.ts"), "export const v = 1;\n").unwrap();
+        git_run_test(&dir, &["add", "src/ghost_mm.ts"]);
+        std::fs::write(dir.join("src/ghost_mm.ts"), "export const v = 2;\n").unwrap();
+
+        // 2. Create `.future/proto.rs` (listed in `target_paths`, even though `/.future/` is in `.gitignore`!)
+        std::fs::create_dir_all(dir.join(".future")).unwrap();
+        std::fs::write(dir.join(".future/proto.rs"), "pub struct Ignored;\n").unwrap();
+
+        // 3. Create Rust sidecar with 25 compiled `target/debug/*` build files + Python `__pycache__/*.pyc`
+        std::fs::create_dir_all(dir.join("src/sidecar/src")).unwrap();
+        std::fs::create_dir_all(dir.join("src/sidecar/target/debug/deps")).unwrap();
+        std::fs::create_dir_all(dir.join("src/ocr/__pycache__")).unwrap();
+        std::fs::write(dir.join("src/sidecar/Cargo.toml"), "[package]\nname = \"sidecar\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(dir.join("src/sidecar/Cargo.lock"), "# lock\n").unwrap();
+        std::fs::write(dir.join("src/sidecar/src/main.rs"), "fn main() {}\n").unwrap();
+        for i in 0..25 {
+            std::fs::write(
+                dir.join(format!("src/sidecar/target/debug/deps/lib_{}.rlib", i)),
+                b"compiled_junk",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("src/ocr/__pycache__/worker.cpython-312.pyc"),
+            b"pyc_junk",
+        )
+        .unwrap();
+
+        let targets = vec![
+            ".future/proto.rs".to_string(),
+            "src/ghost_mm.ts".to_string(),
+            "src/sidecar/Cargo.toml".to_string(),
+            "src/sidecar/src/main.rs".to_string(),
+        ];
+        // Build baseline digest ONLY for non-junk source targets
+        let manifest = compute_target_files_digest_manifest(
+            &dir.to_string_lossy(),
+            &[
+                "src/ghost_mm.ts".to_string(),
+                "src/sidecar/Cargo.toml".to_string(),
+                "src/sidecar/src/main.rs".to_string(),
+            ],
+        )
+        .unwrap();
+        let digest_json = serde_json::to_string(&manifest).unwrap();
+
+        {
+            let mut g = rt.inner.lock().unwrap();
+            let t = make_test_task(
+                &pid,
+                &dir,
+                "TASK-TRAP1",
+                1,
+                1,
+                "Nối Rust sidecar OmniVoice",
+                TaskState::Completed,
+                true,
+                targets.iter().map(|s| s.as_str()).collect(),
+                vec![],
+                digest_json,
+            );
+            g.orchestration.tasks.push(t);
+            g.orchestration.control.active_task_id = "TASK-TRAP1".into();
+            g.sync_orchestration_snapshot();
+        }
+
+        // Probe must:
+        // - exclude `src/ghost_mm.ts` (matches HEAD!),
+        // - exclude `.future/proto.rs` (gitignored!),
+        // - exclude all 25 `target/` & `__pycache__` files,
+        // - include `Cargo.toml`, sibling `Cargo.lock`, and `src/main.rs`,
+        // - surface `**/target/` & `__pycache__/` in `suggested_ignore_rules`!
+        invalidate_commit_probe_cache();
+        let dto1 = project_dto(&rt);
+        let cs1 = dto1.workflows.original_steps[0]
+            .commit_suggestion
+            .as_ref()
+            .expect("commit suggestion must exist");
+        assert_eq!(
+            cs1.designated_files,
+            vec![
+                "src/sidecar/Cargo.lock".to_string(),
+                "src/sidecar/Cargo.toml".to_string(),
+                "src/sidecar/src/main.rs".to_string(),
+            ]
+        );
+        assert!(cs1.suggested_ignore_rules.contains(&"**/target/".to_string()));
+        assert!(cs1.suggested_ignore_rules.contains(&"__pycache__/".to_string()));
+
+        // 1-click `.gitignore` hygiene updates `.gitignore` AND heals ghost `MM` on `src/ghost_mm.ts`!
+        let ig_msg = rt
+            .streamlined_apply_gitignore_suggestions("TASK-TRAP1")
+            .expect("apply gitignore suggestions");
+        assert!(ig_msg.contains(".gitignore"));
+        let gi_after = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
+        assert!(gi_after.contains("**/target/"));
+        assert!(gi_after.contains("__pycache__/"));
+
+        // Install a failing `pre-commit` hook that prints TypeScript error to STDOUT with ANSI colors!
+        let hook_path = dir.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook_path,
+            "#!/bin/sh\nprintf '\\033[31msrc/sidecar/TtsPanel.tsx:42:9 - error TS2322: Type string is not assignable to number.\\033[0m\\n'\necho 'husky - pre-commit script failed (code 1)' >&2\nexit 1\n",
+        )
+        .unwrap();
+
+        let err = rt
+            .streamlined_execute_designated_commit("TASK-TRAP1", None)
+            .expect_err("failing pre-commit hook must fail commit cleanly");
+        assert!(
+            err.contains("error TS2322"),
+            "stdout TypeScript error from pre-commit hook must be captured! got: {}",
+            err
+        );
+        assert!(!err.contains("\x1b["), "ANSI escape codes must be stripped!");
+
+        // Persistent `commit_error` MUST be visible on `commit_suggestion` DTO!
+        let dto_err = project_dto(&rt);
+        let cs_err = dto_err.workflows.original_steps[0]
+            .commit_suggestion
+            .as_ref()
+            .expect("commit card must remain visible with persistent error");
+        assert!(cs_err.commit_error.contains("error TS2322"));
+
+        // Remove failing hook -> retry commit -> succeeds, clears `commit_error`, commits ONLY the 3 real sidecar files!
+        std::fs::remove_file(&hook_path).unwrap();
+        let sha = rt
+            .streamlined_execute_designated_commit("TASK-TRAP1", None)
+            .expect("retry after fixing pre-commit must succeed");
+        assert!(sha.len() >= 7);
+
+        let committed = git_run_test(&dir, &["show", "--pretty=", "--name-only", "HEAD"]);
+        let mut c_lines: Vec<&str> = committed
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        c_lines.sort();
+        assert_eq!(
+            c_lines,
+            vec![
+                "src/sidecar/Cargo.lock",
+                "src/sidecar/Cargo.toml",
+                "src/sidecar/src/main.rs",
+            ]
+        );
+
+        let dto_ok = project_dto(&rt);
+        let cs_ok = dto_ok.workflows.original_steps[0]
+            .commit_suggestion
+            .as_ref()
+            .expect("committed state shown");
+        assert!(cs_ok.commit_error.is_empty());
+        assert_eq!(cs_ok.committed_hash, sha);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -356,6 +356,7 @@ export component MainWindow inherits Window {
     callback streamlined-apply-replan();
     callback streamlined-dismiss-replan();
     callback streamlined-luna-commit();
+    callback streamlined-apply-gitignore();
     callback streamlined-dismiss-commit();
     callback streamlined-open-attachment(string, bool);
 
@@ -1362,6 +1363,7 @@ export component MainWindow inherits Window {
                 streamlined-apply-replan => { root.streamlined-apply-replan(); }
                 streamlined-dismiss-replan => { root.streamlined-dismiss-replan(); }
                 streamlined-luna-commit => { root.streamlined-luna-commit(); }
+                streamlined-apply-gitignore => { root.streamlined-apply-gitignore(); }
                 streamlined-dismiss-commit => { root.streamlined-dismiss-commit(); }
                 streamlined-open-attachment(p, rev) => { root.streamlined-open-attachment(p, rev); }
             }

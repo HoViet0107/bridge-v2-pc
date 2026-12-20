@@ -166,6 +166,7 @@ export component InspectorPanel inherits Rectangle {
     callback streamlined-apply-replan();
     callback streamlined-dismiss-replan();
     callback streamlined-luna-commit();
+    callback streamlined-apply-gitignore();
     callback streamlined-dismiss-commit();
     callback streamlined-open-attachment(string, bool);
 
@@ -915,8 +916,8 @@ export component InspectorPanel inherits Rectangle {
                             if root.streamlined-commit.has-value: Rectangle {
                                 border-radius: 10px;
                                 border-width: 1.5px;
-                                border-color: Theme.status-green-border;
-                                background: Theme.status-green-bg;
+                                border-color: root.streamlined-commit.commit-error != "" ? Theme.status-red-border : Theme.status-green-border;
+                                background: root.streamlined-commit.commit-error != "" ? Theme.status-red-bg : Theme.status-green-bg;
 
                                 VerticalLayout {
                                     padding: 11px;
@@ -926,8 +927,71 @@ export component InspectorPanel inherits Rectangle {
                                         text: root.streamlined-commit.scope-label;
                                         font-size: 12px;
                                         font-weight: 700;
-                                        color: #166534;
+                                        color: root.streamlined-commit.commit-error != "" ? #991b1b : #166534;
                                         wrap: word-wrap;
+                                    }
+
+                                    // Persistent Detailed Commit Error Box (never vanishes after 3s!)
+                                    if root.streamlined-commit.commit-error != "": Rectangle {
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: Theme.status-red-border;
+                                        background: #ffffff;
+
+                                        VerticalLayout {
+                                            padding: 9px;
+                                            spacing: 6px;
+
+                                            HorizontalLayout {
+                                                alignment: space-between;
+                                                Text {
+                                                    text: I18n.vi ? "⚠ Lỗi khi thực hiện Commit:" : "⚠ Commit Error Details:";
+                                                    font-size: 11px;
+                                                    font-weight: 700;
+                                                    color: #b91c1c;
+                                                    vertical-alignment: center;
+                                                }
+                                                LightActionButton {
+                                                    text: I18n.vi ? "Chép lỗi" : "Copy Error";
+                                                    clicked => { root.copy-artifact-content(root.streamlined-commit.commit-error); }
+                                                }
+                                            }
+
+                                            Text {
+                                                text: root.streamlined-commit.commit-error;
+                                                font-size: 10.5px;
+                                                color: #7f1d1d;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
+                                    // 1-Click Build/Cache `.gitignore` Hygiene Suggestion
+                                    if root.streamlined-commit.ignore-rules-count > 0: Rectangle {
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: Theme.status-amber-border;
+                                        background: Theme.status-amber-bg;
+
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 5px;
+
+                                            Text {
+                                                text: root.streamlined-commit.ignore-note;
+                                                font-size: 10.5px;
+                                                color: #92400e;
+                                                wrap: word-wrap;
+                                            }
+
+                                            LightActionButton {
+                                                wrap-text: true;
+                                                icon: "shield";
+                                                text: I18n.vi ? "Đưa rác build/cache vào .gitignore" : "Add Build/Cache Junk to .gitignore";
+                                                enabled: !root.action-busy;
+                                                clicked => { root.streamlined-apply-gitignore(); }
+                                            }
+                                        }
                                     }
 
                                     if root.streamlined-commit.committed-hash != "": Text {
@@ -941,40 +1005,48 @@ export component InspectorPanel inherits Rectangle {
                                     if root.streamlined-commit.committed-hash == "": VerticalLayout {
                                         spacing: 6px;
 
-                                        Text {
-                                            text: (I18n.vi ? "Nội dung gợi ý: " : "Message: ") + root.streamlined-commit.commit-message;
-                                            font-size: 11px;
-                                            font-weight: 600;
-                                            color: Theme.text-primary;
-                                            wrap: word-wrap;
-                                        }
+                                        if root.streamlined-commit.files-count > 0: VerticalLayout {
+                                            spacing: 5px;
 
-                                        Text {
-                                            text: (I18n.vi ? "Tệp chỉ định: " : "Designated files: ") + root.streamlined-commit.files-summary;
-                                            font-size: 10.5px;
-                                            color: Theme.text-secondary;
-                                            wrap: word-wrap;
-                                        }
+                                            Text {
+                                                text: (I18n.vi ? "Nội dung gợi ý: " : "Message: ") + root.streamlined-commit.commit-message;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: Theme.text-primary;
+                                                wrap: word-wrap;
+                                            }
 
-                                        if root.streamlined-commit.staged-note != "": Text {
-                                            text: root.streamlined-commit.staged-note;
-                                            font-size: 10px;
-                                            color: #166534;
-                                            wrap: word-wrap;
+                                            Text {
+                                                text: (I18n.vi ? "Tệp chỉ định: " : "Designated files: ") + root.streamlined-commit.files-summary;
+                                                font-size: 10.5px;
+                                                color: Theme.text-secondary;
+                                                wrap: word-wrap;
+                                            }
+
+                                            if root.streamlined-commit.staged-note != "": Text {
+                                                text: root.streamlined-commit.staged-note;
+                                                font-size: 10px;
+                                                color: #166534;
+                                                wrap: word-wrap;
+                                            }
                                         }
 
                                         HorizontalLayout {
                                             spacing: 6px;
-                                            LightActionButton {
+                                            if root.streamlined-commit.files-count > 0: LightActionButton {
                                                 wrap-text: true;
                                                 icon: "shield";
-                                                text: I18n.vi ? "Lưu code (Luna Commit)" : "Commit Designated Files (Luna)";
+                                                text: root.streamlined-commit.commit-error != ""
+                                                    ? (I18n.vi ? "Thử lại Commit (Luna)" : "Retry Commit (Luna)")
+                                                    : (I18n.vi ? "Lưu code (Luna Commit)" : "Commit Designated Files (Luna)");
                                                 primary: true;
                                                 enabled: !root.action-busy;
                                                 clicked => { root.streamlined-luna-commit(); }
                                             }
                                             LightActionButton {
-                                                text: I18n.vi ? "Để sau" : "Later";
+                                                text: root.streamlined-commit.commit-error != ""
+                                                    ? (I18n.vi ? "Đóng lỗi" : "Clear Error")
+                                                    : (I18n.vi ? "Để sau" : "Later");
                                                 enabled: !root.action-busy;
                                                 clicked => { root.streamlined-dismiss-commit(); }
                                             }
