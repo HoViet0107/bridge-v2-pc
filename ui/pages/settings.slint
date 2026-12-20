@@ -202,6 +202,7 @@ export component SettingsPage inherits Rectangle {
     in property <int> mobile-paired-count: 0;
     in property <string> mobile-sync-mode: "cloudflare";
     in property <string> mobile-cf-url: "";
+    in property <string> mobile-cf-error: "";
     in property <bool> mobile-cf-installed: false;
     in property <bool> mobile-cf-busy: false;
     in-out property <bool> mobile-ntfy-enabled: false;
@@ -956,9 +957,11 @@ export component SettingsPage inherits Rectangle {
                                     label: I18n.vi ? "Cloudflare Tunnel (cloudflared)" : "Cloudflare Tunnel (cloudflared)";
                                     hint: root.mobile-cf-url != ""
                                         ? root.mobile-cf-url
-                                        : (root.mobile-cf-installed
-                                            ? (I18n.vi ? "cloudflared đã sẵn sàng trên máy tính · Bật đồng bộ để tạo link HTTPS" : "cloudflared installed · Enable sync to start HTTPS tunnel")
-                                            : (I18n.vi ? "Chưa tìm thấy cloudflared — bấm nút bên phải để cài tự động" : "cloudflared not found — click button to install automatically"));
+                                        : (root.mobile-cf-error != ""
+                                            ? root.mobile-cf-error
+                                            : (root.mobile-cf-installed
+                                                ? (I18n.vi ? "cloudflared đã sẵn sàng trên máy tính · Bật đồng bộ để tạo link HTTPS" : "cloudflared installed · Enable sync to start HTTPS tunnel")
+                                                : (I18n.vi ? "Chưa tìm thấy cloudflared — bấm nút bên phải để cài tự động" : "cloudflared not found — click button to install automatically")));
                                     HorizontalLayout {
                                         spacing: 6px;
                                         if root.mobile-cf-url != "": LightActionButton {
@@ -970,7 +973,9 @@ export component SettingsPage inherits Rectangle {
                                             icon: "refresh";
                                             text: root.mobile-cf-busy
                                                 ? (I18n.vi ? "Đang xử lý..." : "Working...")
-                                                : (I18n.vi ? "Cài / Kiểm tra cloudflared" : "Install / Check cloudflared");
+                                                : (root.mobile-cf-installed
+                                                    ? (I18n.vi ? "Kiểm tra / Kết nối lại Tunnel" : "Check / Reconnect Tunnel")
+                                                    : (I18n.vi ? "Cài cloudflared tự động" : "Install cloudflared"));
                                             enabled: !root.mobile-cf-busy;
                                             clicked => { root.install-or-check-cloudflared(); }
                                         }

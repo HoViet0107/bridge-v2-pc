@@ -5818,6 +5818,232 @@ fn cloudflare_supervisor_mock_binary_and_silent_discovery_roundtrip() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+#[test]
+fn cloudflare_log_classifier_detects_http_429_and_post_connect_errors() {
+    use super::tunnel::classify_cloudflared_error_line;
+
+    assert_eq!(
+        classify_cloudflared_error_line(
+            "2026-12-20T16:22:11Z INF Thank you for trying Cloudflare Tunnel."
+        ),
+        None
+    );
+    assert_eq!(
+        classify_cloudflared_error_line(
+            "2026-12-20T16:22:11Z INF Requesting new quick Tunnel on trycloudflare.com..."
+        ),
+        None
+    );
+    assert_eq!(
+        classify_cloudflared_error_line(
+            "2026-12-20T16:22:11Z INF Your quick Tunnel has been created! Visit it at it."
+        ),
+        None
+    );
+
+    let (is_429, msg_429) =
+        classify_cloudflared_error_line("quick tunnel provisioning failed with status 429")
+            .expect("must classify 429");
+    assert!(is_429, "HTTP 429 must set rate_limited flag");
+    assert!(msg_429.contains("429"));
+
+    let (is_429_tmr, _) =
+        classify_cloudflared_error_line("failed to request quick Tunnel: 429 Too Many Requests")
+            .expect("must classify Too Many Requests");
+    assert!(is_429_tmr);
+
+    let (is_429_post, msg_post) = classify_cloudflared_error_line(
+        "ERR Failed to serve quic connection error=\"context deadline exceeded\"",
+    )
+    .expect("must classify transport failure");
+    assert!(!is_429_post);
+    assert!(msg_post.contains("deadline exceeded"));
+
+    let (is_429_refused, _) =
+        classify_cloudflared_error_line("Unable to reach the origin service: connection refused")
+            .expect("must classify origin refusal");
+    assert!(!is_429_refused);
+}
+
+#[test]
+fn cloudflare_supervisor_uses_http2_and_surfaces_429_rate_limit_status() {
+    use super::tunnel::CloudflaredSupervisor;
+    use std::sync::{Arc, Mutex};
+
+    let tmp_dir = std::env::temp_dir().join(format!("bridge_cf_429_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let mock_bin = tmp_dir.join("mock_cf_429.cmd");
+    let inv_log = tmp_dir.join("invocations.log");
+    let args_log = tmp_dir.join("args.log");
+    std::fs::write(
+        &mock_bin,
+        "@echo off\r\necho call>>\"%~dp0invocations.log\"\r\necho %*>>\"%~dp0args.log\"\r\necho 2026-12-20T16:22:11Z INF Requesting new quick Tunnel on trycloudflare.com... 1>&2\r\necho quick tunnel provisioning failed with status 429 1>&2\r\nexit /b 1\r\n",
+    )
+    .unwrap();
+
+    let statuses: Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let st_clone = Arc::clone(&statuses);
+
+    let mut sup = CloudflaredSupervisor::start(
+        47821,
+        Some(mock_bin),
+        move |status, host, err| {
+            st_clone
+                .lock()
+                .unwrap()
+                .push((status.to_string(), host, err));
+        },
+        |_| {},
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        if statuses
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(s, _, _)| s == "rate_limited")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    // Verify it does NOT hammer retry within 2.5s after entering rate_limited cooldown
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    sup.stop();
+
+    let args_txt = std::fs::read_to_string(&args_log).unwrap_or_default();
+    assert!(
+        args_txt.contains("--protocol http2"),
+        "expected --protocol http2 in cloudflared args, got: {:?}",
+        args_txt
+    );
+
+    let inv_txt = std::fs::read_to_string(&inv_log).unwrap_or_default();
+    let inv_count = inv_txt.lines().filter(|l| !l.trim().is_empty()).count();
+    assert_eq!(
+        inv_count, 1,
+        "429 cooldown must prevent immediate retry storm (invocations={})",
+        inv_count
+    );
+
+    let recorded = statuses.lock().unwrap().clone();
+    let rl_entry = recorded
+        .iter()
+        .find(|(s, _, _)| s == "rate_limited")
+        .expect("must emit rate_limited status");
+    let err_txt = rl_entry.2.clone().unwrap_or_default();
+    assert!(
+        err_txt.contains("HTTP 429"),
+        "expected HTTP 429 countdown message, got: {:?}",
+        err_txt
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn cloudflare_supervisor_survives_tailscale_ip_flap_without_restart() {
+    use std::net::{Ipv4Addr, TcpListener};
+
+    let tmp_dir = std::env::temp_dir().join(format!("bridge_cf_flap_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let mock_bin = tmp_dir.join("mock_cf_keepalive.cmd");
+    let inv_log = tmp_dir.join("invocations.log");
+    std::fs::write(
+        &mock_bin,
+        "@echo off\r\necho call>>\"%~dp0invocations.log\"\r\necho INF https://flap-safe-tunnel.trycloudflare.com\r\nping -n 15 127.0.0.1 >nul\r\n",
+    )
+    .unwrap();
+
+    // Reserve a free ephemeral port number cleanly
+    let free_port = {
+        let probe = TcpListener::bind(("127.0.0.1", 0)).expect("probe free port");
+        probe.local_addr().unwrap().port()
+    };
+
+    let (rt, store, db_path) = temp_mobile_env("cf_flap_test");
+    let mut cfg = store.load_app_settings().unwrap();
+    cfg.mobile_sync_enabled = false;
+    cfg.mobile_sync_mode = "cloudflare".into();
+    cfg.mobile_sync_port = free_port;
+    store.save_app_settings(&cfg).unwrap();
+    let _ = rt.update_app_setting("mobile_sync_mode", "cloudflare");
+    let _ = rt.update_app_setting("mobile_sync_enabled", "false");
+    let _ = rt.update_app_setting("mobile_sync_port", &free_port.to_string());
+
+    let ctrl = MobileSyncController::new(
+        Arc::clone(&rt),
+        store.clone(),
+        db_path.to_string_lossy().to_string(),
+    );
+    ctrl.set_test_cloudflared_bin(Some(mock_bin));
+    ctrl.set_test_tailscale_ip(None);
+    let _ = rt.update_app_setting("mobile_sync_enabled", "true");
+    let bound_port = ctrl
+        .reconcile_listener_with_settings(true, free_port)
+        .expect("initial cloudflare bind");
+    assert_eq!(bound_port, free_port);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        let proj = ctrl.ui_projection(true);
+        if proj.cloudflare_host == "flap-safe-tunnel.trycloudflare.com" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(
+        ctrl.ui_projection(true).cloudflare_host,
+        "flap-safe-tunnel.trycloudflare.com"
+    );
+
+    // Simulate Tailscale turning ON (interface change) then OFF again!
+    ctrl.set_test_tailscale_ip(Some(Ipv4Addr::new(100, 120, 112, 31)));
+    let _ = ctrl.reconcile_listener_with_settings(true, free_port);
+    let proj_mid = ctrl.ui_projection(true);
+    assert_eq!(proj_mid.cloudflare_status, "connected");
+    assert_eq!(proj_mid.cloudflare_host, "flap-safe-tunnel.trycloudflare.com");
+
+    ctrl.set_test_tailscale_ip(None);
+    let _ = ctrl.reconcile_listener_with_settings(true, free_port);
+    let proj_after = ctrl.ui_projection(true);
+    assert_eq!(proj_after.cloudflare_status, "connected");
+    assert_eq!(proj_after.cloudflare_host, "flap-safe-tunnel.trycloudflare.com");
+
+    // Verify ui_projection surfaces cloudflare_error honestly during rate_limited / restarting
+    {
+        let mut h = ctrl.hub.lock().unwrap();
+        h.cloudflare_host.clear();
+        h.cloudflare_status = "rate_limited".into();
+        h.cloudflare_error = "Cloudflare tạm giới hạn (HTTP 429) — tự thử lại sau 75s".into();
+    }
+    let proj_rl = ctrl.ui_projection(true);
+    assert!(
+        proj_rl.endpoint_display.contains("HTTP 429"),
+        "ui_projection must NOT mask rate_limited behind 'Đang mở Cloudflare Tunnel...', got: {:?}",
+        proj_rl.endpoint_display
+    );
+    assert!(proj_rl.cloudflare_error.contains("HTTP 429"));
+
+    ctrl.shutdown();
+    rt.shutdown_all();
+
+    let inv_txt = std::fs::read_to_string(&inv_log).unwrap_or_default();
+    let inv_count = inv_txt.lines().filter(|l| !l.trim().is_empty()).count();
+    assert_eq!(
+        inv_count, 1,
+        "CloudflaredSupervisor must NOT restart when Tailscale IP flaps (invocations={})",
+        inv_count
+    );
+
+    let _ = std::fs::remove_file(db_path);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+
 
 
 

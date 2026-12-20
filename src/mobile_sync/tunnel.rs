@@ -376,6 +376,51 @@ pub struct CloudflaredSupervisor {
     worker: Option<JoinHandle<()>>,
 }
 
+/// Returns `Some((is_rate_limited, summary))` when a `cloudflared` output line indicates a
+/// provisioning or transport failure.
+pub fn classify_cloudflared_error_line(line: &str) -> Option<(bool, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("thank you for trying cloudflare tunnel")
+        || lower.contains("requesting new quick tunnel")
+        || lower.contains("your quick tunnel has been created")
+    {
+        return None;
+    }
+    let summary: String = trimmed.chars().take(180).collect();
+    if lower.contains("status 429")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || (lower.contains("quick tunnel") && lower.contains("429"))
+    {
+        return Some((true, summary));
+    }
+    if trimmed.contains("ERR")
+        || lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("unable to")
+        || lower.contains("connection refused")
+        || lower.contains("context deadline exceeded")
+    {
+        return Some((false, summary));
+    }
+    None
+}
+
+fn shorten_err_summary(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
 impl CloudflaredSupervisor {
     #[allow(clippy::too_many_arguments)]
     pub fn start<F, P>(
@@ -406,8 +451,10 @@ impl CloudflaredSupervisor {
         let worker = std::thread::Builder::new()
             .name("bridge-cloudflared".into())
             .spawn(move || {
-                let backoff_secs = [2u64, 5, 10];
-                let mut attempt = 0usize;
+                let normal_backoffs = [4u64, 10, 25, 60];
+                let rate_limit_cooldowns = [75u64, 135, 210];
+                let mut normal_attempt = 0usize;
+                let mut rate_limit_attempt = 0usize;
                 while !stop_bg.load(Ordering::SeqCst) {
                     let bin_path = match mock_bin_for_test.clone().or_else(find_cloudflared_binary) {
                         Some(p) => p,
@@ -426,6 +473,8 @@ impl CloudflaredSupervisor {
                     cmd.args([
                         "tunnel",
                         "--no-autoupdate",
+                        "--protocol",
+                        "http2",
                         "--url",
                         &format!("http://127.0.0.1:{}", port),
                     ])
@@ -441,13 +490,18 @@ impl CloudflaredSupervisor {
                     let mut child = match cmd.spawn() {
                         Ok(c) => c,
                         Err(e) => {
+                            let wait_secs =
+                                normal_backoffs[normal_attempt.min(normal_backoffs.len() - 1)];
+                            normal_attempt = normal_attempt.saturating_add(1);
                             on_status(
                                 "error",
                                 None,
-                                Some(format!("Không chạy được cloudflared: {}", e)),
+                                Some(format!(
+                                    "Không chạy được cloudflared: {} — thử lại sau {}s",
+                                    e, wait_secs
+                                )),
                             );
-                            let wait = Duration::from_secs(backoff_secs[attempt.min(2)]);
-                            attempt = attempt.saturating_add(1);
+                            let wait = Duration::from_secs(wait_secs);
                             let start = Instant::now();
                             while start.elapsed() < wait && !stop_bg.load(Ordering::SeqCst) {
                                 std::thread::sleep(Duration::from_millis(200));
@@ -483,21 +537,32 @@ impl CloudflaredSupervisor {
 
                     *child_bg.lock().unwrap() = Some(child);
                     let mut active_host: Option<String> = None;
+                    let mut connected_at: Option<Instant> = None;
                     let mut last_heartbeat = Instant::now();
                     let mut last_err_line = String::new();
+                    let mut saw_rate_limit = false;
 
                     while !stop_bg.load(Ordering::SeqCst) {
                         match line_rx.recv_timeout(Duration::from_millis(500)) {
                             Ok(line) => {
                                 if active_host.is_none() {
                                     if let Some(host) = extract_trycloudflare_host(&line) {
-                                        attempt = 0;
                                         active_host = Some(host.clone());
+                                        connected_at = Some(Instant::now());
+                                        saw_rate_limit = false;
+                                        rate_limit_attempt = 0;
+                                        last_err_line.clear();
                                         last_heartbeat = Instant::now();
                                         on_status("connected", Some(host.clone()), None);
                                         on_heartbeat(&host);
-                                    } else if line.contains("ERR") || line.contains("error") {
-                                        last_err_line = line.chars().take(180).collect();
+                                        continue;
+                                    }
+                                }
+                                if let Some((is_429, summary)) = classify_cloudflared_error_line(&line)
+                                {
+                                    last_err_line = summary;
+                                    if is_429 {
+                                        saw_rate_limit = true;
                                     }
                                 }
                             }
@@ -535,16 +600,47 @@ impl CloudflaredSupervisor {
                         break;
                     }
 
-                    let err_msg = if last_err_line.is_empty() {
-                        "Tiến trình cloudflared vừa ngắt — đang tự khởi động lại...".to_string()
+                    if connected_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(45))
+                        && !saw_rate_limit
+                    {
+                        normal_attempt = 0;
+                    }
+
+                    let (status_code, wait_secs) = if saw_rate_limit {
+                        let w = rate_limit_cooldowns
+                            [rate_limit_attempt.min(rate_limit_cooldowns.len() - 1)];
+                        rate_limit_attempt = rate_limit_attempt.saturating_add(1);
+                        ("rate_limited", w)
                     } else {
-                        format!("cloudflared ngắt ({}) — đang thử lại...", last_err_line)
+                        let w = normal_backoffs[normal_attempt.min(normal_backoffs.len() - 1)];
+                        normal_attempt = normal_attempt.saturating_add(1);
+                        ("restarting", w)
                     };
-                    on_status("restarting", None, Some(err_msg));
-                    let wait = Duration::from_secs(backoff_secs[attempt.min(2)]);
-                    attempt = attempt.saturating_add(1);
+
                     let start = Instant::now();
-                    while start.elapsed() < wait && !stop_bg.load(Ordering::SeqCst) {
+                    let wait = Duration::from_secs(wait_secs);
+                    let mut last_reported_rem = u64::MAX;
+                    let short_err = shorten_err_summary(&last_err_line, 72);
+                    loop {
+                        let elapsed = start.elapsed();
+                        if elapsed >= wait || stop_bg.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let rem = wait.saturating_sub(elapsed).as_secs().saturating_add(1).min(wait_secs);
+                        if rem != last_reported_rem && (rem == wait_secs || rem % 5 == 0) {
+                            last_reported_rem = rem;
+                            let err_msg = if status_code == "rate_limited" {
+                                format!(
+                                    "Cloudflare tạm giới hạn (HTTP 429) — tự thử lại sau {}s",
+                                    rem
+                                )
+                            } else if short_err.is_empty() {
+                                format!("Tunnel vừa ngắt — tự kết nối lại sau {}s...", rem)
+                            } else {
+                                format!("Tunnel ngắt ({}) — thử lại sau {}s", short_err, rem)
+                            };
+                            on_status(status_code, None, Some(err_msg));
+                        }
                         std::thread::sleep(Duration::from_millis(200));
                     }
                 }

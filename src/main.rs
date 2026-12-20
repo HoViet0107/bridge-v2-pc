@@ -6905,6 +6905,12 @@ fn sync_runtime_projection(
         if let Some(mc) = MOBILE_SYNC_CTRL.get() {
             let mp = mc.ui_projection(vi);
             mp.listening.hash(&mut h);
+            mp.sync_mode.hash(&mut h);
+            mp.endpoint_display.hash(&mut h);
+            mp.cloudflare_host.hash(&mut h);
+            mp.cloudflare_status.hash(&mut h);
+            mp.cloudflare_error.hash(&mut h);
+            mp.cloudflared_installed.hash(&mut h);
             mp.pin_display.hash(&mut h);
             mp.paired_count.hash(&mut h);
             mp.pairing_uri.hash(&mut h);
@@ -6912,6 +6918,7 @@ fn sync_runtime_projection(
         }
         cfg.language.hash(&mut h);
         cfg.mobile_sync_enabled.hash(&mut h);
+        cfg.mobile_sync_mode.hash(&mut h);
         cfg.mobile_ntfy_enabled.hash(&mut h);
         cfg.notifications_enabled.hash(&mut h);
         cfg.sound_notifications_enabled.hash(&mut h);
@@ -7011,6 +7018,7 @@ fn sync_runtime_projection(
                 format!("https://{}", mproj.cloudflare_host)
             };
             ui.set_settings_mobile_cf_url(SharedString::from(cf_url.as_str()));
+            ui.set_settings_mobile_cf_error(SharedString::from(mproj.cloudflare_error.as_str()));
             ui.set_settings_mobile_sync_status_label(SharedString::from(
                 mproj.endpoint_display.as_str(),
             ));

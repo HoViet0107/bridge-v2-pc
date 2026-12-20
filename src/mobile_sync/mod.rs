@@ -44,7 +44,7 @@ use std::io::{Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -455,6 +455,7 @@ pub struct MobileSyncUiProjection {
     pub sync_mode: String,
     pub cloudflare_host: String,
     pub cloudflare_status: String,
+    pub cloudflare_error: String,
     pub cloudflared_installed: bool,
 }
 
@@ -558,9 +559,15 @@ pub struct MobileSyncController {
     plan_cache: Mutex<MarkdownRenderCache>,
     hub: Mutex<HubState>,
     condvar: Condvar,
+    reconcile_lock: Mutex<()>,
+    reconcile_scheduled: AtomicBool,
     daemon: Mutex<Option<ActiveDaemonInstance>>,
     tunnel_supervisor: Mutex<Option<tunnel::CloudflaredSupervisor>>,
     on_ui_refresh: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    test_tailscale_ip: Mutex<Option<Option<Ipv4Addr>>>,
+    #[cfg(test)]
+    test_cloudflared_bin: Mutex<Option<PathBuf>>,
 }
 
 impl MobileSyncController {
@@ -660,9 +667,15 @@ impl MobileSyncController {
                 },
             }),
             condvar: Condvar::new(),
+            reconcile_lock: Mutex::new(()),
+            reconcile_scheduled: AtomicBool::new(false),
             daemon: Mutex::new(None),
             tunnel_supervisor: Mutex::new(None),
             on_ui_refresh: Mutex::new(None),
+            #[cfg(test)]
+            test_tailscale_ip: Mutex::new(None),
+            #[cfg(test)]
+            test_cloudflared_bin: Mutex::new(None),
         });
 
         if initial_snap.app_settings.mobile_sync_enabled {
@@ -686,25 +699,56 @@ impl MobileSyncController {
         }
     }
 
+    #[cfg(test)]
+    pub fn set_test_tailscale_ip(&self, val: Option<Ipv4Addr>) {
+        *self.test_tailscale_ip.lock().unwrap() = Some(val);
+    }
+
+    #[cfg(test)]
+    pub fn set_test_cloudflared_bin(&self, bin: Option<PathBuf>) {
+        *self.test_cloudflared_bin.lock().unwrap() = bin;
+    }
+
+    fn effective_tailscale_ipv4(&self) -> Option<Ipv4Addr> {
+        #[cfg(test)]
+        if let Some(override_val) = *self.test_tailscale_ip.lock().unwrap() {
+            return override_val;
+        }
+        detect_tailscale_ipv4()
+    }
+
+    fn effective_cloudflared_mock_bin(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        {
+            return self.test_cloudflared_bin.lock().unwrap().clone();
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
     /// Starts, stops, or rebinds the embedded TCP listener when `mobile_sync_enabled` or `mobile_sync_port` changes.
-    /// Runs in `< 2ms` with zero UI-thread blocking.
+    /// Serialized by `reconcile_lock` (lock order: `reconcile_lock` -> `daemon` -> `tunnel_supervisor` -> `hub`).
     pub fn reconcile_listener_with_settings(
         self: &Arc<Self>,
         enabled: bool,
         requested_port: u16,
     ) -> Result<u16, String> {
+        let _reconcile_guard = self.reconcile_lock.lock().unwrap();
         let port = if requested_port == 0 {
             0
         } else {
             clamp_mobile_sync_port(requested_port)
         };
-        let detected_ts = detect_tailscale_ipv4();
+        let detected_ts = self.effective_tailscale_ipv4();
         let ts_str = detected_ts.map(|ip| ip.to_string()).unwrap_or_default();
         let sync_mode = {
             let h = self.hub.lock().unwrap();
             crate::storage::sanitize_mobile_sync_mode(&h.latest_snap.app_settings.mobile_sync_mode)
         };
-        let cf_installed = tunnel::find_cloudflared_binary().is_some();
+        let cf_installed =
+            self.effective_cloudflared_mock_bin().is_some() || tunnel::find_cloudflared_binary().is_some();
 
         let mut daemon_guard = self.daemon.lock().unwrap();
         if !enabled {
@@ -746,7 +790,10 @@ impl MobileSyncController {
                     pm
                 };
                 drop(daemon_guard);
-                if prev_mode != sync_mode || (sync_mode == "cloudflare" && self.tunnel_supervisor.lock().unwrap().is_none()) {
+                let need_cf_reconcile = prev_mode != sync_mode
+                    || (sync_mode == "cloudflare"
+                        && self.tunnel_supervisor.lock().unwrap().is_none());
+                if need_cf_reconcile {
                     self.reconcile_tunnel_supervisor(run_port, &sync_mode);
                     let mut h = self.hub.lock().unwrap();
                     Self::refresh_qr_cache_locked(&mut h, &self.pc_name);
@@ -756,7 +803,18 @@ impl MobileSyncController {
                 return Ok(run_port);
             }
         }
-        self.stop_tunnel_supervisor();
+        // Only tear down an active Cloudflare Tunnel when leaving cloudflare mode or changing port.
+        // Turning Tailscale VPN on/off MUST NOT interrupt a working Cloudflare Tunnel!
+        let must_stop_tunnel_before_rebind = sync_mode != "cloudflare"
+            || self
+                .tunnel_supervisor
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| port != 0 && s.port != port);
+        if must_stop_tunnel_before_rebind {
+            self.stop_tunnel_supervisor();
+        }
         if let Some(mut old) = daemon_guard.take() {
             old.stop(&self.condvar);
         }
@@ -765,11 +823,16 @@ impl MobileSyncController {
         let lo_listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
             Ok(l) => l,
             Err(e) => {
+                self.stop_tunnel_supervisor();
                 let err_msg = format!("Không thể mở cổng {}: {}", port, e);
-                let mut h = self.hub.lock().unwrap();
-                h.listening = false;
-                h.tailscale_ip = ts_str;
-                h.bind_error = err_msg.clone();
+                {
+                    let mut h = self.hub.lock().unwrap();
+                    h.listening = false;
+                    h.tailscale_ip = ts_str;
+                    h.cloudflare_host.clear();
+                    h.bind_error = err_msg.clone();
+                }
+                self.notify_pc_ui();
                 return Err(err_msg);
             }
         };
@@ -894,7 +957,8 @@ impl MobileSyncController {
             return;
         }
 
-        let cf_installed = tunnel::find_cloudflared_binary().is_some();
+        let mock_bin = self.effective_cloudflared_mock_bin();
+        let cf_installed = mock_bin.is_some() || tunnel::find_cloudflared_binary().is_some();
         if !cf_installed {
             self.stop_tunnel_supervisor();
             let mut h = self.hub.lock().unwrap();
@@ -919,7 +983,7 @@ impl MobileSyncController {
         let ctrl_hb = Arc::clone(self);
         let sup = tunnel::CloudflaredSupervisor::start(
             actual_port,
-            None,
+            mock_bin,
             move |status, maybe_host, maybe_err| {
                 {
                     let mut h = ctrl_status.hub.lock().unwrap();
@@ -928,7 +992,7 @@ impl MobileSyncController {
                     if let Some(host) = maybe_host {
                         h.cloudflare_host = host;
                         h.cloudflare_error.clear();
-                    } else if matches!(status, "missing" | "error" | "restarting") {
+                    } else if matches!(status, "missing" | "error" | "restarting" | "rate_limited") {
                         h.cloudflare_host.clear();
                     }
                     if let Some(err) = maybe_err {
@@ -948,7 +1012,7 @@ impl MobileSyncController {
     /// 1-click install/verify `cloudflared.exe` and restart Cloudflare Quick Tunnel if enabled.
     pub fn install_and_restart_cloudflared(self: &Arc<Self>) -> Result<String, String> {
         let bin = tunnel::install_or_verify_cloudflared()?;
-        let (enabled, port, mode) = {
+        let (enabled, want_port) = {
             let mut h = self.hub.lock().unwrap();
             h.cloudflared_installed = true;
             h.cloudflare_error.clear();
@@ -957,13 +1021,15 @@ impl MobileSyncController {
             }
             (
                 h.latest_snap.app_settings.mobile_sync_enabled,
-                h.bound_port,
-                h.sync_mode.clone(),
+                clamp_mobile_sync_port(h.latest_snap.app_settings.mobile_sync_port),
             )
         };
-        if enabled && mode == "cloudflare" {
-            self.stop_tunnel_supervisor();
-            self.reconcile_tunnel_supervisor(port, &mode);
+        if enabled {
+            {
+                let _reconcile_guard = self.reconcile_lock.lock().unwrap();
+                self.stop_tunnel_supervisor();
+            }
+            let _ = self.reconcile_listener_with_settings(true, want_port);
         }
         self.notify_pc_ui();
         Ok(format!("Đã sẵn sàng cloudflared: {}", bin.display()))
@@ -1317,10 +1383,23 @@ impl MobileSyncController {
         self.condvar.notify_all();
 
         if need_reconcile {
-            let ctrl = Arc::clone(self);
-            std::thread::spawn(move || {
-                let _ = ctrl.reconcile_listener_with_settings(want_enabled, want_port);
-            });
+            if !self.reconcile_scheduled.swap(true, Ordering::SeqCst) {
+                let ctrl = Arc::clone(self);
+                std::thread::spawn(move || loop {
+                    ctrl.reconcile_scheduled.store(false, Ordering::SeqCst);
+                    let (en, p) = {
+                        let h = ctrl.hub.lock().unwrap();
+                        (
+                            h.latest_snap.app_settings.mobile_sync_enabled,
+                            clamp_mobile_sync_port(h.latest_snap.app_settings.mobile_sync_port),
+                        )
+                    };
+                    let _ = ctrl.reconcile_listener_with_settings(en, p);
+                    if !ctrl.reconcile_scheduled.load(Ordering::SeqCst) {
+                        break;
+                    }
+                });
+            }
         }
 
         if ntfy_enabled && !ntfy_topic.trim().is_empty() && !notifications.is_empty() {
@@ -1435,7 +1514,7 @@ impl MobileSyncController {
                 } else {
                     "cloudflared missing — click 'Install / Check'".to_string()
                 }
-            } else if h.cloudflare_status == "error" && !h.cloudflare_error.is_empty() {
+            } else if !h.cloudflare_error.is_empty() {
                 h.cloudflare_error.clone()
             } else if vi {
                 "Đang mở Cloudflare Tunnel...".to_string()
@@ -1484,6 +1563,7 @@ impl MobileSyncController {
             sync_mode: h.sync_mode.clone(),
             cloudflare_host: h.cloudflare_host.clone(),
             cloudflare_status: h.cloudflare_status.clone(),
+            cloudflare_error: h.cloudflare_error.clone(),
             cloudflared_installed: h.cloudflared_installed,
         }
     }

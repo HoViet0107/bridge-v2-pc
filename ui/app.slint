@@ -473,6 +473,7 @@ export component MainWindow inherits Window {
     in-out property <int> settings-mobile-paired-count: 0;
     in-out property <string> settings-mobile-sync-mode: "cloudflare";
     in-out property <string> settings-mobile-cf-url: "";
+    in-out property <string> settings-mobile-cf-error: "";
     in-out property <bool> settings-mobile-cf-installed: false;
     in-out property <bool> settings-mobile-cf-busy: false;
     in-out property <bool> settings-mobile-ntfy-enabled: false;
@@ -1217,6 +1218,7 @@ export component MainWindow inherits Window {
                         mobile-paired-count: root.settings-mobile-paired-count;
                         mobile-sync-mode: root.settings-mobile-sync-mode;
                         mobile-cf-url: root.settings-mobile-cf-url;
+                        mobile-cf-error: root.settings-mobile-cf-error;
                         mobile-cf-installed: root.settings-mobile-cf-installed;
                         mobile-cf-busy: root.settings-mobile-cf-busy;
                         mobile-ntfy-enabled <=> root.settings-mobile-ntfy-enabled;
