@@ -5552,6 +5552,272 @@ fn fix3_multi_approved_scope_expansions_and_reassessment_gate_unblock_cleanly() 
     let _ = std::fs::remove_file(db_path);
 }
 
+#[test]
+fn cloudflare_tunnel_hmac_btun1_roundtrip_extractor_and_qr_size() {
+    use super::tunnel::{
+        decrypt_discovery_record, encrypt_discovery_record, extract_trycloudflare_host,
+        hmac_sha256_raw, DiscoveryRecord,
+    };
+
+    // 1. Official RFC 4231 Test Case 2 ("Jefe" / "what do ya want for nothing?")
+    let mac = hmac_sha256_raw(b"Jefe", b"what do ya want for nothing?");
+    let mac_hex: String = mac.iter().map(|b| format!("{:02x}", b)).collect();
+    assert_eq!(
+        mac_hex,
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+
+    // 2. BTUN1 encrypt / decrypt round-trip + tamper rejection
+    let key = crate::storage::generate_random_tunnel_key();
+    assert_eq!(key.len(), 48);
+    let rec = DiscoveryRecord {
+        v: 1,
+        host: "silver-maple-test-1234.trycloudflare.com".into(),
+        scheme: "https".into(),
+        port: 443,
+        ts: 1_766_244_000,
+        boot: "boot_abc123def456".into(),
+    };
+    let env = encrypt_discovery_record(&key, &rec).expect("encrypt BTUN1");
+    assert!(env.starts_with("BTUN1."));
+    let dec = decrypt_discovery_record(&key, &env).expect("decrypt BTUN1");
+    assert_eq!(dec, rec);
+    assert!(
+        decrypt_discovery_record("000000000000000000000000000000000000000000000000", &env).is_err(),
+        "wrong key must be rejected"
+    );
+    let mut tampered = env.clone();
+    let last = tampered.pop().unwrap();
+    tampered.push(if last == 'a' { 'b' } else { 'a' });
+    assert!(
+        decrypt_discovery_record(&key, &tampered).is_err(),
+        "tampered HMAC tag must be rejected"
+    );
+
+    // 3. extract_trycloudflare_host must ignore api.trycloudflare.com and extract real tunnel host
+    assert_eq!(
+        extract_trycloudflare_host("INF Requesting new quick Tunnel on https://api.trycloudflare.com/v1"),
+        None
+    );
+    assert_eq!(
+        extract_trycloudflare_host(
+            "INF |  https://quiet-river-4821.trycloudflare.com                          |"
+        ),
+        Some("quiet-river-4821.trycloudflare.com".into())
+    );
+
+    // 4. Full Cloudflare pairing URI fits well within qr_svg.rs 271-byte limit and renders SVG
+    let pairing = super::EphemeralPairingSession::generate_new();
+    let uri = pairing.pairing_uri_cloudflare(
+        "quiet-river-4821-long-sample.trycloudflare.com",
+        "DESKTOP-TEST-VIỆT-NAM-9999",
+        &key,
+    );
+    assert!(
+        uri.len() <= 235,
+        "Cloudflare QR URI too long ({} bytes): {}",
+        uri.len(),
+        uri
+    );
+    assert!(uri.contains("m=cf"));
+    assert!(uri.contains(&format!("tk={}", key)));
+    let svg = generate_qr_svg(&uri).expect("Cloudflare QR URI must encode into SVG");
+    assert!(svg.starts_with("<svg "));
+}
+
+#[test]
+fn cloudflare_tunnel_key_security_gate_handshake_and_revoke_rotation() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let (rt, store, db_path) = temp_mobile_env("cf_gate_test");
+    let mut cfg = store.load_app_settings().unwrap();
+    cfg.mobile_sync_enabled = true;
+    cfg.mobile_sync_mode = "cloudflare".into();
+    cfg.mobile_sync_port = 0;
+    let initial_tk = cfg.mobile_tunnel_key.clone();
+    assert!(initial_tk.len() >= 32);
+    store.save_app_settings(&cfg).unwrap();
+    let _ = rt.update_app_setting("mobile_sync_mode", "cloudflare");
+    let _ = rt.update_app_setting("mobile_tunnel_key", &initial_tk);
+
+    let ctrl = MobileSyncController::new(
+        Arc::clone(&rt),
+        store.clone(),
+        db_path.to_string_lossy().to_string(),
+    );
+    let port = ctrl.reconcile_listener_with_settings(true, 0).expect("bind loopback");
+
+    let send_raw = |req: &str| -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        s.set_read_timeout(Some(std::time::Duration::from_secs(3))).ok();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).to_string()
+    };
+
+    // 1. Proxied Cf-Ray request without X-Bridge-Tunnel-Key -> 403 Forbidden
+    let r_no_key = send_raw(
+        "GET /api/v1/health HTTP/1.1\r\nHost: sample-abcd.trycloudflare.com\r\nCf-Ray: 123456\r\nConnection: close\r\n\r\n",
+    );
+    assert!(r_no_key.starts_with("HTTP/1.1 403"), "expected 403, got: {}", r_no_key);
+    assert!(r_no_key.contains("invalid_tunnel_key"));
+
+    // 2. Proxied request with wrong key on /api/v1/pair -> 403 Forbidden
+    let r_bad_pair = send_raw(
+        "POST /api/v1/pair HTTP/1.1\r\nHost: sample-abcd.trycloudflare.com\r\nCf-Ray: 123456\r\nX-Bridge-Tunnel-Key: wrongkey\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    );
+    assert!(r_bad_pair.starts_with("HTTP/1.1 403"), "expected 403, got: {}", r_bad_pair);
+
+    // 3. Proxied request with valid X-Bridge-Tunnel-Key -> 200 OK
+    let r_ok_health = send_raw(&format!(
+        "GET /api/v1/health HTTP/1.1\r\nHost: sample-abcd.trycloudflare.com\r\nCf-Ray: 123456\r\nX-Bridge-Tunnel-Key: {}\r\nConnection: close\r\n\r\n",
+        initial_tk
+    ));
+    assert!(r_ok_health.starts_with("HTTP/1.1 200"), "expected 200, got: {}", r_ok_health);
+
+    // 4. Valid pairing via Cloudflare returns discovery metadata & public_port=443
+    let pin: String = ctrl
+        .ui_projection(true)
+        .pin_display
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    let pair_body = serde_json::json!({"pin": pin, "device_name": "iPhone Test"}).to_string();
+    let r_pair = send_raw(&format!(
+        "POST /api/v1/pair HTTP/1.1\r\nHost: sample-abcd.trycloudflare.com\r\nCf-Ray: 123456\r\nX-Bridge-Tunnel-Key: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        initial_tk,
+        pair_body.len(),
+        pair_body
+    ));
+    assert!(r_pair.starts_with("HTTP/1.1 200"), "expected 200, got: {}", r_pair);
+    assert!(r_pair.contains("\"public_scheme\":\"https\""));
+    assert!(r_pair.contains("\"public_port\":443"));
+    assert!(r_pair.contains(&format!("\"tunnel_key\":\"{}\"", initial_tk)));
+    assert!(r_pair.contains("\"discovery_topic\":\"bmdisc_"));
+
+    // 5. Revoke all devices rotates mobile_tunnel_key and old key immediately gets 403
+    ctrl.revoke_all_devices().expect("revoke all");
+    let reloaded = store.load_app_settings().unwrap();
+    assert_ne!(reloaded.mobile_tunnel_key, initial_tk, "revoke must rotate tunnel key");
+    let r_old_key = send_raw(&format!(
+        "GET /api/v1/health HTTP/1.1\r\nHost: sample-abcd.trycloudflare.com\r\nCf-Ray: 123456\r\nX-Bridge-Tunnel-Key: {}\r\nConnection: close\r\n\r\n",
+        initial_tk
+    ));
+    assert!(r_old_key.starts_with("HTTP/1.1 403"), "old tunnel key must be rejected after revoke");
+
+    ctrl.shutdown();
+    rt.shutdown_all();
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[test]
+fn cloudflare_supervisor_mock_binary_and_silent_discovery_roundtrip() {
+    use super::ntfy::publish_silent_discovery;
+    use super::tunnel::{
+        decrypt_discovery_record, encrypt_discovery_record, CloudflaredSupervisor, DiscoveryRecord,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    // 1. Start local mock ntfy HTTP server (non-blocking with bounded deadline so join() can never hang)
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("mock ntfy bind");
+    listener.set_nonblocking(true).expect("set_nonblocking");
+    let ntfy_port = listener.local_addr().unwrap().port();
+    let received_body = Arc::new(Mutex::new(String::new()));
+    let recv_clone = Arc::clone(&received_body);
+    let srv_thread = std::thread::spawn(move || {
+        let srv_deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while std::time::Instant::now() < srv_deadline {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    if let Ok(n) = s.read(&mut buf) {
+                        *recv_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+                    }
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    break;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 2. Create tiny mock cloudflared script (.cmd on Windows; avoid unescaped `|` pipe chars!)
+    let tmp_dir = std::env::temp_dir().join(format!("bridge_cf_mock_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let mock_bin = tmp_dir.join("mock_cloudflared.cmd");
+    std::fs::write(
+        &mock_bin,
+        "@echo off\r\necho INF Requesting new quick Tunnel on https://api.trycloudflare.com/v1\r\necho INF https://mock-blue-cloud-7788.trycloudflare.com\r\nping -n 2 127.0.0.1 >nul\r\n",
+    )
+    .unwrap();
+
+    let key = crate::storage::generate_random_tunnel_key();
+    let disc_topic = crate::storage::generate_random_discovery_topic();
+    let captured_host = Arc::new(Mutex::new(String::new()));
+    let ch_clone = Arc::clone(&captured_host);
+    let key_clone = key.clone();
+    let topic_clone = disc_topic.clone();
+
+    let mut sup = CloudflaredSupervisor::start(
+        47821,
+        Some(mock_bin),
+        |_status, _host, _err| {},
+        move |host| {
+            *ch_clone.lock().unwrap() = host.to_string();
+            let rec = DiscoveryRecord {
+                v: 1,
+                host: host.to_string(),
+                scheme: "https".into(),
+                port: 443,
+                ts: 1_766_244_111,
+                boot: "boot_mock".into(),
+            };
+            let env = encrypt_discovery_record(&key_clone, &rec).unwrap();
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(publish_silent_discovery(
+                format!("http://127.0.0.1:{}", ntfy_port),
+                topic_clone.clone(),
+                env,
+            ))
+            .unwrap();
+        },
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        if !captured_host.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    sup.stop();
+    let _ = srv_thread.join();
+
+    assert_eq!(
+        *captured_host.lock().unwrap(),
+        "mock-blue-cloud-7788.trycloudflare.com"
+    );
+    let raw_req = received_body.lock().unwrap().clone();
+    let json_part = raw_req.split("\r\n\r\n").nth(1).unwrap_or("");
+    let val: Value = serde_json::from_str(json_part).expect("mock ntfy received valid JSON");
+    assert_eq!(val.get("topic").and_then(Value::as_str), Some(disc_topic.as_str()));
+    assert_eq!(val.get("priority").and_then(Value::as_u64), Some(1));
+    let env_msg = val.get("message").and_then(Value::as_str).unwrap();
+    let dec = decrypt_discovery_record(&key, env_msg).expect("decrypt published BTUN1");
+    assert_eq!(dec.host, "mock-blue-cloud-7788.trycloudflare.com");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
 
 
 

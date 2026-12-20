@@ -200,6 +200,10 @@ export component SettingsPage inherits Rectangle {
     in property <string> mobile-pairing-uri: "";
     in property <string> mobile-paired-summary: "";
     in property <int> mobile-paired-count: 0;
+    in property <string> mobile-sync-mode: "cloudflare";
+    in property <string> mobile-cf-url: "";
+    in property <bool> mobile-cf-installed: false;
+    in property <bool> mobile-cf-busy: false;
     in-out property <bool> mobile-ntfy-enabled: false;
     in-out property <string> mobile-ntfy-server: "https://ntfy.sh";
     in-out property <string> mobile-ntfy-topic: "";
@@ -228,6 +232,7 @@ export component SettingsPage inherits Rectangle {
     callback revoke-mobile-devices();
     callback test-mobile-push();
     callback rotate-ntfy-topic();
+    callback install-or-check-cloudflared();
     callback copy-text(string);
 
     property <[DropdownOptionModel]> theme-options: [
@@ -905,14 +910,14 @@ export component SettingsPage inherits Rectangle {
                             }
 
                             SettingsCard {
-                                card-title: I18n.vi ? "Đồng bộ Di động iPhone (Tailscale & Ghép đôi QR)" : "iPhone Mobile Sync (Tailscale & QR Pairing)";
+                                card-title: I18n.vi ? "Đồng bộ Di động iPhone (Cloudflare Tunnel / Tailscale & QR)" : "iPhone Mobile Sync (Cloudflare Tunnel / Tailscale & QR)";
                                 card-icon: "shield";
 
                                 SettingsRow {
-                                    label: I18n.vi ? "Bật máy chủ đồng bộ di động (Tailscale 100.64.0.0/10)" : "Enable Tailscale Mobile Sync Server";
+                                    label: I18n.vi ? "Bật máy chủ đồng bộ di động" : "Enable Mobile Sync Server";
                                     hint: I18n.vi
-                                        ? "Mặc định Tắt an toàn · Chỉ chấp nhận mạng riêng Tailscale và 127.0.0.1 (chặn hoàn toàn Wi-Fi công cộng)"
-                                        : "Off by default · Accepts Tailscale CGNAT (100.64.0.0/10) and 127.0.0.1 only (public LAN/WAN blocked)";
+                                        ? "Mặc định Tắt an toàn · Chỉ bind 127.0.0.1 (và IP Tailscale nếu bật). Chế độ Cloudflare không cần bật VPN trên PC/iPhone."
+                                        : "Off by default · Binds strictly to 127.0.0.1 (plus Tailscale if active). Cloudflare mode needs no VPN on PC or iPhone.";
                                     HorizontalLayout {
                                         spacing: 8px;
                                         PillBadge {
@@ -923,6 +928,51 @@ export component SettingsPage inherits Rectangle {
                                         LightSwitch {
                                             checked <=> root.mobile-sync-enabled;
                                             toggled(v) => { root.update-setting("mobile_sync_enabled", v ? "true" : "false"); }
+                                        }
+                                    }
+                                }
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Phương thức kết nối từ xa" : "Remote Connection Mode";
+                                    hint: root.mobile-sync-mode == "cloudflare"
+                                        ? (I18n.vi ? "Dùng Cloudflare Quick Tunnel + khóa X-Bridge-Tunnel-Key + tự cập nhật link ngầm (không cần tên miền, không cần VPN)" : "Cloudflare Quick Tunnel + X-Bridge-Tunnel-Key + silent encrypted auto-discovery (no domain, no VPN)")
+                                        : (I18n.vi ? "Dùng mạng riêng Tailscale 100.64.0.0/10 (dự phòng khi cần)" : "Private Tailscale CGNAT 100.64.0.0/10 (fallback)");
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LightActionButton {
+                                            text: I18n.vi ? "Cloudflare Tunnel (Không cần VPN)" : "Cloudflare Tunnel (No VPN)";
+                                            primary: root.mobile-sync-mode == "cloudflare";
+                                            clicked => { root.update-setting("mobile_sync_mode", "cloudflare"); }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Tailscale VPN (Dự phòng)" : "Tailscale VPN (Fallback)";
+                                            primary: root.mobile-sync-mode == "tailscale";
+                                            clicked => { root.update-setting("mobile_sync_mode", "tailscale"); }
+                                        }
+                                    }
+                                }
+
+                                if root.mobile-sync-mode == "cloudflare": SettingsRow {
+                                    label: I18n.vi ? "Cloudflare Tunnel (cloudflared)" : "Cloudflare Tunnel (cloudflared)";
+                                    hint: root.mobile-cf-url != ""
+                                        ? root.mobile-cf-url
+                                        : (root.mobile-cf-installed
+                                            ? (I18n.vi ? "cloudflared đã sẵn sàng trên máy tính · Bật đồng bộ để tạo link HTTPS" : "cloudflared installed · Enable sync to start HTTPS tunnel")
+                                            : (I18n.vi ? "Chưa tìm thấy cloudflared — bấm nút bên phải để cài tự động" : "cloudflared not found — click button to install automatically"));
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        if root.mobile-cf-url != "": LightActionButton {
+                                            icon: "copy";
+                                            text: I18n.vi ? "Chép URL" : "Copy URL";
+                                            clicked => { root.copy-text(root.mobile-cf-url); }
+                                        }
+                                        LightActionButton {
+                                            icon: "refresh";
+                                            text: root.mobile-cf-busy
+                                                ? (I18n.vi ? "Đang xử lý..." : "Working...")
+                                                : (I18n.vi ? "Cài / Kiểm tra cloudflared" : "Install / Check cloudflared");
+                                            enabled: !root.mobile-cf-busy;
+                                            clicked => { root.install-or-check-cloudflared(); }
                                         }
                                     }
                                 }

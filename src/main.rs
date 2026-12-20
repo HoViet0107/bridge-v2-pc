@@ -3315,7 +3315,11 @@ fn build_settings_summary_lines(
                 "globe",
                 if vi { "Đồng bộ iPhone" } else { "iPhone Sync" },
                 if cfg.mobile_sync_enabled {
-                    format!("Tailscale :{}", cfg.mobile_sync_port)
+                    if cfg.mobile_sync_mode == "cloudflare" {
+                        format!("Cloudflare :{}", cfg.mobile_sync_port)
+                    } else {
+                        format!("Tailscale :{}", cfg.mobile_sync_port)
+                    }
                 } else if vi {
                     "Tắt (Mặc định)".into()
                 } else {
@@ -5667,6 +5671,7 @@ fn compute_non_chat_domain_fp(snap: &RuntimeSnapshot, active_page: i32) -> u64 {
     snap.app_settings.quiet_hours_end.hash(&mut h);
     snap.app_settings.quiet_hours_allow_n4.hash(&mut h);
     snap.app_settings.mobile_sync_enabled.hash(&mut h);
+    snap.app_settings.mobile_sync_mode.hash(&mut h);
     snap.app_settings.mobile_ntfy_enabled.hash(&mut h);
     snap.app_settings.mobile_ntfy_server.hash(&mut h);
     snap.app_settings.mobile_ntfy_topic.hash(&mut h);
@@ -6985,11 +6990,27 @@ fn sync_runtime_projection(
                 } else {
                     "gray"
                 }
+            } else if mproj.sync_mode == "cloudflare" {
+                if !mproj.cloudflare_host.is_empty() {
+                    "green"
+                } else if mproj.cloudflare_status == "error" || !mproj.cloudflared_installed {
+                    "red"
+                } else {
+                    "amber"
+                }
             } else if !mproj.tailscale_ip.is_empty() {
                 "green"
             } else {
                 "amber"
             };
+            ui.set_settings_mobile_sync_mode(SharedString::from(mproj.sync_mode.as_str()));
+            ui.set_settings_mobile_cf_installed(mproj.cloudflared_installed);
+            let cf_url = if mproj.cloudflare_host.is_empty() {
+                String::new()
+            } else {
+                format!("https://{}", mproj.cloudflare_host)
+            };
+            ui.set_settings_mobile_cf_url(SharedString::from(cf_url.as_str()));
             ui.set_settings_mobile_sync_status_label(SharedString::from(
                 mproj.endpoint_display.as_str(),
             ));
@@ -14047,6 +14068,9 @@ fn main() -> Result<(), slint::PlatformError> {
                             sanitize_mobile_ntfy_topic(&t)
                         }
                     },
+                    mobile_sync_mode: cur.mobile_sync_mode,
+                    mobile_tunnel_key: cur.mobile_tunnel_key,
+                    mobile_discovery_topic: cur.mobile_discovery_topic,
                     desktop_banner_enabled: ui.get_settings_desktop_banner_enabled(),
                     quiet_hours_enabled: ui.get_settings_quiet_hours_enabled(),
                     quiet_hours_start: sanitize_hhmm_time(
@@ -14673,6 +14697,48 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_settings_feedback(SharedString::from(msg));
                 sync_runtime_projection(&ui, &snap, &pk, &md, &dbp);
             }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let rt = Arc::clone(&runtime);
+        let pk = Arc::clone(&picker_state);
+        let md = Arc::clone(&md_cache);
+        let dbp = Arc::clone(&db_path_str);
+        let mc = Arc::clone(&mobile_ctrl);
+        ui.on_install_or_check_cloudflared(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                if ui.get_settings_mobile_cf_busy() {
+                    return;
+                }
+                ui.set_settings_mobile_cf_busy(true);
+            }
+            let mc_bg = Arc::clone(&mc);
+            let rt_bg = Arc::clone(&rt);
+            let pk_bg = Arc::clone(&pk);
+            let md_bg = Arc::clone(&md);
+            let dbp_bg = Arc::clone(&dbp);
+            let ui_done = ui_weak.clone();
+            std::thread::spawn(move || {
+                let res = mc_bg.install_and_restart_cloudflared();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_done.upgrade() {
+                        ui.set_settings_mobile_cf_busy(false);
+                        match res {
+                            Ok(msg) => {
+                                ui.set_settings_feedback(SharedString::from(msg.as_str()));
+                                show_action_toast(&ui, "success", "Cloudflare Tunnel", &msg);
+                            }
+                            Err(err) => {
+                                ui.set_settings_feedback(SharedString::from(err.as_str()));
+                                show_action_toast(&ui, "error", "Cloudflare Tunnel", &err);
+                            }
+                        }
+                        let snap = rt_bg.snapshot();
+                        sync_runtime_projection(&ui, &snap, &pk_bg, &md_bg, &dbp_bg);
+                    }
+                });
+            });
         });
     }
     {

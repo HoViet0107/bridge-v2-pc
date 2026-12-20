@@ -86,6 +86,55 @@ pub fn sanitize_mobile_ntfy_topic(raw: &str) -> String {
     }
 }
 
+pub fn sanitize_mobile_sync_mode(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("tailscale") {
+        "tailscale".to_string()
+    } else {
+        "cloudflare".to_string()
+    }
+}
+
+pub fn generate_random_tunnel_key() -> String {
+    let a = uuid::Uuid::new_v4().simple().to_string();
+    let b = uuid::Uuid::new_v4().simple().to_string();
+    let mut combined = a;
+    combined.push_str(&b[..16]);
+    combined.to_ascii_lowercase()
+}
+
+pub fn sanitize_mobile_tunnel_key(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .take(64)
+        .collect();
+    if cleaned.len() < 32 {
+        generate_random_tunnel_key()
+    } else {
+        cleaned
+    }
+}
+
+pub fn generate_random_discovery_topic() -> String {
+    format!("bmdisc_{}", uuid::Uuid::new_v4().simple())
+}
+
+pub fn sanitize_mobile_discovery_topic(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(64)
+        .collect();
+    if cleaned.len() < 12 {
+        generate_random_discovery_topic()
+    } else {
+        cleaned
+    }
+}
+
 pub fn sanitize_hhmm_time(raw: &str, fallback: &str) -> String {
     let trimmed = raw.trim();
     if let Some((hh, mm)) = trimmed.split_once(':') {
@@ -292,6 +341,10 @@ pub struct AppSettingsRecord {
     pub mobile_ntfy_enabled: bool,            // default false
     pub mobile_ntfy_server: String,           // default "https://ntfy.sh"
     pub mobile_ntfy_topic: String,            // auto-seeded bridge_v2_<16hex>
+    // Cloudflare Quick Tunnel + Encrypted Silent Discovery (No VPN, No Domain)
+    pub mobile_sync_mode: String,             // "cloudflare" | "tailscale"
+    pub mobile_tunnel_key: String,            // auto-seeded 48 hex chars (192-bit)
+    pub mobile_discovery_topic: String,       // auto-seeded bmdisc_<32hex>
     // Bridge V2 PC/Mobile Notification Center & Quiet Hours (`PC-NOTIF-08 / PC-NOTIF-09`)
     pub desktop_banner_enabled: bool,
     pub quiet_hours_enabled: bool,
@@ -340,6 +393,9 @@ impl Default for AppSettingsRecord {
             mobile_ntfy_enabled: false,
             mobile_ntfy_server: DEFAULT_MOBILE_NTFY_SERVER.to_string(),
             mobile_ntfy_topic: String::new(),
+            mobile_sync_mode: "cloudflare".to_string(),
+            mobile_tunnel_key: String::new(),
+            mobile_discovery_topic: String::new(),
             desktop_banner_enabled: true,
             quiet_hours_enabled: false,
             quiet_hours_start: "23:00".to_string(),
@@ -1432,6 +1488,8 @@ impl StateStore {
         let default_journal_rows = defaults.max_retained_journal_rows.to_string();
         let default_mobile_port = defaults.mobile_sync_port.to_string();
         let seeded_ntfy_topic = generate_random_ntfy_topic();
+        let seeded_tunnel_key = generate_random_tunnel_key();
+        let seeded_discovery_topic = generate_random_discovery_topic();
         let default_kv = [
             ("language", defaults.language.as_str()),
             ("startup_behavior", defaults.startup_behavior.as_str()),
@@ -1462,6 +1520,9 @@ impl StateStore {
             ("mobile_ntfy_enabled", "false"),
             ("mobile_ntfy_server", defaults.mobile_ntfy_server.as_str()),
             ("mobile_ntfy_topic", seeded_ntfy_topic.as_str()),
+            ("mobile_sync_mode", "cloudflare"),
+            ("mobile_tunnel_key", seeded_tunnel_key.as_str()),
+            ("mobile_discovery_topic", seeded_discovery_topic.as_str()),
             ("mobile_paired_devices_json", "[]"),
             ("desktop_banner_enabled", "true"),
             ("quiet_hours_enabled", "false"),
@@ -4070,6 +4131,19 @@ impl StateStore {
                         rec.mobile_ntfy_topic = sanitize_mobile_ntfy_topic(&v);
                     }
                 }
+                "mobile_sync_mode" => {
+                    rec.mobile_sync_mode = sanitize_mobile_sync_mode(&v);
+                }
+                "mobile_tunnel_key" => {
+                    if !v.trim().is_empty() {
+                        rec.mobile_tunnel_key = sanitize_mobile_tunnel_key(&v);
+                    }
+                }
+                "mobile_discovery_topic" => {
+                    if !v.trim().is_empty() {
+                        rec.mobile_discovery_topic = sanitize_mobile_discovery_topic(&v);
+                    }
+                }
                 "desktop_banner_enabled" => rec.desktop_banner_enabled = v != "false" && v != "0",
                 "quiet_hours_enabled" => rec.quiet_hours_enabled = v != "false" && v != "0",
                 "quiet_hours_start" => {
@@ -4104,6 +4178,31 @@ impl StateStore {
             );
             rec.mobile_ntfy_topic = seeded;
         }
+        if rec.mobile_tunnel_key.trim().len() < 32 {
+            let seeded = generate_random_tunnel_key();
+            let _ = conn.execute(
+                "INSERT INTO app_settings (key, value, updated_at)
+                 VALUES ('mobile_tunnel_key', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at",
+                params![seeded, Utc::now().to_rfc3339()],
+            );
+            rec.mobile_tunnel_key = seeded;
+        }
+        if rec.mobile_discovery_topic.trim().len() < 12 {
+            let seeded = generate_random_discovery_topic();
+            let _ = conn.execute(
+                "INSERT INTO app_settings (key, value, updated_at)
+                 VALUES ('mobile_discovery_topic', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at",
+                params![seeded, Utc::now().to_rfc3339()],
+            );
+            rec.mobile_discovery_topic = seeded;
+        }
+        rec.mobile_sync_mode = sanitize_mobile_sync_mode(&rec.mobile_sync_mode);
         Ok(rec)
     }
 
@@ -4291,9 +4390,20 @@ impl StateStore {
         } else {
             sanitize_mobile_ntfy_topic(&rec.mobile_ntfy_topic)
         };
+        let clean_sync_mode = sanitize_mobile_sync_mode(&rec.mobile_sync_mode);
+        let clean_tunnel_key = if rec.mobile_tunnel_key.trim().len() < 32 {
+            generate_random_tunnel_key()
+        } else {
+            sanitize_mobile_tunnel_key(&rec.mobile_tunnel_key)
+        };
+        let clean_discovery_topic = if rec.mobile_discovery_topic.trim().len() < 12 {
+            generate_random_discovery_topic()
+        } else {
+            sanitize_mobile_discovery_topic(&rec.mobile_discovery_topic)
+        };
         let clean_qh_start = sanitize_hhmm_time(&rec.quiet_hours_start, "23:00");
         let clean_qh_end = sanitize_hhmm_time(&rec.quiet_hours_end, "07:00");
-        let pairs: [(&str, &str); 42] = [
+        let pairs: [(&str, &str); 45] = [
             ("language", rec.language.as_str()),
             ("startup_behavior", rec.startup_behavior.as_str()),
             ("last_active_page", last_page_str.as_str()),
@@ -4329,6 +4439,9 @@ impl StateStore {
             ("mobile_ntfy_enabled", if rec.mobile_ntfy_enabled { "true" } else { "false" }),
             ("mobile_ntfy_server", clean_ntfy_server.as_str()),
             ("mobile_ntfy_topic", clean_ntfy_topic.as_str()),
+            ("mobile_sync_mode", clean_sync_mode.as_str()),
+            ("mobile_tunnel_key", clean_tunnel_key.as_str()),
+            ("mobile_discovery_topic", clean_discovery_topic.as_str()),
             ("desktop_banner_enabled", if rec.desktop_banner_enabled { "true" } else { "false" }),
             ("quiet_hours_enabled", if rec.quiet_hours_enabled { "true" } else { "false" }),
             ("quiet_hours_start", clean_qh_start.as_str()),
@@ -4388,8 +4501,20 @@ impl StateStore {
             } else {
                 defaults.mobile_ntfy_topic = generate_random_ntfy_topic();
             }
+            if cur.mobile_tunnel_key.trim().len() >= 32 {
+                defaults.mobile_tunnel_key = cur.mobile_tunnel_key;
+            } else {
+                defaults.mobile_tunnel_key = generate_random_tunnel_key();
+            }
+            if cur.mobile_discovery_topic.trim().len() >= 12 {
+                defaults.mobile_discovery_topic = cur.mobile_discovery_topic;
+            } else {
+                defaults.mobile_discovery_topic = generate_random_discovery_topic();
+            }
         } else {
             defaults.mobile_ntfy_topic = generate_random_ntfy_topic();
+            defaults.mobile_tunnel_key = generate_random_tunnel_key();
+            defaults.mobile_discovery_topic = generate_random_discovery_topic();
         }
         Self::save_app_settings_with_conn(&mut conn, &defaults)?;
         Ok(defaults)

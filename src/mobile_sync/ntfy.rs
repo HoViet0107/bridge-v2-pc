@@ -255,3 +255,87 @@ pub async fn send_ntfy_push(server_url: String, payload: NtfyPushPayload) -> Res
         Err(_) => Err("Quá thời gian gửi thông báo đẩy ntfy (8s).".to_string()),
     }
 }
+
+/// Publishes a silent, encrypted `BTUN1` tunnel discovery envelope to an isolated `ntfy` topic
+/// (`priority: 1`, zero title/tags/actions so the user never sees noisy lock-screen alerts).
+pub async fn publish_silent_discovery(
+    server_url: String,
+    discovery_topic: String,
+    encrypted_message: String,
+) -> Result<(), String> {
+    let clean_topic = discovery_topic.trim();
+    if clean_topic.is_empty() {
+        return Err("Chưa có kênh Discovery.".to_string());
+    }
+    let clean_server = server_url.trim().trim_end_matches('/').to_string();
+    if clean_server.is_empty() {
+        return Err("Chưa cấu hình máy chủ Discovery.".to_string());
+    }
+    let body = serde_json::json!({
+        "topic": clean_topic,
+        "message": encrypted_message,
+        "priority": 1,
+    });
+    let json_bytes =
+        serde_json::to_vec(&body).map_err(|e| format!("Failed serializing discovery JSON: {}", e))?;
+
+    if clean_server.starts_with("http://") {
+        return tokio::task::spawn_blocking(move || post_ntfy_plain_http(&clean_server, &json_bytes))
+            .await
+            .map_err(|e| format!("discovery HTTP worker join error: {}", e))?;
+    }
+
+    #[cfg(test)]
+    {
+        if clean_server.starts_with("https://") {
+            return Err("External https:// discovery disabled in offline unit tests (use http://127.0.0.1:<port>).".to_string());
+        }
+    }
+
+    let mut cmd = tokio::process::Command::new("curl.exe");
+    cmd.args([
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--max-time",
+        "6",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json; charset=utf-8",
+        "--data-binary",
+        "@-",
+        &clean_server,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        #[allow(unused_imports)]
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    if let Ok(mut child) = cmd.spawn() {
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(&json_bytes).await;
+            let _ = stdin.shutdown().await;
+        }
+        match tokio::time::timeout(Duration::from_secs(8), child.wait_with_output()).await {
+            Ok(Ok(out)) if out.status.success() => return Ok(()),
+            Ok(Ok(out)) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!(
+                    "Không gửi được bản tin Discovery ({}): {}",
+                    out.status,
+                    if err.is_empty() { "HTTP error" } else { err.as_str() }
+                ));
+            }
+            Ok(Err(e)) => return Err(format!("Lỗi tiến trình curl Discovery: {}", e)),
+            Err(_) => return Err("Quá thời gian gửi bản tin Discovery (8s).".to_string()),
+        }
+    }
+    Err("Không chạy được curl.exe để gửi bản tin Discovery.".to_string())
+}

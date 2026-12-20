@@ -471,6 +471,10 @@ export component MainWindow inherits Window {
     in-out property <string> settings-mobile-pairing-uri: "";
     in-out property <string> settings-mobile-paired-summary: "";
     in-out property <int> settings-mobile-paired-count: 0;
+    in-out property <string> settings-mobile-sync-mode: "cloudflare";
+    in-out property <string> settings-mobile-cf-url: "";
+    in-out property <bool> settings-mobile-cf-installed: false;
+    in-out property <bool> settings-mobile-cf-busy: false;
     in-out property <bool> settings-mobile-ntfy-enabled: false;
     in-out property <string> settings-mobile-ntfy-server: "https://ntfy.sh";
     in-out property <string> settings-mobile-ntfy-topic: "";
@@ -696,6 +700,7 @@ export component MainWindow inherits Window {
     callback revoke-mobile-devices();
     callback test-mobile-push();
     callback rotate-ntfy-topic();
+    callback install-or-check-cloudflared();
 
     // Redesign PC Artifacts Validity Filter & Notification Drawer Callbacks
     callback art-select-validity-filter(int, string);
@@ -1210,6 +1215,10 @@ export component MainWindow inherits Window {
                         mobile-pairing-uri: root.settings-mobile-pairing-uri;
                         mobile-paired-summary: root.settings-mobile-paired-summary;
                         mobile-paired-count: root.settings-mobile-paired-count;
+                        mobile-sync-mode: root.settings-mobile-sync-mode;
+                        mobile-cf-url: root.settings-mobile-cf-url;
+                        mobile-cf-installed: root.settings-mobile-cf-installed;
+                        mobile-cf-busy: root.settings-mobile-cf-busy;
                         mobile-ntfy-enabled <=> root.settings-mobile-ntfy-enabled;
                         mobile-ntfy-server <=> root.settings-mobile-ntfy-server;
                         mobile-ntfy-topic <=> root.settings-mobile-ntfy-topic;
@@ -1237,6 +1246,7 @@ export component MainWindow inherits Window {
                         revoke-mobile-devices => { root.revoke-mobile-devices(); }
                         test-mobile-push => { root.test-mobile-push(); }
                         rotate-ntfy-topic => { root.rotate-ntfy-topic(); }
+                        install-or-check-cloudflared => { root.install-or-check-cloudflared(); }
                         copy-text(txt) => { root.copy-text(txt); }
                     }
                 }
