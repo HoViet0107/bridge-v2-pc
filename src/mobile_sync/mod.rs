@@ -455,7 +455,8 @@ struct HubState {
     seq_id: u64,
     milestone_fingerprint: u64,
     milestone_seq: u64,
-    latest_snap: RuntimeSnapshot,
+    latest_snap: Arc<RuntimeSnapshot>,
+    last_codex_harvest_key: (usize, u64, bool),
     latest_dto: Arc<MobileSyncStateDto>,
     dto_dirty: bool,
     events: VecDeque<MobileSyncEventDto>,
@@ -525,7 +526,13 @@ impl MobileSyncController {
         store: StateStore,
         state_db_path: String,
     ) -> Arc<Self> {
-        let initial_snap = runtime.snapshot();
+        let initial_snap = runtime.snapshot_arc();
+        let codex_msgs = &initial_snap.slot(SlotId::Codex).messages;
+        let initial_harvest_key = (
+            codex_msgs.len(),
+            codex_msgs.last().map(|m| m.id).unwrap_or(0),
+            codex_msgs.last().is_some_and(|m| m.streaming),
+        );
         let paired = store.load_paired_mobile_devices().unwrap_or_default();
         let pc_name = detect_pc_hostname();
         let server_boot_id = format!("boot_{}", &Uuid::new_v4().simple().to_string()[..12]);
@@ -576,7 +583,8 @@ impl MobileSyncController {
                 seq_id: 1,
                 milestone_fingerprint: initial_fp,
                 milestone_seq: 1,
-                latest_snap: initial_snap.clone(),
+                latest_snap: Arc::clone(&initial_snap),
+                last_codex_harvest_key: initial_harvest_key,
                 latest_dto: initial_dto,
                 dto_dirty: false,
                 events: VecDeque::with_capacity(RING_BUFFER_CAPACITY),
@@ -952,9 +960,18 @@ impl MobileSyncController {
     /// Ingests a newly emitted `RuntimeSnapshot` (and any `NotificationTracker` events),
     /// increments monotonic `seq_id`, wakes live WebSocket/SSE mobile watchers, reconciles listener
     /// settings if `mobile_sync_enabled`/`mobile_sync_port` changed, and dispatches `< 0.5s` `ntfy` push!
+    #[allow(dead_code)]
     pub fn on_runtime_snapshot(
         self: &Arc<Self>,
         snap: RuntimeSnapshot,
+        notifications: &[MobileNotificationDto],
+    ) {
+        self.on_runtime_snapshot_arc(Arc::new(snap), notifications);
+    }
+
+    pub fn on_runtime_snapshot_arc(
+        self: &Arc<Self>,
+        snap: Arc<RuntimeSnapshot>,
         notifications: &[MobileNotificationDto],
     ) {
         let want_enabled = snap.app_settings.mobile_sync_enabled;
@@ -1011,7 +1028,16 @@ impl MobileSyncController {
                 }
             }
             h.seen_translation_errors = snap.translation_errors.clone();
-            Self::harvest_plan_proposals_into(&snap, &mut h.known_plan_proposals);
+            let codex_msgs = &snap.slot(SlotId::Codex).messages;
+            let next_harvest_key = (
+                codex_msgs.len(),
+                codex_msgs.last().map(|m| m.id).unwrap_or(0),
+                codex_msgs.last().is_some_and(|m| m.streaming),
+            );
+            if next_harvest_key != h.last_codex_harvest_key {
+                h.last_codex_harvest_key = next_harvest_key;
+                Self::harvest_plan_proposals_into(&snap, &mut h.known_plan_proposals);
+            }
 
             let is_milestone = next_fp != h.milestone_fingerprint || !all_notifs.is_empty();
             h.milestone_fingerprint = next_fp;
@@ -2346,6 +2372,8 @@ impl MobileSyncController {
             let cur_rev = self.store.v31_get_domain_revision(v31_domain).unwrap_or(1);
             let check_res = {
                 let mut h = self.hub.lock().unwrap();
+                h.domain_revisions
+                    .insert(v31_domain.to_string(), cur_rev);
                 h.sync_hub
                     .domain_revisions
                     .insert(v31_domain.to_string(), cur_rev);
@@ -2357,9 +2385,14 @@ impl MobileSyncController {
                     "REVISION_CONFLICT: domain '{}' expected v{}, PC is at v{}. Reload before retrying.",
                     v31_domain, exp_rev, conflict.domain_revision
                 );
-                let fresh_snap = self.runtime.snapshot();
+                let fresh_snap = self.runtime.snapshot_arc();
                 let mut h = self.hub.lock().unwrap();
                 h.latest_snap = fresh_snap;
+                h.domain_revisions
+                    .insert(v31_domain.to_string(), conflict.domain_revision);
+                h.sync_hub
+                    .domain_revisions
+                    .insert(v31_domain.to_string(), conflict.domain_revision);
                 let seq = h.seq_id;
                 let mut dto_val = project_mobile_sync_state(
                     &self.server_boot_id,
@@ -2373,6 +2406,8 @@ impl MobileSyncController {
                 );
                 dto_val.domain_revisions = h.domain_revisions.clone();
                 let dto = Arc::new(dto_val);
+                h.latest_dto = Arc::clone(&dto);
+                h.dto_dirty = false;
                 drop(h);
                 return MobileCommandOutcome {
                     ok: false,
@@ -2394,6 +2429,7 @@ impl MobileSyncController {
             }
         }
 
+        let seq_before_dispatch = self.hub.lock().unwrap().seq_id;
         let res = self.dispatch_action_inner(device_id, action, payload);
         let is_readonly_action = matches!(
             action,
@@ -2408,7 +2444,7 @@ impl MobileSyncController {
         let include_inline_state = !is_readonly_action && action != "revoke_self_device";
         let is_stale_scope_err = matches!(&res, Err(e) if e.starts_with("STALE_SCOPE"));
         let (cur_seq, inline_state, stale_scope_data) = {
-            let fresh_snap = self.runtime.snapshot();
+            let fresh_snap = self.runtime.snapshot_arc();
             let mut h = self.hub.lock().unwrap();
             let stale_data = if is_stale_scope_err {
                 let ap_id = payload
@@ -2468,19 +2504,40 @@ impl MobileSyncController {
             } else {
                 None
             };
-            if (res.is_ok() || is_stale_scope_err) && include_inline_state {
+            let should_send_state = include_inline_state;
+            if should_send_state {
                 // Bump domain revision on every successful mutating command (even if client_action_id is empty!)
-                let bumped_opt = if res.is_ok() {
-                    self.store.v31_bump_domain_revision(v31_domain).ok()
-                } else {
-                    None
-                };
-                if let Some((_, bumped_rev)) = bumped_opt {
-                    h.domain_revisions
-                        .insert(v31_domain.to_string(), bumped_rev);
+                if res.is_ok() {
+                    if let Ok((bumped_seq, bumped_rev)) =
+                        self.store.v31_bump_domain_revision(v31_domain)
+                    {
+                        h.domain_revisions
+                            .insert(v31_domain.to_string(), bumped_rev);
+                        h.sync_hub
+                            .domain_revisions
+                            .insert(v31_domain.to_string(), bumped_rev);
+                        let _ = h.sync_hub.apply_event_to_device(
+                            device_id,
+                            bumped_seq,
+                            v31_domain,
+                            bumped_rev,
+                        );
+                    }
                 }
-                Self::harvest_plan_proposals_into(&fresh_snap, &mut h.known_plan_proposals);
+                let codex_msgs = &fresh_snap.slot(SlotId::Codex).messages;
+                let next_harvest_key = (
+                    codex_msgs.len(),
+                    codex_msgs.last().map(|m| m.id).unwrap_or(0),
+                    codex_msgs.last().is_some_and(|m| m.streaming),
+                );
+                if next_harvest_key != h.last_codex_harvest_key {
+                    h.last_codex_harvest_key = next_harvest_key;
+                    Self::harvest_plan_proposals_into(&fresh_snap, &mut h.known_plan_proposals);
+                }
                 h.latest_snap = fresh_snap;
+                if h.seq_id == seq_before_dispatch {
+                    h.seq_id = h.seq_id.saturating_add(1);
+                }
                 let mut dto_val = project_mobile_sync_state(
                     &self.server_boot_id,
                     h.seq_id,
@@ -2495,14 +2552,16 @@ impl MobileSyncController {
                 let dto = Arc::new(dto_val);
                 h.latest_dto = Arc::clone(&dto);
                 h.dto_dirty = false;
-                (h.seq_id, Some(dto), stale_data)
+                let seq_out = h.seq_id;
+                (seq_out, Some(dto), stale_data)
             } else {
                 // Only bump domain revision for real mutating commands (never read-only queries!)
                 if res.is_ok() && !is_readonly_action {
-                    if let Ok((bumped_seq, bumped_rev)) = self.store.v31_bump_domain_revision(v31_domain) {
+                    if let Ok((bumped_seq, bumped_rev)) =
+                        self.store.v31_bump_domain_revision(v31_domain)
+                    {
                         h.domain_revisions
                             .insert(v31_domain.to_string(), bumped_rev);
-                        h.sync_hub.bump_domain(v31_domain);
                         h.sync_hub
                             .domain_revisions
                             .insert(v31_domain.to_string(), bumped_rev);
@@ -2549,7 +2608,7 @@ impl MobileSyncController {
                 artifact_content_md: None,
                 error: Some(err_msg),
                 data: stale_scope_data,
-                state: if is_stale_scope_err { inline_state } else { None },
+                state: if include_inline_state { inline_state } else { None },
             },
         };
 
@@ -3178,6 +3237,15 @@ impl MobileSyncController {
                     .and_then(Value::as_bool)
                     .unwrap_or(!cfg!(test));
                 let msg = rt.streamlined_approve_and_continue(&tid, live)?;
+                Ok((msg, Some(json!({"task_id": tid}))))
+            }
+            "streamlined_start_step" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let live = payload
+                    .get("spawn_live_turn")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!cfg!(test));
+                let msg = rt.streamlined_start_step(&tid, live)?;
                 Ok((msg, Some(json!({"task_id": tid}))))
             }
             "streamlined_pause" => {

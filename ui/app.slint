@@ -342,10 +342,12 @@ export component MainWindow inherits Window {
     // Streamlined Unified Step Properties & Callbacks
     in-out property <string> streamlined-blocker-case: "";
     in-out property <string> streamlined-codex-explanation: "";
+    in-out property <bool> streamlined-can-start-step: false;
     in-out property <[StepAttachmentUiItem]> streamlined-attachments;
     in-out property <[StepTurnHistoryUiItem]> streamlined-turn-history;
     in-out property <StreamlinedReplanUiModel> streamlined-replan;
     in-out property <StreamlinedCommitUiModel> streamlined-commit;
+    callback streamlined-start-step();
     callback streamlined-explain-permission();
     callback streamlined-approve-and-continue();
     callback streamlined-pause-step();
@@ -488,6 +490,8 @@ export component MainWindow inherits Window {
     callback copy-text(string);
     callback open-link(string);
     callback detect-runtimes();
+    in-out property <bool> page-refreshing: false;
+    callback refresh-page-state();
     callback minimize-window();
     callback toggle-maximize-window();
     callback close-window();
@@ -707,6 +711,12 @@ export component MainWindow inherits Window {
         width: 100%;
         height: 100%;
         key-pressed(ev) => {
+            if (ev.text == Key.F5) {
+                if (!root.page-refreshing) {
+                    root.refresh-page-state();
+                }
+                return accept;
+            }
             if (ev.modifiers.control && ev.modifiers.shift && (ev.text == "n" || ev.text == "N")) {
                 root.notif-drawer-open = !root.notif-drawer-open;
                 root.project-popover-open = false;
@@ -769,6 +779,8 @@ export component MainWindow inherits Window {
             notif-quiet-hours-active: root.notif-quiet-hours-active;
             notif-paused: root.notif-paused;
             slot-summary-label: root.header-slot-summary-label;
+            is-refreshing: root.page-refreshing;
+            refresh-page => { root.refresh-page-state(); }
             project-selected(idx, id) => { root.select-project(idx, id); }
             toggle-project-popover => {
                 root.project-popover-open = !root.project-popover-open;
@@ -1349,10 +1361,12 @@ export component MainWindow inherits Window {
                 open-manual-scope-modal => { root.open-manual-scope-modal(); }
                 streamlined-blocker-case: root.streamlined-blocker-case;
                 streamlined-codex-explanation: root.streamlined-codex-explanation;
+                streamlined-can-start-step: root.streamlined-can-start-step;
                 streamlined-attachments: root.streamlined-attachments;
                 streamlined-turn-history: root.streamlined-turn-history;
                 streamlined-replan: root.streamlined-replan;
                 streamlined-commit: root.streamlined-commit;
+                streamlined-start-step => { root.streamlined-start-step(); }
                 streamlined-explain-permission => { root.streamlined-explain-permission(); }
                 streamlined-approve-and-continue => { root.streamlined-approve-and-continue(); }
                 streamlined-pause-step => { root.streamlined-pause-step(); }

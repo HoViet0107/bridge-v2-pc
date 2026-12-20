@@ -1461,6 +1461,7 @@ impl SyncHubState {
         *self.domain_revisions.get(domain).unwrap_or(&0)
     }
 
+    #[cfg(test)]
     pub fn bump_domain(&mut self, domain: &str) -> (u64, u64) {
         self.server_seq += 1;
         let rev = self.domain_revisions.entry(domain.to_string()).or_insert(0);

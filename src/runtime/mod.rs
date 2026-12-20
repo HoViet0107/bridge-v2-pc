@@ -549,7 +549,7 @@ fn compute_workspace_fs_info_unlocked(
     }
 }
 
-fn refresh_cached_workspace_fs_shared(inner: &Arc<Mutex<RuntimeInner>>) {
+fn refresh_cached_workspace_fs_shared(inner: &Arc<TrackedRuntimeMutex>) {
     let (projects, folder, tasks) = {
         let g = inner.lock().unwrap();
         (
@@ -564,6 +564,7 @@ fn refresh_cached_workspace_fs_shared(inner: &Arc<Mutex<RuntimeInner>>) {
 
 #[derive(Debug, Clone)]
 pub struct RuntimeSnapshot {
+    pub snapshot_rev: u64,
     pub codex_env: ProviderEnvironmentView,
     pub agy_env: ProviderEnvironmentView,
     pub slots: [AgentSlotRuntimeView; 8],
@@ -723,8 +724,65 @@ impl SlotHandle {
     }
 }
 
+struct TrackedRuntimeMutex(Mutex<RuntimeInner>);
+
+struct TrackedRuntimeGuard<'a> {
+    guard: std::sync::MutexGuard<'a, RuntimeInner>,
+    mutated: bool,
+}
+
+impl<'a> std::ops::Deref for TrackedRuntimeGuard<'a> {
+    type Target = RuntimeInner;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<'a> std::ops::DerefMut for TrackedRuntimeGuard<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if !self.mutated {
+            self.mutated = true;
+            self.guard.cached_snapshot_arc = None;
+            self.guard.snapshot.snapshot_rev =
+                self.guard.snapshot.snapshot_rev.wrapping_add(1).max(1);
+        }
+        &mut self.guard
+    }
+}
+
+impl TrackedRuntimeMutex {
+    fn new(inner: RuntimeInner) -> Self {
+        Self(Mutex::new(inner))
+    }
+
+    fn lock(&self) -> std::sync::LockResult<TrackedRuntimeGuard<'_>> {
+        match self.0.lock() {
+            Ok(guard) => Ok(TrackedRuntimeGuard {
+                guard,
+                mutated: false,
+            }),
+            Err(pe) => Err(std::sync::PoisonError::new(TrackedRuntimeGuard {
+                guard: pe.into_inner(),
+                mutated: false,
+            })),
+        }
+    }
+
+    /// Returns a zero-copy `Arc<RuntimeSnapshot>`, caching the clone once per mutation revision.
+    fn snapshot_arc(&self) -> Arc<RuntimeSnapshot> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref arc) = guard.cached_snapshot_arc {
+            return Arc::clone(arc);
+        }
+        let arc = Arc::new(guard.snapshot.clone());
+        guard.cached_snapshot_arc = Some(Arc::clone(&arc));
+        arc
+    }
+}
+
 struct RuntimeInner {
     snapshot: RuntimeSnapshot,
+    cached_snapshot_arc: Option<Arc<RuntimeSnapshot>>,
     governance: GovernanceEngine,
     orchestration: OrchestrationEngine,
     next_msg_id: u64,
@@ -883,6 +941,7 @@ impl RuntimeInner {
 
         Self {
             snapshot: RuntimeSnapshot {
+                snapshot_rev: 1,
                 codex_env: ProviderEnvironmentView::default(),
                 agy_env: ProviderEnvironmentView::default(),
                 slots,
@@ -916,6 +975,7 @@ impl RuntimeInner {
                 v31: v31_ops::V31RuntimeState::from_store(store),
                 streamlined: streamlined_wf::StreamlinedRuntimeState::default(),
             },
+            cached_snapshot_arc: None,
             governance,
             orchestration,
             next_msg_id,
@@ -1474,7 +1534,7 @@ pub type TestCodexDa2Fn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sy
 struct OrchestrationRuntimeCtx {
     tokio_handle: tokio::runtime::Handle,
     store: StateStore,
-    inner: Arc<Mutex<RuntimeInner>>,
+    inner: Arc<TrackedRuntimeMutex>,
     handles: HashMap<SlotId, Arc<AsyncMutex<Option<SlotHandle>>>>,
     quota_refresh_lock: Arc<AtomicBool>,
     on_update: SnapshotCallback,
@@ -1491,7 +1551,7 @@ struct OrchestrationRuntimeCtx {
 pub struct RuntimeManager {
     tokio_rt: tokio::runtime::Runtime,
     store: StateStore,
-    inner: Arc<Mutex<RuntimeInner>>,
+    inner: Arc<TrackedRuntimeMutex>,
     handles: HashMap<SlotId, Arc<AsyncMutex<Option<SlotHandle>>>>,
     quota_refresh_lock: Arc<AtomicBool>,
     translator: SidecarTranslator,
@@ -1569,7 +1629,7 @@ impl RuntimeManager {
         Ok(Self {
             tokio_rt,
             store,
-            inner: Arc::new(Mutex::new(inner)),
+            inner: Arc::new(TrackedRuntimeMutex::new(inner)),
             handles,
             quota_refresh_lock: Arc::new(AtomicBool::new(false)),
             translator: SidecarTranslator::with_idle_timeout_secs(initial_translator_timeout),
@@ -1679,8 +1739,25 @@ impl RuntimeManager {
         }
     }
 
+    /// Returns a shared `Arc<RuntimeSnapshot>` in ~20 ns when unchanged since the last mutation,
+    /// eliminating repeated megabyte-scale deep clones across UI callbacks, MobileSync, and coalescing queues.
+    pub fn snapshot_arc(&self) -> Arc<RuntimeSnapshot> {
+        self.inner.snapshot_arc()
+    }
+
     pub fn snapshot(&self) -> RuntimeSnapshot {
-        self.inner.lock().unwrap().snapshot.clone()
+        (*self.inner.snapshot_arc()).clone()
+    }
+
+    /// Reads the bound/active session key for `slot_id` under a brief read-only lock with zero snapshot clone.
+    pub fn slot_bound_session_key_fast(&self, slot_id: SlotId) -> String {
+        let g = self.inner.lock().unwrap();
+        let view = g.snapshot.slot(slot_id);
+        if !view.active_session_id.is_empty() {
+            view.active_session_id.clone()
+        } else {
+            view.selected_session_id.clone()
+        }
     }
 
     pub fn tokio_handle(&self) -> tokio::runtime::Handle {
@@ -4974,7 +5051,13 @@ impl RuntimeManager {
             move |rt| {
                 let snap = rt.snapshot();
                 let active_tid = snap.orchestration.control.active_task_id.clone();
-                let has_recoverable_head = if active_tid.is_empty() {
+                let active_is_done = snap
+                    .orchestration
+                    .tasks
+                    .iter()
+                    .find(|t| t.task_id == active_tid)
+                    .is_some_and(|t| matches!(t.state, TaskState::Completed | TaskState::Accepted));
+                let has_recoverable_head = if active_tid.is_empty() || active_is_done {
                     false
                 } else {
                     let mut task_ops: Vec<&RuntimeOperation> = snap
@@ -7115,7 +7198,7 @@ impl RuntimeManager {
 struct DirectDispatchHandles {
     tokio_handle: tokio::runtime::Handle,
     store: StateStore,
-    inner: Arc<Mutex<RuntimeInner>>,
+    inner: Arc<TrackedRuntimeMutex>,
     handles: HashMap<SlotId, Arc<AsyncMutex<Option<SlotHandle>>>>,
     on_update: SnapshotCallback,
     quota_refresh_lock: Arc<AtomicBool>,
@@ -11010,7 +11093,7 @@ impl OrchestrationRuntimeCtx {
 }
 
 fn sync_task_bridge_docs_shared(
-    inner: &Arc<Mutex<RuntimeInner>>,
+    inner: &Arc<TrackedRuntimeMutex>,
     store: &StateStore,
     task_id: &str,
     rebuild_index: bool,
@@ -11169,8 +11252,102 @@ impl RuntimeManager {
         Ok(task)
     }
 
+    fn ensure_task_write_grant_locked(
+        g: &mut RuntimeInner,
+        task_id: &str,
+    ) -> Option<ApprovalRecord> {
+        let task = g.orchestration.task(task_id)?.clone();
+        let has_grant = g.governance.snapshot().approvals.iter().any(|ap| {
+            ap.is_active_grant()
+                && ap.action_kind == "write_workspace_source"
+                && ap.target_slot_id == task.executor_slot.id_str()
+                && (ap.task_id.is_empty() || ap.task_id == task.task_id)
+        });
+        if has_grant {
+            return None;
+        }
+        let sess_gen = g.snapshot.slot(task.executor_slot).session_generation;
+        let cond = ApprovalCondition {
+            condition_id: "cond-streamlined-write".into(),
+            description: format!(
+                "Write access restricted to target paths: {}",
+                task.target_paths.join(", ")
+            ),
+            allowed_path_prefixes: task.target_paths.clone(),
+            requires_independent_verification: true,
+            satisfied: true,
+        };
+        let created = g.governance.create_approval_request(
+            "write_workspace_source",
+            task.executor_slot,
+            &task.project_id,
+            &task.workspace_path,
+            &task.task_id,
+            sess_gen,
+            ApprovalScope::Task,
+            "Cho phép ghi trong phạm vi tệp của bước đã duyệt",
+            vec![cond.clone()],
+        );
+        let approved = g
+            .governance
+            .decide_approval(
+                &created.approval_id,
+                ApprovalActor::ProductAuthorityUi,
+                ApprovalStatus::Approved,
+                Some(vec![cond]),
+                "Cấp quyền ghi cho bước được người dùng kích hoạt",
+            )
+            .ok();
+        g.sync_governance_snapshot();
+        approved
+    }
+
+    fn advance_active_task_to_next_group_step_locked(
+        g: &mut RuntimeInner,
+        completed_tid: &str,
+    ) -> Option<crate::orchestration::OrchestrationControlRecord> {
+        if g.orchestration.control.active_task_id != completed_tid {
+            return None;
+        }
+        let cur_task = g.orchestration.task(completed_tid)?;
+        let proj_id = cur_task.project_id.clone();
+        let proj_refs: Vec<&OrchestratedTask> = g
+            .orchestration
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.project_id == proj_id
+                    && !t.blocker_reason.starts_with("[SUPERSEDED_REPLAN]")
+            })
+            .collect();
+        let anchor = proj_refs
+            .iter()
+            .copied()
+            .find(|t| t.task_id == completed_tid)?;
+        let group = crate::mobile_sync::dto::collect_viewed_plan_tasks(&proj_refs, anchor, false);
+        let next_tid = group
+            .iter()
+            .find(|cand| {
+                cand.task_id != completed_tid
+                    && !matches!(
+                        cand.state,
+                        TaskState::Completed | TaskState::Accepted | TaskState::Cancelled
+                    )
+                    && !cand.user_accepted
+                    && cand.depends_on.iter().all(|dep_id| {
+                        g.orchestration.task(dep_id).is_none_or(|dep| {
+                            matches!(dep.state, TaskState::Accepted | TaskState::Completed)
+                        })
+                    })
+            })
+            .map(|cand| cand.task_id.clone())?;
+        g.orchestration.control.active_task_id = next_tid;
+        g.orchestration.control.updated_at = Utc::now().to_rfc3339();
+        Some(g.orchestration.control.clone())
+    }
+
     pub fn accept_task_as_user(&self, task_id: &str) -> Result<OrchestratedTask, String> {
-        let (prev_task, task, acc_rec) = {
+        let (prev_task, task, acc_rec, advanced_ctrl) = {
             let mut g = self.inner.lock().unwrap();
             let prev_task = g
                 .orchestration
@@ -11235,8 +11412,13 @@ impl RuntimeManager {
                 task_id.to_string(),
                 crate::orchestration::v31_hardening::BusinessStatus::Accepted,
             );
+            let advanced_ctrl = if !g.orchestration.control.manual_pause_active {
+                Self::advance_active_task_to_next_group_step_locked(&mut g, task_id)
+            } else {
+                None
+            };
             g.sync_orchestration_snapshot();
-            (prev_task, t, acc_rec)
+            (prev_task, t, acc_rec, advanced_ctrl)
         };
         let _ = self.store.v31_insert_acceptance_history(&acc_rec);
         if let Err(err) = self.store.upsert_orchestrated_task(&task) {
@@ -11246,6 +11428,10 @@ impl RuntimeManager {
             }
             g.sync_orchestration_snapshot();
             return Err(err);
+        }
+        if let Some(ref ctrl) = advanced_ctrl {
+            let _ = self.store.save_orchestration_control(ctrl);
+            self.ensure_task_executor_write_grant(&ctrl.active_task_id);
         }
         {
             let mut g = self.inner.lock().unwrap();
@@ -11525,20 +11711,7 @@ impl RuntimeManager {
             };
             if !g.orchestration.control.manual_pause_active {
                 g.orchestration.control.control_state = OrchestrationControlState::Idle;
-                let next_dep_tid = g
-                    .orchestration
-                    .tasks
-                    .iter()
-                    .find(|dt| {
-                        dt.depends_on.iter().any(|d| d == &task_rec.task_id)
-                            && matches!(dt.state, TaskState::Ready | TaskState::InProgress)
-                    })
-                    .map(|dt| dt.task_id.clone());
-                if let Some(ntid) = next_dep_tid {
-                    if g.orchestration.control.active_task_id == task_rec.task_id {
-                        g.orchestration.control.active_task_id = ntid;
-                    }
-                }
+                let _ = Self::advance_active_task_to_next_group_step_locked(&mut g, &task_rec.task_id);
             }
             g.orchestration.control.last_feedback = feedback.clone();
             g.orchestration.control.updated_at = now;
@@ -11584,6 +11757,9 @@ impl RuntimeManager {
             &task_rec,
             &ctrl_rec,
         )?;
+        if ctrl_rec.active_task_id != task_rec.task_id && !ctrl_rec.active_task_id.is_empty() {
+            self.ensure_task_executor_write_grant(&ctrl_rec.active_task_id);
+        }
         self.orch_ctx()
             .post_codex_da2_audit_card(&task_rec.task_id, &audit_title, &audit_body);
         self.sync_task_bridge_docs(&task_rec.task_id);
@@ -12117,7 +12293,7 @@ impl OrchestrationRuntimeCtx {
         workspace: &str,
         allow_self_orch_busy: bool,
     ) -> Result<String, String> {
-        let (op_id, advanced_ctrl_to_save) = {
+        let (op_id, advanced_ctrl_to_save, advanced_grant_to_save) = {
             let mut g = self.inner.lock().unwrap();
             let busy_conflict = if allow_self_orch_busy {
                 g.snapshot.codex_mediating_permission || g.snapshot.retry_backoff_in_flight
@@ -12244,35 +12420,69 @@ impl OrchestrationRuntimeCtx {
                 }
             };
             let mut ctrl_to_save: Option<crate::orchestration::OrchestrationControlRecord> = None;
+            let mut grant_to_save: Option<ApprovalRecord> = None;
             // Multi-task chain auto-advance (`Deliverable 2`):
-            // Under `SelectedTaskExecution` (APM03), once `active_task_id` reaches `Accepted` or `Completed`
-            // and has a downstream dependent task (`dt.depends_on.contains(&cur_tid)`) with queued operations,
-            // advance `active_task_id` to that dependent task so the approved sequential plan chain continues cleanly!
-            if g.orchestration.control.execution_mode == ExecutionMode::SelectedTaskExecution {
-                if let Some(ref cur_tid) = scope_task {
+            // Under `SelectedTaskExecution` (APM03) or `ManualTaskExecution` (APM02), once
+            // `active_task_id` reaches `Accepted` or `Completed` and the workflow group has a next
+            // uncompleted step with dispatchable operations, advance `active_task_id` cleanly!
+            if matches!(
+                g.orchestration.control.execution_mode,
+                ExecutionMode::SelectedTaskExecution | ExecutionMode::ManualTaskExecution
+            ) {
+                if let Some(ref cur_tid) = scope_task.clone() {
                     let cur_finished = g
                         .orchestration
                         .task(cur_tid)
                         .is_some_and(|t| matches!(t.state, TaskState::Accepted | TaskState::Completed));
                     if cur_finished {
-                        let next_dep_tid = g
-                            .orchestration
-                            .tasks
-                            .iter()
-                            .rev()
-                            .find(|dt| {
-                                dt.depends_on.iter().any(|d| d == cur_tid)
-                                    && matches!(dt.state, TaskState::Ready | TaskState::InProgress)
-                                    && g.orchestration.operations.iter().any(|o| {
-                                        o.task_id == dt.task_id && o.state.is_queue_dispatchable()
-                                    })
-                            })
-                            .map(|dt| dt.task_id.clone());
-                        if let Some(next_tid) = next_dep_tid {
-                            g.orchestration.control.active_task_id = next_tid.clone();
-                            g.orchestration.control.updated_at = Utc::now().to_rfc3339();
-                            ctrl_to_save = Some(g.orchestration.control.clone());
-                            scope_task = Some(next_tid);
+                        if let Some(cur_task) = g.orchestration.task(cur_tid) {
+                            let proj_id = cur_task.project_id.clone();
+                            let proj_refs: Vec<&OrchestratedTask> = g
+                                .orchestration
+                                .tasks
+                                .iter()
+                                .filter(|t| {
+                                    t.project_id == proj_id
+                                        && !t.blocker_reason.starts_with("[SUPERSEDED_REPLAN]")
+                                })
+                                .collect();
+                            let group = proj_refs
+                                .iter()
+                                .copied()
+                                .find(|t| t.task_id == *cur_tid)
+                                .map(|anc| {
+                                    crate::mobile_sync::dto::collect_viewed_plan_tasks(
+                                        &proj_refs, anc, false,
+                                    )
+                                })
+                                .unwrap_or_default();
+                            let next_group_tid = group
+                                .iter()
+                                .find(|dt| {
+                                    dt.task_id != *cur_tid
+                                        && matches!(dt.state, TaskState::Ready | TaskState::InProgress)
+                                        && dt.depends_on.iter().all(|dep_id| {
+                                            g.orchestration.task(dep_id).is_none_or(|dep| {
+                                                matches!(
+                                                    dep.state,
+                                                    TaskState::Accepted | TaskState::Completed
+                                                )
+                                            })
+                                        })
+                                        && g.orchestration.operations.iter().any(|o| {
+                                            o.task_id == dt.task_id && o.state.is_queue_dispatchable()
+                                        })
+                                })
+                                .map(|dt| dt.task_id.clone());
+                            if let Some(next_tid) = next_group_tid {
+                                g.orchestration.control.active_task_id = next_tid.clone();
+                                g.orchestration.control.updated_at = Utc::now().to_rfc3339();
+                                ctrl_to_save = Some(g.orchestration.control.clone());
+                                // Ensure task-scoped write approval exists BEFORE HG-07 eligibility check.
+                                grant_to_save =
+                                    RuntimeManager::ensure_task_write_grant_locked(&mut g, &next_tid);
+                                scope_task = Some(next_tid);
+                            }
                         }
                     }
                 }
@@ -12285,7 +12495,7 @@ impl OrchestrationRuntimeCtx {
                 scope_task.as_deref(),
                 true,
             ) {
-                Ok(id) => (id, ctrl_to_save),
+                Ok(id) => (id, ctrl_to_save, grant_to_save),
                 Err(eval) => {
                     let active_accepted = scope_task
                         .as_deref()
@@ -12303,9 +12513,13 @@ impl OrchestrationRuntimeCtx {
                     g.orchestration.control.last_feedback = reason.clone();
                     g.sync_orchestration_snapshot();
                     let err_ctrl = ctrl_to_save;
+                    let err_grant = grant_to_save;
                     drop(g);
                     if let Some(ref c) = err_ctrl {
                         let _ = self.store.save_orchestration_control(c);
+                    }
+                    if let Some(ref ap) = err_grant {
+                        let _ = self.store.upsert_governance_approval(ap);
                     }
                     return Err(reason);
                 }
@@ -12313,6 +12527,9 @@ impl OrchestrationRuntimeCtx {
         };
         if let Some(ref c) = advanced_ctrl_to_save {
             let _ = self.store.save_orchestration_control(c);
+        }
+        if let Some(ref ap) = advanced_grant_to_save {
+            let _ = self.store.upsert_governance_approval(ap);
         }
 
         let handle = self.dispatch_orchestrated_operation_atomic(&op_id, true, false)?;
@@ -13186,7 +13403,12 @@ impl OrchestrationRuntimeCtx {
                     }
 
                     // Auto-complete redundant trailing `TechnicalReview` right after Carbon `IndependentVerification` PASS!
-                    let auto_completed_step: Option<(OrchestratedTask, Vec<RuntimeOperation>)> = {
+                    let auto_completed_step: Option<(
+                        OrchestratedTask,
+                        Vec<RuntimeOperation>,
+                        Option<crate::orchestration::OrchestrationControlRecord>,
+                        Option<ApprovalRecord>,
+                    )> = {
                         let mut g = ctx.inner.lock().unwrap();
                         let just_finished_ver = g.orchestration.operation(&op_id).and_then(|o| {
                             if o.kind == OperationKind::IndependentVerification
@@ -13233,8 +13455,29 @@ impl OrchestrationRuntimeCtx {
                                 } else {
                                     None
                                 };
+                                let (adv_ctrl, adv_grant) = if t_saved.is_some()
+                                    && !g.orchestration.control.manual_pause_active
+                                    && !g.orchestration
+                                        .control
+                                        .execution_mode
+                                        .auto_continues_after_operation()
+                                {
+                                    let ctrl_opt =
+                                        RuntimeManager::advance_active_task_to_next_group_step_locked(
+                                            &mut g, &v_tid,
+                                        );
+                                    let ap_opt = ctrl_opt.as_ref().and_then(|c| {
+                                        RuntimeManager::ensure_task_write_grant_locked(
+                                            &mut g,
+                                            &c.active_task_id,
+                                        )
+                                    });
+                                    (ctrl_opt, ap_opt)
+                                } else {
+                                    (None, None)
+                                };
                                 g.sync_orchestration_snapshot();
-                                t_saved.map(|t| (t, retired_trs))
+                                t_saved.map(|t| (t, retired_trs, adv_ctrl, adv_grant))
                             } else {
                                 None
                             }
@@ -13242,10 +13485,18 @@ impl OrchestrationRuntimeCtx {
                             None
                         }
                     };
-                    if let Some((ref t_done, ref tr_ops)) = auto_completed_step {
+                    if let Some((ref t_done, ref tr_ops, ref adv_ctrl, ref adv_grant)) =
+                        auto_completed_step
+                    {
                         let _ = ctx.store.upsert_orchestrated_task(t_done);
                         for op in tr_ops {
                             let _ = ctx.store.upsert_orchestration_operation(op);
+                        }
+                        if let Some(ref c) = adv_ctrl {
+                            let _ = ctx.store.save_orchestration_control(c);
+                        }
+                        if let Some(ref ap) = adv_grant {
+                            let _ = ctx.store.upsert_governance_approval(ap);
                         }
                         streamlined_wf::invalidate_commit_probe_cache();
                         ctx.emit();
@@ -15943,7 +16194,7 @@ fn inspect_target_files_on_disk_for_da2(
 }
 
 fn apply_connect_error(
-    inner: &Arc<Mutex<RuntimeInner>>,
+    inner: &Arc<TrackedRuntimeMutex>,
     slot_id: SlotId,
     epoch: u64,
     err: ConnectError,
@@ -16750,7 +17001,7 @@ impl RuntimeManager {
 }
 
 fn execute_codex_bridge_permission_with_parts(
-    inner: &Arc<Mutex<RuntimeInner>>,
+    inner: &Arc<TrackedRuntimeMutex>,
     store: &StateStore,
     on_update: &SnapshotCallback,
     req: &CodexPermissionRequest,

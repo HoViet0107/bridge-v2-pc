@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex as StdMutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -89,6 +90,9 @@ pub struct CommitSuggestionDto {
 }
 
 fn git_cmd_quiet(repo: &Path) -> Command {
+    if IN_UI_PROJECTION_SCOPE.with(|c| c.get()) {
+        UI_PROJ_GIT_SPAWN_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
     let mut cmd = Command::new("git");
     cmd.current_dir(repo);
     #[cfg(windows)]
@@ -258,6 +262,275 @@ fn extract_candidate_media_paths_from_text(text: &str) -> Vec<String> {
     found
 }
 
+/// Telemetry counters & background probe wakeup hook (for zero-I/O UI projection verification).
+static UI_PROJ_GIT_SPAWN_COUNT: AtomicU64 = AtomicU64::new(0);
+static UI_PROJ_FS_SCAN_COUNT: AtomicU64 = AtomicU64::new(0);
+static GIT_PROBE_COMPLETED_EPOCH: AtomicU64 = AtomicU64::new(0);
+static ATTACHMENT_PROBE_COMPLETED_EPOCH: AtomicU64 = AtomicU64::new(0);
+static MANUAL_REFRESH_EPOCH: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static BG_PROBES_FORCE_ASYNC_IN_TEST: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static IN_UI_PROJECTION_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub struct UiProjectionScopeGuard(bool);
+
+impl Drop for UiProjectionScopeGuard {
+    fn drop(&mut self) {
+        IN_UI_PROJECTION_SCOPE.with(|c| c.set(self.0));
+    }
+}
+
+pub fn enter_ui_projection_scope() -> UiProjectionScopeGuard {
+    let prev = IN_UI_PROJECTION_SCOPE.with(|c| {
+        let p = c.get();
+        c.set(true);
+        p
+    });
+    UiProjectionScopeGuard(prev)
+}
+
+#[cfg(test)]
+pub fn set_bg_probes_force_async_in_test(v: bool) {
+    BG_PROBES_FORCE_ASYNC_IN_TEST.store(v, Ordering::Relaxed);
+}
+
+static BG_PROBE_LISTENER: OnceLock<StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
+static BG_PROBE_NOTIFY_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub fn set_background_probe_completed_listener(cb: Arc<dyn Fn() + Send + Sync>) {
+    let slot = BG_PROBE_LISTENER.get_or_init(|| StdMutex::new(None));
+    if let Ok(mut g) = slot.lock() {
+        *g = Some(cb);
+    }
+}
+
+pub fn git_probe_completed_epoch() -> u64 {
+    GIT_PROBE_COMPLETED_EPOCH.load(Ordering::Relaxed)
+}
+
+pub fn attachment_probe_completed_epoch() -> u64 {
+    ATTACHMENT_PROBE_COMPLETED_EPOCH.load(Ordering::Relaxed)
+}
+
+pub fn manual_refresh_epoch() -> u64 {
+    MANUAL_REFRESH_EPOCH.load(Ordering::Relaxed)
+}
+
+#[allow(dead_code)]
+pub fn ui_proj_git_spawn_count() -> u64 {
+    UI_PROJ_GIT_SPAWN_COUNT.load(Ordering::Relaxed)
+}
+
+#[allow(dead_code)]
+pub fn ui_proj_fs_scan_count() -> u64 {
+    UI_PROJ_FS_SCAN_COUNT.load(Ordering::Relaxed)
+}
+
+#[allow(dead_code)]
+pub fn reset_ui_proj_io_counters() {
+    UI_PROJ_GIT_SPAWN_COUNT.store(0, Ordering::Relaxed);
+    UI_PROJ_FS_SCAN_COUNT.store(0, Ordering::Relaxed);
+}
+
+fn schedule_background_probe_notify() {
+    if BG_PROBE_NOTIFY_PENDING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        BG_PROBE_NOTIFY_PENDING.store(false, Ordering::Release);
+        let cb = BG_PROBE_LISTENER
+            .get()
+            .and_then(|s| s.lock().ok().and_then(|g| g.clone()));
+        if let Some(f) = cb {
+            f();
+        }
+    });
+}
+
+fn fast_hash_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+#[derive(Clone)]
+struct CachedStepAttachments {
+    key_hash: u64,
+    generation: u64,
+    items: Vec<StepAttachmentDto>,
+}
+
+struct AttachmentCacheState {
+    entries: HashMap<(String, String), CachedStepAttachments>,
+    in_flight_gen: HashMap<(String, String), u64>,
+    min_valid_gen: u64,
+    next_gen: u64,
+}
+
+fn step_attachment_cache() -> &'static StdMutex<AttachmentCacheState> {
+    static CACHE: OnceLock<StdMutex<AttachmentCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        StdMutex::new(AttachmentCacheState {
+            entries: HashMap::new(),
+            in_flight_gen: HashMap::new(),
+            min_valid_gen: 1,
+            next_gen: 1,
+        })
+    })
+}
+
+pub fn invalidate_step_attachment_cache() {
+    if let Ok(mut g) = step_attachment_cache().lock() {
+        g.entries.clear();
+        g.in_flight_gen.clear();
+        g.next_gen = g.next_gen.wrapping_add(1).max(2);
+        g.min_valid_gen = g.next_gen;
+    }
+}
+
+/// Non-blocking reader for UI/DTO projection: returns cached attachments in `< 5 µs` with ZERO `std::fs`
+/// calls on the caller thread, and enqueues a deduplicated generation-guarded background scan on cache miss.
+pub fn collect_step_attachments_nonblocking(
+    workspace_path: &str,
+    task_id: &str,
+    reports_fingerprint: u64,
+    turn_reports_owned: impl FnOnce() -> Vec<String>,
+    extra_paths: &[String],
+) -> Vec<StepAttachmentDto> {
+    let ws_trim = workspace_path.trim();
+    let tid_trim = task_id.trim();
+    if ws_trim.is_empty() || tid_trim.is_empty() {
+        return Vec::new();
+    }
+    let ws_norm = crate::governance::normalize_workspace_path(ws_trim);
+    let mut key_h = fast_hash_str(&ws_norm);
+    key_h = key_h.wrapping_mul(0x100000001b3) ^ fast_hash_str(tid_trim);
+    key_h = key_h.wrapping_mul(0x100000001b3) ^ reports_fingerprint;
+    for p in extra_paths {
+        key_h = key_h.wrapping_mul(0x100000001b3) ^ fast_hash_str(p);
+    }
+    key_h = key_h.wrapping_mul(0x100000001b3) ^ manual_refresh_epoch();
+
+    let cache_key = (ws_norm, tid_trim.to_string());
+    let (stale_items, spawn_job) = {
+        let Ok(mut g) = step_attachment_cache().lock() else {
+            return Vec::new();
+        };
+        if let Some(hit) = g.entries.get(&cache_key) {
+            if hit.key_hash == key_h {
+                return hit.items.clone();
+            }
+        }
+        let stale = g
+            .entries
+            .get(&cache_key)
+            .map(|h| h.items.clone())
+            .unwrap_or_default();
+        if g.in_flight_gen.contains_key(&cache_key) {
+            return stale;
+        }
+        let next_gen = g.next_gen;
+        g.next_gen = g.next_gen.wrapping_add(1).max(1);
+        g.in_flight_gen.insert(cache_key.clone(), next_gen);
+        (stale, Some(next_gen))
+    };
+
+    if let Some(my_gen) = spawn_job {
+        #[cfg(not(test))]
+        let run_async = true;
+        #[cfg(test)]
+        let run_async = BG_PROBES_FORCE_ASYNC_IN_TEST.load(Ordering::Relaxed);
+        let ws_bg = ws_trim.to_string();
+        let tid_bg = tid_trim.to_string();
+        let reports_bg = turn_reports_owned();
+        let extras_bg = extra_paths.to_vec();
+        let ck_bg = cache_key;
+        if !run_async {
+            let items = collect_step_attachments(
+                &ws_bg,
+                &tid_bg,
+                reports_bg.iter().map(String::as_str),
+                &extras_bg,
+            );
+            if let Ok(mut g) = step_attachment_cache().lock() {
+                if g.in_flight_gen.get(&ck_bg).is_some_and(|&fg| fg == my_gen) {
+                    g.in_flight_gen.remove(&ck_bg);
+                }
+                if g.entries.get(&ck_bg).is_none_or(|old| my_gen >= old.generation) {
+                    if g.entries.len() > 256 {
+                        g.entries.clear();
+                    }
+                    g.entries.insert(
+                        ck_bg,
+                        CachedStepAttachments {
+                            key_hash: key_h,
+                            generation: my_gen,
+                            items: items.clone(),
+                        },
+                    );
+                }
+            }
+            return items;
+        }
+        std::thread::spawn(move || {
+            let items = collect_step_attachments(
+                &ws_bg,
+                &tid_bg,
+                reports_bg.iter().map(String::as_str),
+                &extras_bg,
+            );
+            let mut changed = false;
+            if let Ok(mut g) = step_attachment_cache().lock() {
+                let is_latest_flight = g
+                    .in_flight_gen
+                    .get(&ck_bg)
+                    .is_some_and(|&fg| fg == my_gen);
+                if is_latest_flight {
+                    g.in_flight_gen.remove(&ck_bg);
+                }
+                let can_write = my_gen >= g.min_valid_gen
+                    && g.entries
+                        .get(&ck_bg)
+                        .is_none_or(|old| my_gen >= old.generation);
+                if can_write {
+                    if g.entries.len() > 256 {
+                        g.entries.clear();
+                    }
+                    let prev_same = g
+                        .entries
+                        .get(&ck_bg)
+                        .is_some_and(|old| old.items == items && old.key_hash == key_h);
+                    g.entries.insert(
+                        ck_bg,
+                        CachedStepAttachments {
+                            key_hash: key_h,
+                            generation: my_gen,
+                            items,
+                        },
+                    );
+                    changed = !prev_same;
+                }
+            }
+            if changed {
+                ATTACHMENT_PROBE_COMPLETED_EPOCH.fetch_add(1, Ordering::Relaxed);
+                schedule_background_probe_notify();
+            }
+        });
+    }
+
+    stale_items
+}
+
 /// Collects real output/evidence files (images, WAV/MP3 audio, video, reports) produced during
 /// Carbon's `npm run dev` verification or Neon's execution for `task_id`.
 /// Strictly validates containment inside `workspace_path` and real non-empty file existence on disk.
@@ -267,6 +540,9 @@ pub fn collect_step_attachments<'a>(
     turn_reports: impl IntoIterator<Item = &'a str>,
     extra_paths: &[String],
 ) -> Vec<StepAttachmentDto> {
+    if IN_UI_PROJECTION_SCOPE.with(|c| c.get()) {
+        UI_PROJ_FS_SCAN_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
     let ws_trim = workspace_path.trim();
     if ws_trim.is_empty() || task_id.trim().is_empty() {
         return Vec::new();
@@ -359,6 +635,7 @@ pub fn collect_step_attachments<'a>(
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 struct CachedCommitProbe {
     key: String,
     designated_files: Vec<String>,
@@ -372,10 +649,381 @@ fn commit_probe_cache() -> &'static StdMutex<HashMap<String, CachedCommitProbe>>
     CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
+/// Per-workspace mutex serializing live Git commit / `.gitignore` mutations across PC & Mobile
+/// WITHOUT ever holding `RuntimeManager::inner`.
+pub(crate) fn workspace_commit_mutex(workspace_path: &str) -> Arc<StdMutex<()>> {
+    static MAP: OnceLock<StdMutex<HashMap<String, Arc<StdMutex<()>>>>> = OnceLock::new();
+    let norm = crate::governance::normalize_workspace_path(workspace_path);
+    let m = MAP.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    g.entry(norm)
+        .or_insert_with(|| Arc::new(StdMutex::new(())))
+        .clone()
+}
+
+/// Batched workspace-level Git snapshot computed strictly on a background worker thread.
+#[derive(Clone, Debug, Default)]
+pub struct WorkspaceGitStatusSnapshot {
+    pub ws_norm: String,
+    pub generation: u64,
+    pub is_git_repo: bool,
+    pub has_head: bool,
+    /// Map of normalized repo-relative path -> `(x, y)` from `git status --porcelain -uall`
+    pub status_entries: Vec<(char, char, String)>,
+    /// Set of tracked paths that actually differ from `HEAD` (from ONE batched `git diff --name-only HEAD`)
+    pub diff_from_head_paths: HashSet<String>,
+    /// Cached workspace-wide junk ignore rules detected via shallow walk of collapsed `?? dir/` entries
+    pub workspace_junk_rules: Vec<String>,
+    pub workspace_junk_count: usize,
+    /// Repo-relative paths containing a sibling `Cargo.lock` next to `Cargo.toml`
+    pub existing_cargo_locks: HashSet<String>,
+}
+
+struct WorkspaceGitCacheState {
+    desired_epoch: HashMap<String, u64>,
+    snapshots: HashMap<String, Arc<WorkspaceGitStatusSnapshot>>,
+    in_flight_gen: HashMap<String, u64>,
+}
+
+fn workspace_git_cache() -> &'static StdMutex<WorkspaceGitCacheState> {
+    static CACHE: OnceLock<StdMutex<WorkspaceGitCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        StdMutex::new(WorkspaceGitCacheState {
+            desired_epoch: HashMap::new(),
+            snapshots: HashMap::new(),
+            in_flight_gen: HashMap::new(),
+        })
+    })
+}
+
+pub fn bump_workspace_git_epoch(workspace_path: &str) -> u64 {
+    let norm = crate::governance::normalize_workspace_path(workspace_path);
+    let next = if let Ok(mut g) = workspace_git_cache().lock() {
+        let e = g.desired_epoch.entry(norm.clone()).or_insert(1);
+        *e = e.wrapping_add(1).max(2);
+        *e
+    } else {
+        1
+    };
+    if let Ok(mut g) = commit_probe_cache().lock() {
+        g.clear();
+    }
+    next
+}
+
 pub fn invalidate_commit_probe_cache() {
     if let Ok(mut g) = commit_probe_cache().lock() {
         g.clear();
     }
+    if let Ok(mut g) = workspace_git_cache().lock() {
+        for val in g.desired_epoch.values_mut() {
+            *val = val.wrapping_add(1).max(2);
+        }
+        g.snapshots.clear();
+        g.in_flight_gen.clear();
+    }
+}
+
+/// Inserts a completed `WorkspaceGitStatusSnapshot` with strict out-of-order generation rejection.
+/// Exposed for deterministic unit testing of stale-generation protection.
+pub(crate) fn commit_workspace_git_snapshot_if_newer(snap: WorkspaceGitStatusSnapshot) -> bool {
+    let Ok(mut g) = workspace_git_cache().lock() else {
+        return false;
+    };
+    let ws = snap.ws_norm.clone();
+    let gen = snap.generation;
+    if g.in_flight_gen.get(&ws).is_some_and(|&fg| fg == gen) {
+        g.in_flight_gen.remove(&ws);
+    }
+    if let Some(desired) = g.desired_epoch.get(&ws).copied() {
+        if gen < desired {
+            return false;
+        }
+    }
+    if let Some(existing) = g.snapshots.get(&ws) {
+        if gen < existing.generation {
+            return false;
+        }
+    }
+    g.snapshots.insert(ws, Arc::new(snap));
+    true
+}
+
+fn read_gitignore_lines(repo: &Path) -> HashSet<String> {
+    std::fs::read_to_string(repo.join(".gitignore"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect()
+}
+
+fn gitignore_already_covers(existing_lines: &HashSet<String>, rule: &str) -> bool {
+    let trimmed = rule.trim();
+    if trimmed.is_empty() || existing_lines.contains(trimmed) {
+        return true;
+    }
+    let norm = trimmed.replace('\\', "/");
+    let equiv: &[&str] = match norm.as_str() {
+        "**/target/" => &["**/target/", "**/target", "target/", "/target/", "target"],
+        "__pycache__/" => &["__pycache__/", "**/__pycache__/", "__pycache__", "**/__pycache__"],
+        "node_modules/" => &["node_modules/", "**/node_modules/", "node_modules", "**/node_modules"],
+        "*.py[cod]" => &["*.py[cod]", "*.pyc", "*.pyo", "*.pyd"],
+        "*.tsbuildinfo" => &["*.tsbuildinfo", "**/*.tsbuildinfo"],
+        ".eslintcache" => &[".eslintcache", "**/.eslintcache"],
+        ".nyc_output/" => &[".nyc_output/", "**/.nyc_output/", ".nyc_output"],
+        "/.json" => &["/.json", ".json"],
+        ".bridge/" => &[".bridge/", "/.bridge/", ".bridge"],
+        _ => &[],
+    };
+    equiv.iter().any(|cand| existing_lines.contains(*cand))
+}
+
+fn refresh_workspace_git_snapshot_now(workspace_path: &str) {
+    let post_gen = bump_workspace_git_epoch(workspace_path);
+    let fresh = collect_workspace_git_snapshot_batched(workspace_path, post_gen);
+    let _ = commit_workspace_git_snapshot_if_newer(fresh);
+    GIT_PROBE_COMPLETED_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Collects an authoritative batched `WorkspaceGitStatusSnapshot` using at most 3 Git commands total
+/// (`rev-parse --verify HEAD`, `status --porcelain -uall`, `diff --name-only HEAD`) instead of N per-file calls!
+pub(crate) fn collect_workspace_git_snapshot_batched(
+    workspace_path: &str,
+    generation: u64,
+) -> WorkspaceGitStatusSnapshot {
+    let ws = workspace_path.trim();
+    let ws_norm = crate::governance::normalize_workspace_path(ws);
+    let repo = Path::new(ws);
+    if ws.is_empty() || !repo.join(".git").exists() {
+        return WorkspaceGitStatusSnapshot {
+            ws_norm,
+            generation,
+            is_git_repo: false,
+            ..Default::default()
+        };
+    }
+
+    let existing_ignore_lines = read_gitignore_lines(repo);
+    let has_head = crate::runtime::commit_luna::git_head_sha(repo).is_ok();
+    let mut diff_from_head_paths = HashSet::new();
+    if has_head {
+        if let Ok(out) = git_cmd_quiet(repo)
+            .args(["diff", "--name-only", "HEAD"])
+            .output()
+        {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let p = line.trim().replace('\\', "/").trim_start_matches("./").to_string();
+                    if !p.is_empty() {
+                        diff_from_head_paths.insert(p);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut status_entries = Vec::new();
+    let mut existing_cargo_locks = HashSet::new();
+    let mut junk_rules = BTreeSet::new();
+    let mut junk_count = 0usize;
+
+    if let Ok(out) = git_cmd_quiet(repo)
+        .args(["status", "--porcelain", "-uall"])
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if line.len() < 4 {
+                    continue;
+                }
+                let xy = &line[..2];
+                let x = xy.chars().next().unwrap_or(' ');
+                let y = xy.chars().nth(1).unwrap_or(' ');
+                let raw_path = line[3..].trim();
+                let final_path = raw_path
+                    .rsplit(" -> ")
+                    .next()
+                    .unwrap_or(raw_path)
+                    .trim_matches('"')
+                    .replace('\\', "/");
+                if final_path.is_empty() || final_path.starts_with(".bridge/") {
+                    continue;
+                }
+                if final_path.ends_with("/Cargo.toml") || final_path == "Cargo.toml" {
+                    let lock_p = format!("{}lock", &final_path[..final_path.len() - 4]);
+                    if repo.join(&lock_p).is_file() {
+                        existing_cargo_locks.insert(lock_p);
+                    }
+                }
+                if let Some(rule) = classify_build_cache_junk_pattern(repo, &final_path) {
+                    if x == '?'
+                        && y == '?'
+                        && rule != ".bridge/"
+                        && !gitignore_already_covers(&existing_ignore_lines, rule)
+                    {
+                        junk_count += 1;
+                        junk_rules.insert(rule.to_string());
+                    }
+                    continue;
+                }
+                status_entries.push((x, y, final_path));
+            }
+        }
+    }
+
+    WorkspaceGitStatusSnapshot {
+        ws_norm,
+        generation,
+        is_git_repo: true,
+        has_head,
+        status_entries,
+        diff_from_head_paths,
+        workspace_junk_rules: junk_rules.into_iter().collect(),
+        workspace_junk_count: junk_count,
+        existing_cargo_locks,
+    }
+}
+
+fn path_matches_any_target(rel_path: &str, targets: &[String]) -> bool {
+    targets.iter().any(|t| {
+        let tn = t.trim_end_matches('/');
+        !tn.is_empty()
+            && (rel_path.eq_ignore_ascii_case(tn)
+                || rel_path
+                    .to_ascii_lowercase()
+                    .starts_with(&format!("{}/", tn.to_ascii_lowercase())))
+    })
+}
+
+fn filter_snapshot_for_targets(
+    snap: &WorkspaceGitStatusSnapshot,
+    target_paths: &[String],
+) -> (Vec<String>, Vec<String>, usize, Vec<String>) {
+    if !snap.is_git_repo || target_paths.is_empty() {
+        return (Vec::new(), Vec::new(), 0, Vec::new());
+    }
+    let mut expanded_targets: Vec<String> = Vec::new();
+    for raw in target_paths {
+        let p = raw.trim().replace('\\', "/").trim_start_matches("./").to_string();
+        if p.is_empty() || p.starts_with(".bridge/") {
+            continue;
+        }
+        if p.ends_with("/Cargo.toml") || p == "Cargo.toml" {
+            let lock_p = format!("{}lock", &p[..p.len() - 4]);
+            if snap.existing_cargo_locks.contains(&lock_p) && !expanded_targets.contains(&lock_p) {
+                expanded_targets.push(lock_p);
+            }
+        }
+        if !expanded_targets.contains(&p) {
+            expanded_targets.push(p);
+        }
+    }
+    if expanded_targets.is_empty() {
+        return (Vec::new(), Vec::new(), 0, Vec::new());
+    }
+
+    let mut designated = BTreeSet::new();
+    let mut already_staged = BTreeSet::new();
+    for (x, y, rel_path) in &snap.status_entries {
+        if !path_matches_any_target(rel_path, &expanded_targets) {
+            continue;
+        }
+        // Guard against ghost `MM` index entries whose working tree already matches `HEAD`!
+        if snap.has_head && *x != '?' && *y != '?' && !snap.diff_from_head_paths.contains(rel_path) {
+            continue;
+        }
+        if *x != ' ' && *y == ' ' && *x != '?' {
+            already_staged.insert(rel_path.clone());
+        }
+        designated.insert(rel_path.clone());
+    }
+    (
+        designated.into_iter().collect(),
+        already_staged.into_iter().collect(),
+        snap.workspace_junk_count,
+        snap.workspace_junk_rules.clone(),
+    )
+}
+
+/// Non-blocking UI/DTO Git probe: NEVER spawns `git.exe` or scans disk on the caller thread!
+/// On cache miss or stale epoch, enqueues a single deduplicated background worker job per workspace
+/// and returns stale-while-revalidate display data (or empty until background probe notifies UI).
+pub fn probe_designated_git_changes_nonblocking(
+    workspace_path: &str,
+    target_paths: &[String],
+) -> (Vec<String>, Vec<String>, usize, Vec<String>) {
+    let ws = workspace_path.trim();
+    if ws.is_empty() || target_paths.is_empty() {
+        return (Vec::new(), Vec::new(), 0, Vec::new());
+    }
+    let ws_norm = crate::governance::normalize_workspace_path(ws);
+    let (cached_snap, spawn_gen) = {
+        let Ok(mut g) = workspace_git_cache().lock() else {
+            return (Vec::new(), Vec::new(), 0, Vec::new());
+        };
+        let desired = *g.desired_epoch.entry(ws_norm.clone()).or_insert(1);
+        let snap_opt = g.snapshots.get(&ws_norm).cloned();
+        let fresh = snap_opt
+            .as_ref()
+            .is_some_and(|s| s.generation >= desired);
+        if fresh {
+            (snap_opt, None)
+        } else {
+            let in_flight = g.in_flight_gen.get(&ws_norm).copied().unwrap_or(0);
+            if in_flight >= desired {
+                (snap_opt, None)
+            } else {
+                g.in_flight_gen.insert(ws_norm.clone(), desired);
+                (snap_opt, Some(desired))
+            }
+        }
+    };
+
+    if let Some(gen) = spawn_gen {
+        #[cfg(not(test))]
+        let run_async = true;
+        #[cfg(test)]
+        let run_async = BG_PROBES_FORCE_ASYNC_IN_TEST.load(Ordering::Relaxed);
+        let ws_bg = ws.to_string();
+        if !run_async {
+            let snap = collect_workspace_git_snapshot_batched(&ws_bg, gen);
+            let res = filter_snapshot_for_targets(&snap, target_paths);
+            let _ = commit_workspace_git_snapshot_if_newer(snap);
+            return res;
+        }
+        std::thread::spawn(move || {
+            let snap = collect_workspace_git_snapshot_batched(&ws_bg, gen);
+            let stored = commit_workspace_git_snapshot_if_newer(snap);
+            if stored {
+                GIT_PROBE_COMPLETED_EPOCH.fetch_add(1, Ordering::Relaxed);
+                schedule_background_probe_notify();
+            }
+        });
+    }
+
+    match cached_snap {
+        Some(snap) => filter_snapshot_for_targets(&snap, target_paths),
+        None => (Vec::new(), Vec::new(), 0, Vec::new()),
+    }
+}
+
+/// Authoritative uncached batched live Git probe strictly for commit execution, `.gitignore` hygiene,
+/// and manual Refresh (NEVER called during UI projection!).
+pub fn probe_designated_git_changes_live_for_commit(
+    workspace_path: &str,
+    target_paths: &[String],
+) -> (Vec<String>, Vec<String>, usize, Vec<String>) {
+    let ws = workspace_path.trim();
+    if ws.is_empty() || target_paths.is_empty() {
+        return (Vec::new(), Vec::new(), 0, Vec::new());
+    }
+    let gen = bump_workspace_git_epoch(ws);
+    let snap = collect_workspace_git_snapshot_batched(ws, gen);
+    let res = filter_snapshot_for_targets(&snap, target_paths);
+    let _ = commit_workspace_git_snapshot_if_newer(snap);
+    GIT_PROBE_COMPLETED_EPOCH.fetch_add(1, Ordering::Relaxed);
+    res
 }
 
 /// Classifies generated build/cache junk paths that MUST NEVER be staged or committed,
@@ -550,6 +1198,7 @@ fn format_git_failure_clear_vi(action_vi: &str, out: &std::process::Output) -> S
 /// Inspects Git status strictly for `target_paths` inside `workspace_path` (memoized per task update epoch).
 /// Automatically excludes generated build/cache junk (`target/`, `__pycache__/`, `node_modules/`, etc.),
 /// skips ghost `MM` index entries whose working-tree bytes already match `HEAD`, and reports suggested `.gitignore` rules.
+#[allow(dead_code)]
 pub fn probe_designated_git_changes_full_cached(
     workspace_path: &str,
     cache_id: &str,
@@ -598,6 +1247,7 @@ pub fn probe_designated_git_changes_full_cached(
         }
     }
 
+    let existing_ignore_lines = read_gitignore_lines(repo);
     let has_head = crate::runtime::commit_luna::git_head_sha(repo).is_ok();
     let mut cmd = git_cmd_quiet(repo);
     cmd.args(["status", "--porcelain", "-uall", "--"]);
@@ -628,8 +1278,16 @@ pub fn probe_designated_git_changes_full_cached(
                     continue;
                 }
                 if let Some(rule) = classify_build_cache_junk_pattern(repo, &final_path) {
-                    excluded_junk_count += 1;
-                    ignore_rules.insert(rule.to_string());
+                    let x = xy.chars().next().unwrap_or(' ');
+                    let y = xy.chars().nth(1).unwrap_or(' ');
+                    if x == '?'
+                        && y == '?'
+                        && rule != ".bridge/"
+                        && !gitignore_already_covers(&existing_ignore_lines, rule)
+                    {
+                        excluded_junk_count += 1;
+                        ignore_rules.insert(rule.to_string());
+                    }
                     continue;
                 }
                 let x = xy.chars().next().unwrap_or(' ');
@@ -666,7 +1324,10 @@ pub fn probe_designated_git_changes_full_cached(
                 let xy = &line[..2];
                 let raw_path = line[3..].trim().trim_matches('"').replace('\\', "/");
                 if let Some(rule) = classify_build_cache_junk_pattern(repo, &raw_path) {
-                    if rule != ".bridge/" {
+                    if xy == "??"
+                        && rule != ".bridge/"
+                        && !gitignore_already_covers(&existing_ignore_lines, rule)
+                    {
                         excluded_junk_count = excluded_junk_count.max(1);
                         ignore_rules.insert(rule.to_string());
                     }
@@ -689,7 +1350,9 @@ pub fn probe_designated_git_changes_full_cached(
                             }
                             let child_rel = format!("{}/{}", rel_dir, name);
                             if let Some(rule) = classify_build_cache_junk_pattern(repo, &child_rel) {
-                                if rule != ".bridge/" {
+                                if rule != ".bridge/"
+                                    && !gitignore_already_covers(&existing_ignore_lines, rule)
+                                {
                                     excluded_junk_count += 1;
                                     ignore_rules.insert(rule.to_string());
                                 }
@@ -727,6 +1390,7 @@ pub fn probe_designated_git_changes_full_cached(
     (designated_vec, staged_vec, excluded_junk_count, rules_vec)
 }
 
+#[allow(dead_code)]
 pub fn probe_designated_git_changes_cached(
     workspace_path: &str,
     cache_id: &str,
@@ -803,18 +1467,10 @@ pub fn build_commit_suggestion_for_completed_step(
     } else {
         step_target_paths
     };
-    let marker = format!(
-        "{}|{}",
-        task.updated_at,
-        crate::mobile_sync::dto::disk_sha_completed_epoch()
-    );
+    // P0-01: Non-blocking background Git probe keyed by `(workspace_norm, workspace_git_epoch)` —
+    // NEVER invalidates on `disk_sha_completed_epoch()` and NEVER spawns `git.exe` on the UI thread!
     let (designated, already_staged, excluded_junk_count, suggested_ignore_rules) =
-        probe_designated_git_changes_full_cached(
-            &task.workspace_path,
-            task_id,
-            &marker,
-            scope_targets,
-        );
+        probe_designated_git_changes_nonblocking(&task.workspace_path, scope_targets);
     let commit_error = snap
         .streamlined
         .commit_errors
@@ -1875,6 +2531,279 @@ impl RuntimeManager {
         }
     }
 
+    /// Unified 1-click pending-step starter (`Bắt đầu bước này` / top-bar `▶ Chạy Bước k`).
+    /// Works identically from PC and Mobile, enforces sequential step ordering, auto-grants
+    /// task-scoped write approval, auto-connects the target slot if disconnected, and dispatches.
+    pub fn streamlined_start_step(
+        self: &Arc<Self>,
+        task_id: &str,
+        spawn_live_turn: bool,
+    ) -> Result<String, String> {
+        let is_step_done = |t: &OrchestratedTask| -> bool {
+            t.user_accepted
+                || t.technical_accepted
+                || matches!(t.state, TaskState::Completed | TaskState::Accepted)
+        };
+
+        let (
+            target_tid,
+            step_num,
+            ws_path,
+            updated_task_opt,
+            updated_op_opt,
+            ctrl_rec,
+            slots_to_connect,
+        ) = {
+            let mut g = self.inner.lock().unwrap();
+            if g.orchestration.control.execution_mode == ExecutionMode::ReviewOnly {
+                return Err(
+                    "Đang khóa chạy ở chế độ 'Chỉ xem xét (Không sửa mã)' — hãy chuyển chế độ sang Tự động hoặc Thủ công trước khi bắt đầu bước."
+                        .into(),
+                );
+            }
+            if g.snapshot.active_operations() > 0
+                || g.orchestration.control.active_execution_op_id.is_some()
+                || g.orchestration
+                    .operations
+                    .iter()
+                    .any(|o| o.state.is_in_flight())
+                || g.any_slot_turn_active().is_some()
+            {
+                return Err(
+                    "Đang có lượt AI khác đang chạy — vui lòng chờ lượt hiện tại xong rồi bắt đầu bước mới."
+                        .into(),
+                );
+            }
+
+            let requested_tid = if task_id.trim().is_empty() {
+                g.orchestration.control.active_task_id.clone()
+            } else {
+                task_id.trim().to_string()
+            };
+            let req_task = g
+                .orchestration
+                .task(&requested_tid)
+                .cloned()
+                .ok_or_else(|| format!("Không tìm thấy bước '{}'.", requested_tid))?;
+
+            let proj_refs: Vec<&OrchestratedTask> = g
+                .orchestration
+                .tasks
+                .iter()
+                .filter(|t| {
+                    t.project_id == req_task.project_id
+                        && !t.blocker_reason.starts_with("[SUPERSEDED_REPLAN]")
+                })
+                .collect();
+            let group_tasks: Vec<OrchestratedTask> = if let Some(anchor) = proj_refs
+                .iter()
+                .copied()
+                .find(|t| t.task_id == requested_tid)
+            {
+                crate::mobile_sync::dto::collect_viewed_plan_tasks(&proj_refs, anchor, false)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            } else {
+                vec![req_task.clone()]
+            };
+
+            let target_idx = if is_step_done(&req_task) {
+                group_tasks
+                    .iter()
+                    .position(|t| !is_step_done(t))
+                    .ok_or_else(|| "Tất cả các bước trong quy trình này đã hoàn thành.".to_string())?
+            } else {
+                group_tasks
+                    .iter()
+                    .position(|t| t.task_id == requested_tid)
+                    .unwrap_or(0)
+            };
+
+            let target_task_snapshot = group_tasks[target_idx].clone();
+            let step_num = target_idx + 1;
+            if let Some(prev_idx) = (0..target_idx).find(|&i| !is_step_done(&group_tasks[i])) {
+                return Err(format!(
+                    "Cần hoàn tất Bước {} trước khi bắt đầu Bước {}.",
+                    prev_idx + 1,
+                    step_num
+                ));
+            }
+            for dep_id in &target_task_snapshot.depends_on {
+                if let Some(dep_task) = g.orchestration.task(dep_id) {
+                    if !is_step_done(dep_task) {
+                        let dep_num = group_tasks
+                            .iter()
+                            .position(|t| &t.task_id == dep_id)
+                            .map(|i| i + 1)
+                            .unwrap_or(1);
+                        return Err(format!(
+                            "Cần hoàn tất Bước {} trước khi bắt đầu Bước {}.",
+                            dep_num, step_num
+                        ));
+                    }
+                }
+            }
+            let target_tid = target_task_snapshot.task_id.clone();
+
+            let has_any_op = g
+                .orchestration
+                .operations
+                .iter()
+                .any(|o| o.task_id == target_tid);
+            if !has_any_op {
+                return Err(format!(
+                    "Bước {} ({}) chưa có tác vụ thực thi trong hàng đợi.",
+                    step_num, target_tid
+                ));
+            }
+
+            let now = Utc::now().to_rfc3339();
+            let mut updated_task_opt = None;
+            if let Some(t) = g.orchestration.task_mut(&target_tid) {
+                if t.state == TaskState::Paused {
+                    t.state = TaskState::Ready;
+                    t.blocker_reason.clear();
+                    t.updated_at = now.clone();
+                    updated_task_opt = Some(t.clone());
+                } else if t.state == TaskState::Cancelled {
+                    return Err(format!(
+                        "Bước {} ({}) đã bị hủy — không thể bắt đầu trực tiếp.",
+                        step_num, target_tid
+                    ));
+                }
+            }
+
+            let mut updated_op_opt = None;
+            let has_queued = g.orchestration.operations.iter().any(|o| {
+                o.task_id == target_tid && o.state.is_queue_dispatchable()
+            });
+            if !has_queued {
+                let maybe_op_id = g
+                    .orchestration
+                    .operations
+                    .iter()
+                    .filter(|o| o.task_id == target_tid)
+                    .find(|o| {
+                        o.stop_confirmed
+                            && matches!(
+                                o.state,
+                                OperationState::Interrupted
+                                    | OperationState::Blocked
+                                    | OperationState::Failed
+                                    | OperationState::Waiting
+                            )
+                    })
+                    .map(|o| o.operation_id.clone());
+                if let Some(oid) = maybe_op_id {
+                    if let Some(op) = g
+                        .orchestration
+                        .operations
+                        .iter_mut()
+                        .find(|o| o.operation_id == oid)
+                    {
+                        op.state = OperationState::Queued;
+                        op.waiting_reason = None;
+                        op.blocker_reason.clear();
+                        op.updated_at = now.clone();
+                        updated_op_opt = Some(op.clone());
+                    }
+                }
+            }
+
+            let next_op_slot = g
+                .orchestration
+                .operations
+                .iter()
+                .filter(|o| {
+                    o.task_id == target_tid
+                        && !matches!(o.state, OperationState::Completed | OperationState::Cancelled)
+                })
+                .min_by_key(|o| o.sequence_order)
+                .map(|o| o.slot_id);
+            let mut slot_cands = Vec::new();
+            if let Some(s) = next_op_slot {
+                slot_cands.push(s);
+            }
+            let disconnected: Vec<(SlotId, bool)> = slot_cands
+                .into_iter()
+                .filter(|&s| g.snapshot.slot(s).connection_state != SlotConnectionState::Connected)
+                .map(|s| (s, !g.snapshot.slot(s).selected_session_id.trim().is_empty()))
+                .collect();
+
+            g.orchestration.control.active_task_id = target_tid.clone();
+            g.orchestration.control.manual_pause_active = false;
+            if g.orchestration.control.control_state == OrchestrationControlState::Paused {
+                g.orchestration.control.control_state = OrchestrationControlState::Idle;
+            }
+            g.orchestration.control.last_feedback = format!(
+                "Đang bắt đầu Bước {} ({})...",
+                step_num, target_tid
+            );
+            g.orchestration.control.updated_at = now;
+            let ctrl = g.orchestration.control.clone();
+            g.sync_orchestration_snapshot();
+
+            (
+                target_tid,
+                step_num,
+                target_task_snapshot.workspace_path,
+                updated_task_opt,
+                updated_op_opt,
+                ctrl,
+                disconnected,
+            )
+        };
+
+        if let Some(ref t) = updated_task_opt {
+            let _ = self.store.upsert_orchestrated_task(t);
+        }
+        if let Some(ref op) = updated_op_opt {
+            let _ = self.store.upsert_orchestration_operation(op);
+        }
+        let _ = self.store.save_orchestration_control(&ctrl_rec);
+        self.ensure_task_executor_write_grant(&target_tid);
+
+        if spawn_live_turn {
+            for (slot, has_saved_session) in slots_to_connect {
+                let res = if has_saved_session {
+                    self.reconnect_slot(slot, ws_path.clone())
+                        .or_else(|_| self.create_new_session_for_slot(slot, ws_path.clone()))
+                } else {
+                    self.create_new_session_for_slot(slot, ws_path.clone())
+                };
+                if let Err(err) = res {
+                    self.record_slot_error(slot, err.clone());
+                    self.emit();
+                    return Err(format!(
+                        "Chưa kết nối được {} ({}) — hãy kiểm tra CLI/ứng dụng nền đã bật chưa.",
+                        slot.display_name(),
+                        err
+                    ));
+                }
+            }
+            match self.step_next_orchestration(&ws_path) {
+                Ok(op_id) => {
+                    self.emit();
+                    return Ok(format!(
+                        "Đã bắt đầu chạy Bước {} ({} · {}).",
+                        step_num, target_tid, op_id
+                    ));
+                }
+                Err(e) => {
+                    self.emit();
+                    return Err(e);
+                }
+            }
+        }
+
+        self.emit();
+        Ok(format!(
+            "Đã bắt đầu chạy Bước {} ({}).",
+            step_num, target_tid
+        ))
+    }
+
     /// Forward-Only Replan Proposal (`Sửa lộ trình các bước sau`):
     /// Strictly locks 100% of completed earlier steps (`1..k-1`) and generates a clean replacement
     /// tail from step `k` onwards (`k..M`, allowing expansion e.g. 4 steps -> 5 or 6 steps) grounded
@@ -2363,10 +3292,28 @@ impl RuntimeManager {
         }
     }
 
+    fn record_streamlined_commit_error(&self, tid: &str, err: String) -> String {
+        if !tid.trim().is_empty() {
+            let mut g = self.inner.lock().unwrap();
+            g.snapshot
+                .streamlined
+                .commit_errors
+                .insert(tid.trim().to_string(), err.clone());
+        }
+        self.emit();
+        err
+    }
+
     /// 1-Click Luna Selective Designated-File Commit (`Lưu code (Luna Commit)`):
     /// Commits ONLY the designated target files of the completed step (or completed workflow),
     /// skips `git add` for files already cleanly in `staged`, protects unrelated user-staged files
     /// without throwing `USER_STAGED_INDEX_PRESENT`, and NEVER runs `git push` or `git pull`.
+    ///
+    /// P0-02 Lock-Safe 3-Phase Discipline:
+    /// - Phase 1 (Brief read lock < 50 µs): read task & target scope, DROP `self.inner` immediately.
+    /// - Phase 2 (Per-workspace commit mutex, NO `self.inner` lock): fresh uncached live Git probe,
+    ///   brief re-verification lock, and live selective Git commit.
+    /// - Phase 3 (Brief apply lock + unlocked SQLite + `emit()`): record commit hash & journal safely.
     pub fn streamlined_execute_designated_commit(
         &self,
         task_id: &str,
@@ -2381,103 +3328,120 @@ impl RuntimeManager {
             }
         };
 
-        let record_err = |err: String| -> String {
-            if !resolved_tid.is_empty() {
-                let mut g = self.inner.lock().unwrap();
-                g.snapshot
-                    .streamlined
-                    .commit_errors
-                    .insert(resolved_tid.clone(), err.clone());
-            }
-            self.emit();
-            err
+        let is_done = |t: &OrchestratedTask| -> bool {
+            t.user_accepted
+                || t.technical_accepted
+                || matches!(t.state, TaskState::Completed | TaskState::Accepted)
         };
 
-        let (target_tid, ws_path, designated_files, commit_msg) = {
+        // Phase 1: Brief state read under `self.inner`, then DROP lock before ANY error recording or Git I/O!
+        let phase1: Result<(String, String, Vec<String>, String, Vec<String>), String> = {
             let g = self.inner.lock().unwrap();
             let tid = resolved_tid.clone();
-            let task = match g.orchestration.task(&tid).cloned() {
-                Some(t) => t,
-                None => return Err(record_err("Không tìm thấy bước/quy trình cần lưu code.".into())),
-            };
-
-            let proj_refs: Vec<&OrchestratedTask> = g
-                .orchestration
-                .tasks
-                .iter()
-                .filter(|t| {
-                    t.project_id == task.project_id
-                        && !t.blocker_reason.starts_with("[SUPERSEDED_REPLAN]")
-                })
-                .collect();
-            let group: Vec<&OrchestratedTask> = if let Some(anc) =
-                proj_refs.iter().copied().find(|t| t.task_id == tid)
-            {
-                crate::mobile_sync::dto::collect_viewed_plan_tasks(&proj_refs, anc, false)
-            } else {
-                Vec::new()
-            };
-            let is_done = |t: &OrchestratedTask| -> bool {
-                t.user_accepted
-                    || t.technical_accepted
-                    || matches!(t.state, TaskState::Completed | TaskState::Accepted)
-            };
-            if !is_done(&task) {
-                return Err(record_err(
-                    "Chỉ có thể lưu code (commit) sau khi bước này đã hoàn thành/đạt kiểm chứng.".into(),
-                ));
+            match g.orchestration.task(&tid).cloned() {
+                None => Err("Không tìm thấy bước/quy trình cần lưu code.".to_string()),
+                Some(task) if !is_done(&task) => Err("Chỉ có thể lưu code (commit) sau khi bước này đã hoàn thành/đạt kiểm chứng.".to_string()),
+                Some(task) => {
+                let proj_refs: Vec<&OrchestratedTask> = g
+                    .orchestration
+                    .tasks
+                    .iter()
+                    .filter(|t| {
+                        t.project_id == task.project_id
+                            && !t.blocker_reason.starts_with("[SUPERSEDED_REPLAN]")
+                    })
+                    .collect();
+                let group: Vec<&OrchestratedTask> = if let Some(anc) =
+                    proj_refs.iter().copied().find(|t| t.task_id == tid)
+                {
+                    crate::mobile_sync::dto::collect_viewed_plan_tasks(&proj_refs, anc, false)
+                } else {
+                    Vec::new()
+                };
+                let all_group_done = !group.is_empty() && group.iter().all(|t| is_done(t));
+                let group_step_ids: Vec<String> = if all_group_done {
+                    let mut ids: Vec<String> = group.iter().map(|t| t.task_id.clone()).collect();
+                    if !ids.iter().any(|id| id == &tid) {
+                        ids.push(tid.clone());
+                    }
+                    ids
+                } else {
+                    vec![tid.clone()]
+                };
+                let step_num = group
+                    .iter()
+                    .position(|t| t.task_id == tid)
+                    .map(|i| i + 1)
+                    .unwrap_or(1);
+                let total_steps = group.len().max(1);
+                let group_targets: Vec<String> = group
+                    .iter()
+                    .flat_map(|t| t.target_paths.iter().cloned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let scope_targets = if all_group_done && !group_targets.is_empty() {
+                    group_targets
+                } else {
+                    task.target_paths.clone()
+                };
+                let clean_title = strip_step_prefix_clean(&task.title);
+                let default_msg = if all_group_done && total_steps > 1 {
+                    format!("feat({}): hoàn tất {}", tid, clean_title)
+                } else {
+                    format!(
+                        "feat({} · bước {}/{}): {}",
+                        tid, step_num, total_steps, clean_title
+                    )
+                };
+                let final_msg = custom_message
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_msg);
+                Ok((tid, task.workspace_path, scope_targets, final_msg, group_step_ids))
+                }
             }
-
-            let all_group_done = !group.is_empty() && group.iter().all(|t| is_done(t));
-            let step_num = group
-                .iter()
-                .position(|t| t.task_id == tid)
-                .map(|i| i + 1)
-                .unwrap_or(1);
-            let total_steps = group.len().max(1);
-            let group_targets: Vec<String> = group
-                .iter()
-                .flat_map(|t| t.target_paths.iter().cloned())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-
-            let scope_targets = if all_group_done && !group_targets.is_empty() {
-                group_targets
-            } else {
-                task.target_paths.clone()
-            };
-            invalidate_commit_probe_cache();
-            let (designated, _) = probe_designated_git_changes_cached(
-                &task.workspace_path,
-                &tid,
-                &Utc::now().to_rfc3339(),
-                &scope_targets,
-            );
-            if designated.is_empty() {
-                drop(g);
-                return Err(record_err(
-                    "Không còn thay đổi mã nguồn mới nào trong các tệp chỉ định cần commit (tệp đã khớp HEAD hoặc đã nằm trong .gitignore)."
-                        .into(),
-                ));
-            }
-
-            let clean_title = strip_step_prefix_clean(&task.title);
-            let default_msg = if all_group_done && total_steps > 1 {
-                format!("feat({}): hoàn tất {}", tid, clean_title)
-            } else {
-                format!(
-                    "feat({} · bước {}/{}): {}",
-                    tid, step_num, total_steps, clean_title
-                )
-            };
-            let final_msg = custom_message
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(default_msg);
-
-            (tid, task.workspace_path, designated, final_msg)
         };
+
+        let (target_tid, ws_path, scope_targets, commit_msg, group_step_ids) = match phase1 {
+            Ok(v) => v,
+            Err(err) => return Err(self.record_streamlined_commit_error(&resolved_tid, err)),
+        };
+
+        // Phase 2: Serialize concurrent PC/Mobile commits per workspace WITHOUT holding `self.inner`!
+        let ws_mutex = workspace_commit_mutex(&ws_path);
+        let _ws_guard = ws_mutex.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Authoritative live Git verification (NEVER trusts stale UI probe cache for actual commits!)
+        let (designated_files, _, _, _) =
+            probe_designated_git_changes_live_for_commit(&ws_path, &scope_targets);
+        if designated_files.is_empty() {
+            return Err(self.record_streamlined_commit_error(
+                &target_tid,
+                "Không còn thay đổi mã nguồn mới nào trong các tệp chỉ định cần commit (tệp đã khớp HEAD hoặc đã nằm trong .gitignore)."
+                    .into(),
+            ));
+        }
+
+        // Re-verify task authority & absence of active write lock right before invoking `git commit`
+        let reverify_err = {
+            let g = self.inner.lock().unwrap();
+            let ws_norm = crate::governance::normalize_workspace_path(&ws_path);
+            let active_writer = g.governance.snapshot().ownerships.iter().any(|o| {
+                crate::governance::normalize_workspace_path(&o.workspace_path) == ws_norm
+                    && o.mode == crate::governance::OwnershipMode::ExclusiveWriter
+                    && o.state == crate::governance::OwnershipState::Active
+            });
+            match g.orchestration.task(&target_tid) {
+                None => Some("Bước/quy trình đã bị xóa trong lúc chuẩn bị commit.".to_string()),
+                Some(t) if !is_done(t) => Some("Trạng thái bước đã thay đổi trước khi commit.".to_string()),
+                Some(_) if active_writer => Some("Workspace đang có tác vụ ghi độc quyền (Single-Writer) đang chạy — chờ bước đó xong rồi commit.".to_string()),
+                Some(_) => None,
+            }
+        };
+        if let Some(err) = reverify_err {
+            return Err(self.record_streamlined_commit_error(&target_tid, err));
+        }
 
         let commit_sha = match execute_selective_designated_git_commit(
             Path::new(ws_path.trim()),
@@ -2485,24 +3449,29 @@ impl RuntimeManager {
             &commit_msg,
         ) {
             Ok(sha) => sha,
-            Err(err) => return Err(record_err(err)),
+            Err(err) => return Err(self.record_streamlined_commit_error(&target_tid, err)),
         };
         let short_sha: String = commit_sha.chars().take(8).collect();
+        drop(_ws_guard);
 
+        // Phase 3: Immediately refresh Git snapshot in cache, update in-memory state briefly, write SQLite outside lock, emit()
+        refresh_workspace_git_snapshot_now(&ws_path);
         {
             let mut g = self.inner.lock().unwrap();
-            g.snapshot.streamlined.commit_errors.remove(&target_tid);
-            g.snapshot
-                .streamlined
-                .committed_hashes
-                .insert(target_tid.clone(), commit_sha.clone());
-            g.snapshot
-                .v31
-                .code_preservation
-                .insert(
-                    target_tid.clone(),
-                    crate::orchestration::v31_hardening::CodePreservationStatus::Committed,
-                );
+            for gid in &group_step_ids {
+                g.snapshot.streamlined.commit_errors.remove(gid);
+                g.snapshot
+                    .streamlined
+                    .committed_hashes
+                    .insert(gid.clone(), commit_sha.clone());
+                g.snapshot
+                    .v31
+                    .code_preservation
+                    .insert(
+                        gid.clone(),
+                        crate::orchestration::v31_hardening::CodePreservationStatus::Committed,
+                    );
+            }
             g.orchestration.control.last_feedback = format!(
                 "✓ Luna đã commit cục bộ {} tệp chỉ định (mã commit: {}, không push).",
                 designated_files.len(),
@@ -2558,13 +3527,10 @@ impl RuntimeManager {
         if !repo.is_dir() {
             return Err("Thư mục dự án không tồn tại.".into());
         }
-        invalidate_commit_probe_cache();
-        let (_, _, _, rules) = probe_designated_git_changes_full_cached(
-            &ws_path,
-            &tid,
-            &Utc::now().to_rfc3339(),
-            &scope_targets,
-        );
+        let ws_mutex = workspace_commit_mutex(&ws_path);
+        let _ws_guard = ws_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, _, _, rules) =
+            probe_designated_git_changes_live_for_commit(&ws_path, &scope_targets);
         let gitignore_path = repo.join(".gitignore");
         let existing = std::fs::read_to_string(&gitignore_path).unwrap_or_default();
         let existing_lines: HashSet<String> = existing
@@ -2594,6 +3560,7 @@ impl RuntimeManager {
         }
         let healed = heal_ghost_index_entries_matching_head(repo);
         invalidate_commit_probe_cache();
+        refresh_workspace_git_snapshot_now(&ws_path);
         {
             let mut g = self.inner.lock().unwrap();
             g.snapshot.streamlined.commit_errors.remove(&tid);
@@ -2612,12 +3579,56 @@ impl RuntimeManager {
     }
 
     pub fn streamlined_dismiss_commit_suggestion(&self, task_id: &str) {
-        {
+        let changed = {
             let mut g = self.inner.lock().unwrap();
-            let tid = task_id.trim().to_string();
-            g.snapshot.streamlined.commit_errors.remove(&tid);
-            g.snapshot.streamlined.dismissed_commits.insert(tid);
+            let tid = if task_id.trim().is_empty() {
+                g.orchestration.control.active_task_id.clone()
+            } else {
+                task_id.trim().to_string()
+            };
+            if tid.is_empty() {
+                false
+            } else {
+                g.snapshot.streamlined.commit_errors.remove(&tid);
+                g.snapshot.streamlined.dismissed_commits.insert(tid);
+                true
+            }
+        };
+        if changed {
+            self.emit();
         }
+    }
+
+    /// Performs a full, non-destructive refresh of cached disk SHA-256 digests, Git designated-file /
+    /// `.gitignore` junk probes, ghost `MM` index entries, workspace filesystem metadata (`cached_fs`),
+    /// in-memory orchestration/governance snapshots, and (when idle) native runtime/session detection.
+    pub fn refresh_pc_state_sync(&self, workspace: &str) {
+        MANUAL_REFRESH_EPOCH.fetch_add(1, Ordering::Relaxed);
+        invalidate_commit_probe_cache();
+        invalidate_step_attachment_cache();
+        crate::mobile_sync::dto::invalidate_disk_sha_cache();
+
+        let ws_trim = workspace.trim();
+        if !ws_trim.is_empty() {
+            let repo = Path::new(ws_trim);
+            if repo.join(".git").exists() {
+                let _ = heal_ghost_index_entries_matching_head(repo);
+            }
+        }
+
+        self.refresh_cached_workspace_fs_info();
+
+        let is_idle = {
+            let mut g = self.inner.lock().unwrap();
+            g.sync_governance_snapshot();
+            g.sync_orchestration_snapshot();
+            g.any_slot_turn_active().is_none() && !g.snapshot.has_any_orchestration_busy()
+        };
+
+        if is_idle {
+            self.detect_runtimes(ws_trim.to_string());
+        }
+
         self.emit();
     }
 
@@ -3490,6 +4501,16 @@ mod tests {
         let gi_after = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
         assert!(gi_after.contains("**/target/"));
         assert!(gi_after.contains("__pycache__/"));
+        let dto_after_ig = project_dto(&rt);
+        let cs_after_ig = dto_after_ig.workflows.original_steps[0]
+            .commit_suggestion
+            .as_ref()
+            .expect("commit card remains for 3 real sidecar files");
+        assert!(
+            cs_after_ig.suggested_ignore_rules.is_empty(),
+            "After applying .gitignore, junk suggestion must clear immediately! got: {:?}",
+            cs_after_ig.suggested_ignore_rules
+        );
 
         // Install a failing `pre-commit` hook that prints TypeScript error to STDOUT with ANSI colors!
         let hook_path = dir.join(".git/hooks/pre-commit");
@@ -3547,6 +4568,770 @@ mod tests {
             .expect("committed state shown");
         assert!(cs_ok.commit_error.is_empty());
         assert_eq!(cs_ok.committed_hash, sha);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_refresh_pc_state_sync_invalidates_caches_and_picks_up_external_disk_and_git_changes() {
+        let (dir, rt, pid) = setup_streamlined_test("pc_refresh");
+        git_run_test(&dir, &["init"]);
+        git_run_test(&dir, &["config", "user.email", "bridge-test@local"]);
+        git_run_test(&dir, &["config", "user.name", "Bridge Refresh Test"]);
+
+        std::fs::write(dir.join(".gitignore"), "state.sqlite*\n").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let app_file = dir.join("src/app.ts");
+        let ghost_file = dir.join("src/ghost.ts");
+        std::fs::write(&app_file, "export const count = 1;\n").unwrap();
+        std::fs::write(&ghost_file, "export const ghost = 1;\n").unwrap();
+        git_run_test(&dir, &["add", "."]);
+        git_run_test(&dir, &["commit", "-m", "initial commit"]);
+
+        // Create a ghost `MM` entry on `src/ghost.ts` before refresh (`index != HEAD`, working tree == `HEAD`)
+        std::fs::write(&ghost_file, "export const ghost = 999;\n").unwrap();
+        git_run_test(&dir, &["add", "src/ghost.ts"]);
+        std::fs::write(&ghost_file, "export const ghost = 1;\n").unwrap();
+
+        let targets = vec!["src/app.ts".to_string()];
+        let manifest = compute_target_files_digest_manifest(&dir.to_string_lossy(), &targets)
+            .expect("digest manifest");
+        let digest_json = serde_json::to_string(&manifest).unwrap();
+
+        {
+            let mut g = rt.inner.lock().unwrap();
+            let t = make_test_task(
+                &pid,
+                &dir,
+                "TASK-REF1",
+                1,
+                1,
+                "Kiểm tra nút làm mới PC",
+                TaskState::Completed,
+                true,
+                vec!["src/app.ts"],
+                vec![],
+                digest_json,
+            );
+            g.orchestration.tasks.push(t);
+            g.orchestration.control.active_task_id = "TASK-REF1".into();
+            g.sync_orchestration_snapshot();
+        }
+
+        let ws_str = dir.to_string_lossy().to_string();
+        let epoch_before = crate::mobile_sync::dto::disk_sha_completed_epoch();
+        let task_updated = rt.inner.lock().unwrap().orchestration.tasks[0].updated_at.clone();
+        let old_marker = format!("{}|{}", task_updated, epoch_before);
+
+        // First projection populates memoized disk-SHA & commit probe caches with clean state
+        let dto_initial = project_dto(&rt);
+        assert!(dto_initial.workflows.original_steps[0].counts_as_passed);
+        assert!(!dto_initial.workflows.original_steps[0].needs_reverify);
+        assert!(
+            dto_initial.workflows.original_steps[0]
+                .commit_suggestion
+                .is_none(),
+            "Initially src/app.ts matches HEAD so no commit suggestion should appear"
+        );
+        // Also ensure commit_probe_cache has an explicit entry for `old_marker`
+        let (cached_before, _) =
+            probe_designated_git_changes_cached(&ws_str, "TASK-REF1", &old_marker, &targets);
+        assert!(cached_before.is_empty());
+
+        // Externally modify `src/app.ts` WITHOUT touching `task.updated_at`
+        std::fs::write(&app_file, "export const count = 2;\n").unwrap();
+
+        // Commit probe cache still serves stale empty result before manual refresh
+        let (cached_still_stale, _) =
+            probe_designated_git_changes_cached(&ws_str, "TASK-REF1", &old_marker, &targets);
+        assert!(
+            cached_still_stale.is_empty(),
+            "Memoized commit probe cache should remain warm until refresh_pc_state_sync runs"
+        );
+
+        // Trigger PC Refresh
+        rt.refresh_pc_state_sync(&ws_str);
+
+        let epoch_after = crate::mobile_sync::dto::disk_sha_completed_epoch();
+        assert!(
+            epoch_after > epoch_before,
+            "refresh_pc_state_sync must bump disk_sha_completed_epoch"
+        );
+
+        let norm_ws = crate::governance::normalize_workspace_path(&ws_str);
+        assert!(
+            rt.snapshot().cached_fs.git_workspaces.contains(&norm_ws),
+            "cached_fs.git_workspaces must contain normalized workspace path after refresh"
+        );
+
+        // 1. Commit probe cache was invalidated even with the exact old marker key
+        let (probe_after_refresh, _) =
+            probe_designated_git_changes_cached(&ws_str, "TASK-REF1", &old_marker, &targets);
+        assert_eq!(probe_after_refresh, vec!["src/app.ts".to_string()]);
+
+        // 2. Disk SHA cache was invalidated so the step honestly detects the external modification (`needs_reverify`)
+        let dto_refreshed = project_dto(&rt);
+        assert!(
+            dto_refreshed.workflows.original_steps[0].needs_reverify,
+            "After refresh_pc_state_sync, external edit on verified target must flip needs_reverify = true"
+        );
+
+        // 3. Ghost `MM` index entry on `src/ghost.ts` was healed (not falsely staged)
+        let staged = git_run_test(&dir, &["diff", "--cached", "--name-only"]);
+        assert!(
+            staged.trim().is_empty(),
+            "Ghost MM staged entry must be healed on refresh, got: {}",
+            staged
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_partial_2_of_4_workflow_header_status_and_pending_step_start() {
+        let (dir, rt, pid) = setup_streamlined_test("partial_2_of_4_start");
+        let f1 = dir.join("s1.ts");
+        let f2 = dir.join("s2.ts");
+        std::fs::write(&f1, "export const s1 = 1;\n").unwrap();
+        std::fs::write(&f2, "export const s2 = 2;\n").unwrap();
+        let d1 = serde_json::to_string(
+            &compute_target_files_digest_manifest(&dir.to_string_lossy(), &["s1.ts".into()])
+                .unwrap(),
+        )
+        .unwrap();
+        let d2 = serde_json::to_string(
+            &compute_target_files_digest_manifest(&dir.to_string_lossy(), &["s2.ts".into()])
+                .unwrap(),
+        )
+        .unwrap();
+
+        {
+            let mut g = rt.inner.lock().unwrap();
+            let mut t1 = make_test_task(
+                &pid,
+                &dir,
+                "TASK-8AD5DC",
+                1,
+                4,
+                "Xác minh danh mục App Voice",
+                TaskState::Accepted,
+                false,
+                vec!["s1.ts"],
+                vec![],
+                d1,
+            );
+            t1.technical_accepted = true;
+            let mut t2 = make_test_task(
+                &pid,
+                &dir,
+                "TASK-EE55AA",
+                2,
+                4,
+                "Nối Rust sidecar OmniVoice",
+                TaskState::Completed,
+                true,
+                vec!["s2.ts"],
+                vec!["TASK-8AD5DC"],
+                d2,
+            );
+            t2.technical_accepted = true;
+            let t3 = make_test_task(
+                &pid,
+                &dir,
+                "TASK-4E2301",
+                3,
+                4,
+                "Thay dropdown chọn giọng trong panel TTS",
+                TaskState::Ready,
+                false,
+                vec!["s3.ts"],
+                vec!["TASK-EE55AA"],
+                String::new(),
+            );
+            let t4 = make_test_task(
+                &pid,
+                &dir,
+                "TASK-B77C2B",
+                4,
+                4,
+                "Gỡ CapCut TTS và xác minh bản đóng gói",
+                TaskState::Ready,
+                false,
+                vec!["s4.ts"],
+                vec!["TASK-4E2301"],
+                String::new(),
+            );
+            g.orchestration.tasks = vec![t1, t2, t3, t4];
+            g.orchestration.operations = vec![
+                make_test_op(
+                    "OP-4E2301-01",
+                    "TASK-4E2301",
+                    SlotId::Neon,
+                    OperationKind::ImplementChange,
+                    OperationState::Queued,
+                    "",
+                    "",
+                ),
+                make_test_op(
+                    "OP-B77C2B-01",
+                    "TASK-B77C2B",
+                    SlotId::Neon,
+                    OperationKind::ImplementChange,
+                    OperationState::Queued,
+                    "",
+                    "",
+                ),
+            ];
+            g.orchestration.control.active_task_id = "TASK-EE55AA".into();
+            g.orchestration.control.execution_mode = ExecutionMode::ManualTaskExecution;
+            g.sync_orchestration_snapshot();
+        }
+
+        let dto = project_dto(&rt);
+        let wf = &dto.workflows;
+        assert_ne!(
+            wf.active_task_state_label, "Đã nghiệm thu",
+            "Partial 2/4 workflow must NOT display 'Đã nghiệm thu' on header!"
+        );
+        assert_eq!(wf.active_task_state_label, "Chờ chạy Bước 3");
+        assert_eq!(wf.active_task_state_tone, "blue");
+        assert!(!wf.user_accepted);
+        assert!(wf.can_run_primary, "Top-bar Run button must be enabled to start Step 3!");
+        assert_eq!(wf.run_button_label, "▶ Chạy Bước 3");
+        assert_eq!(wf.original_steps.len(), 4);
+        assert!(wf.original_steps[2].can_start_step, "Step 3 must be startable!");
+        assert!(!wf.original_steps[3].can_start_step, "Step 4 must stay blocked on Step 3!");
+
+        // Starting Step 4 before Step 3 fails closed with clear Vietnamese message
+        let err4 = rt
+            .streamlined_start_step("TASK-B77C2B", false)
+            .expect_err("Step 4 must not start before Step 3");
+        assert_eq!(err4, "Cần hoàn tất Bước 3 trước khi bắt đầu Bước 4.");
+
+        // Starting Step 3 succeeds, moves active_task_id -> TASK-4E2301, and grants write scope!
+        let ok3 = rt
+            .streamlined_start_step("TASK-4E2301", false)
+            .expect("Step 3 must start cleanly");
+        assert!(ok3.contains("Bước 3"));
+        let snap_after = rt.snapshot();
+        assert_eq!(snap_after.orchestration.control.active_task_id, "TASK-4E2301");
+        assert!(snap_after.governance.approvals.iter().any(|ap| {
+            ap.is_active_grant()
+                && ap.action_kind == "write_workspace_source"
+                && ap.task_id == "TASK-4E2301"
+        }));
+
+        // Mobile hub task card must also NOT report `user_accepted == true` or "Đã nghiệm thu"
+        let dto_after = project_dto(&rt);
+        assert!(
+            dto_after
+                .workflows
+                .tasks
+                .iter()
+                .all(|t| t.state_label != "Đã nghiệm thu" && !t.user_accepted),
+            "No pending multi-step workflow hub card should show 'Đã nghiệm thu'"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_gitignore_already_covers_target_never_shows_false_junk_card() {
+        let (dir, rt, pid) = setup_streamlined_test("gitignore_already_covered");
+        git_run_test(&dir, &["init"]);
+        git_run_test(&dir, &["config", "user.email", "bridge-test@local"]);
+        git_run_test(&dir, &["config", "user.name", "Bridge Ignore Test"]);
+
+        std::fs::write(dir.join(".gitignore"), "state.sqlite*\n**/target/\n__pycache__/\n").unwrap();
+        std::fs::create_dir_all(dir.join("src/main/tts/omnivoice-sidecar/src")).unwrap();
+        std::fs::create_dir_all(dir.join("src/main/tts/omnivoice-sidecar/target/debug/deps")).unwrap();
+        std::fs::write(
+            dir.join("src/main/tts/omnivoice-sidecar/Cargo.toml"),
+            "[package]\nname = \"omni\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/main/tts/omnivoice-sidecar/src/main.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/main/tts/omnivoice-sidecar/target/debug/deps/libomni.rlib"),
+            b"junk",
+        )
+        .unwrap();
+        git_run_test(&dir, &["add", ".gitignore", "src/main/tts/omnivoice-sidecar/Cargo.toml", "src/main/tts/omnivoice-sidecar/src/main.rs"]);
+        git_run_test(&dir, &["commit", "-m", "init"]);
+
+        let manifest = compute_target_files_digest_manifest(
+            &dir.to_string_lossy(),
+            &["src/main/tts/omnivoice-sidecar/src/main.rs".into()],
+        )
+        .unwrap();
+        let digest_json = serde_json::to_string(&manifest).unwrap();
+        {
+            let mut g = rt.inner.lock().unwrap();
+            let t = make_test_task(
+                &pid,
+                &dir,
+                "TASK-IGN-OK",
+                1,
+                1,
+                "Sidecar sạch",
+                TaskState::Completed,
+                true,
+                vec!["src/main/tts/omnivoice-sidecar/src/main.rs"],
+                vec![],
+                digest_json,
+            );
+            g.orchestration.tasks.push(t);
+            g.orchestration.control.active_task_id = "TASK-IGN-OK".into();
+            g.sync_orchestration_snapshot();
+        }
+
+        refresh_workspace_git_snapshot_now(&dir.to_string_lossy());
+        let dto = project_dto(&rt);
+        assert!(
+            dto.workflows.original_steps[0].commit_suggestion.is_none(),
+            "When **/target/ is already in .gitignore and target files match HEAD, NO orange gitignore card should appear! got: {:?}",
+            dto.workflows.original_steps[0].commit_suggestion
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mobile_sync_streamlined_gitignore_then_commit_monotonic_revisions_and_error_state() {
+        let (dir, rt, pid) = setup_streamlined_test("mobile_sync_sl_revs");
+        git_run_test(&dir, &["init"]);
+        git_run_test(&dir, &["config", "user.email", "bridge-test@local"]);
+        git_run_test(&dir, &["config", "user.name", "Bridge Mobile Test"]);
+
+        std::fs::write(dir.join(".gitignore"), "state.sqlite*\n").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        git_run_test(&dir, &["add", "."]);
+        git_run_test(&dir, &["commit", "-m", "init"]);
+
+        // Add untracked junk dir and modify target file
+        std::fs::create_dir_all(dir.join("src/__pycache__")).unwrap();
+        std::fs::write(dir.join("src/__pycache__/x.pyc"), b"pyc").unwrap();
+        std::fs::write(dir.join("src/a.ts"), "export const a = 2;\n").unwrap();
+
+        let d1 = serde_json::to_string(
+            &compute_target_files_digest_manifest(&dir.to_string_lossy(), &["src/a.ts".into()])
+                .unwrap(),
+        )
+        .unwrap();
+        {
+            let mut g = rt.inner.lock().unwrap();
+            let t1 = make_test_task(
+                &pid,
+                &dir,
+                "TASK-MS1",
+                1,
+                2,
+                "Hoàn tất bước 1",
+                TaskState::Completed,
+                true,
+                vec!["src/a.ts"],
+                vec![],
+                d1,
+            );
+            let t2 = make_test_task(
+                &pid,
+                &dir,
+                "TASK-MS2",
+                2,
+                2,
+                "Bước 2 đang chờ",
+                TaskState::Ready,
+                false,
+                vec!["src/b.ts"],
+                vec!["TASK-MS1"],
+                String::new(),
+            );
+            g.orchestration.tasks = vec![t1, t2];
+            g.orchestration.operations = vec![make_test_op(
+                "OP-MS2-01",
+                "TASK-MS2",
+                SlotId::Neon,
+                OperationKind::ImplementChange,
+                OperationState::Queued,
+                "",
+                "",
+            )];
+            g.orchestration.control.active_task_id = "TASK-MS1".into();
+            g.sync_orchestration_snapshot();
+        }
+
+        let db_path = dir.join("state.sqlite").to_string_lossy().to_string();
+        let ctrl = crate::mobile_sync::MobileSyncController::new(
+            Arc::clone(&rt),
+            rt.store.clone(),
+            db_path,
+        );
+
+        let rev0 = rt.store.v31_get_domain_revision("workflow").unwrap_or(1);
+        let r1 = ctrl.execute_mobile_command(
+            "dev-test",
+            "cmd-ig-1",
+            "streamlined_apply_gitignore",
+            &serde_json::json!({
+                "task_id": "TASK-MS1",
+                "expected_revision": rev0
+            }),
+        );
+        assert!(r1.ok, "apply_gitignore failed: {:?}", r1.error);
+        let st1 = r1.state.as_ref().expect("inline state returned");
+        let rev1 = *st1.domain_revisions.get("workflow").unwrap_or(&0);
+        assert!(rev1 > rev0, "workflow revision must advance monotonically");
+        assert!(st1.workflows.original_steps[0]
+            .commit_suggestion
+            .as_ref()
+            .is_some_and(|cs| cs.suggested_ignore_rules.is_empty()));
+
+        // Immediately invoke streamlined_luna_commit using rev1 -> NO spurious REVISION_CONFLICT!
+        let r2 = ctrl.execute_mobile_command(
+            "dev-test",
+            "cmd-cmt-1",
+            "streamlined_luna_commit",
+            &serde_json::json!({
+                "task_id": "TASK-MS1",
+                "expected_revision": rev1
+            }),
+        );
+        assert!(r2.ok, "luna_commit failed: {:?}", r2.error);
+        let st2 = r2.state.as_ref().expect("inline state returned");
+        let rev2 = *st2.domain_revisions.get("workflow").unwrap_or(&0);
+        assert!(rev2 > rev1);
+        assert!(r2.seq_id > r1.seq_id, "seq_id must advance monotonically");
+
+        // Error case: committing a non-existent task returns inline state with commit_error
+        let r_err = ctrl.execute_mobile_command(
+            "dev-test",
+            "cmd-cmt-err",
+            "streamlined_luna_commit",
+            &serde_json::json!({
+                "task_id": "TASK-MS2",
+                "expected_revision": rev2
+            }),
+        );
+        assert!(!r_err.ok);
+        assert!(
+            r_err.state.is_some(),
+            "Failed streamlined command must still include inline state carrying persistent commit_error"
+        );
+        let st_err = r_err.state.as_ref().unwrap();
+        assert!(
+            st_err.workflows.original_steps[1].commit_suggestion.is_none(),
+            "Uncompleted step should still not leak commit card"
+        );
+
+        // Start pending Step 2 via mobile command using latest revision
+        let rev_after_err = *st_err.domain_revisions.get("workflow").unwrap_or(&rev2);
+        let r3 = ctrl.execute_mobile_command(
+            "dev-test",
+            "cmd-start-2",
+            "streamlined_start_step",
+            &serde_json::json!({
+                "task_id": "TASK-MS2",
+                "spawn_live_turn": false,
+                "expected_revision": rev_after_err
+            }),
+        );
+        assert!(r3.ok, "mobile streamlined_start_step failed: {:?}", r3.error);
+        let st3 = r3.state.as_ref().unwrap();
+        assert_eq!(st3.workflows.active_task_id, "TASK-MS2");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hardening_auto_advance_grants_before_hg07_and_review_only_blocks_start() {
+        let (dir, rt, pid) = setup_streamlined_test("hardening_adv_ro");
+        let ws = dir.to_string_lossy().to_string();
+        let d1 = serde_json::to_string(
+            &compute_target_files_digest_manifest(&ws, &["src/a.ts".into()]).unwrap_or_default(),
+        )
+        .unwrap();
+        {
+            let mut g = rt.inner.lock().unwrap();
+            let t1 = make_test_task(
+                &pid,
+                &dir,
+                "TASK-RO1",
+                1,
+                2,
+                "Bước 1 đã xong",
+                TaskState::Accepted,
+                false,
+                vec!["src/a.ts"],
+                vec![],
+                d1,
+            );
+            let t2 = make_test_task(
+                &pid,
+                &dir,
+                "TASK-RO2",
+                2,
+                2,
+                "Bước 2 chưa có quyền ghi",
+                TaskState::Ready,
+                false,
+                vec!["src/b.ts"],
+                vec!["TASK-RO1"],
+                String::new(),
+            );
+            g.orchestration.tasks = vec![t1, t2];
+            g.orchestration.operations = vec![make_test_op(
+                "OP-RO2-01",
+                "TASK-RO2",
+                SlotId::Neon,
+                OperationKind::ImplementChange,
+                OperationState::Queued,
+                "",
+                "",
+            )];
+            g.orchestration.control.active_task_id = "TASK-RO1".into();
+            g.orchestration.control.execution_mode = ExecutionMode::ReviewOnly;
+            g.sync_orchestration_snapshot();
+
+            // ReviewOnly must gate can_start_step to false
+            let snap = g.snapshot.clone();
+            let proj_refs: Vec<&OrchestratedTask> = g.orchestration.tasks.iter().collect();
+            let wf_proj = crate::mobile_sync::dto::project_shared_workflow_group(
+                &snap,
+                &proj_refs,
+                g.orchestration.task("TASK-RO2"),
+                false,
+                true,
+            );
+            assert_eq!(wf_proj.steps.len(), 2);
+            assert!(!wf_proj.steps[1].can_start_step, "ReviewOnly must disable can_start_step");
+
+            // Ensure write grant helper creates task-scoped grant BEFORE HG-07 check
+            let granted = super::RuntimeManager::ensure_task_write_grant_locked(&mut g, "TASK-RO2");
+            assert!(granted.is_some(), "Missing write grant on TASK-RO2 must be created");
+            let has_active_grant = g.governance.snapshot().approvals.iter().any(|ap| {
+                ap.is_active_grant()
+                    && ap.action_kind == "write_workspace_source"
+                    && ap.task_id == "TASK-RO2"
+            });
+            assert!(has_active_grant);
+            // Calling again is idempotent
+            assert!(super::RuntimeManager::ensure_task_write_grant_locked(&mut g, "TASK-RO2").is_none());
+        }
+
+        // streamlined_start_step must reject ReviewOnly explicitly
+        let err = rt
+            .streamlined_start_step("TASK-RO2", false)
+            .expect_err("ReviewOnly must reject streamlined_start_step");
+        assert!(err.contains("Chỉ xem xét"), "unexpected err: {}", err);
+
+        // Switch to SelectedTaskExecution and verify auto-advance picks TASK-RO2 with grant present
+        {
+            let mut g = rt.inner.lock().unwrap();
+            g.orchestration.control.execution_mode = ExecutionMode::SelectedTaskExecution;
+            g.orchestration.control.manual_pause_active = false;
+            g.orchestration.control.control_state = OrchestrationControlState::Idle;
+            g.snapshot.slot_mut(SlotId::Neon).connection_state = SlotConnectionState::Connected;
+            g.snapshot.slot_mut(SlotId::Neon).operation_state = SlotOperationState::Idle;
+            g.sync_governance_snapshot();
+            g.sync_orchestration_snapshot();
+        }
+        {
+            let g = rt.inner.lock().unwrap();
+            let slot_states = g.slot_gate_states();
+            let picked = g.orchestration.select_next_eligible_operation(
+                &g.governance,
+                &slot_states,
+                &g.snapshot.budgets,
+                Some("TASK-RO2"),
+                true,
+            );
+            assert!(
+                picked.is_ok(),
+                "HG-07 must succeed after ensure_task_write_grant_locked: {:?}",
+                picked.err()
+            );
+            assert_eq!(picked.unwrap(), "OP-RO2-01");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hardening_group_commit_records_all_steps_and_dismiss_empty_task_fallback() {
+        let (dir, rt, pid) = setup_streamlined_test("hardening_grp_cmt");
+        git_run_test(&dir, &["init"]);
+        git_run_test(&dir, &["config", "user.email", "bridge-test@local"]);
+        git_run_test(&dir, &["config", "user.name", "Bridge Hardening"]);
+
+        std::fs::write(dir.join(".gitignore"), "state.sqlite*\n").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(dir.join("src/b.ts"), "export const b = 1;\n").unwrap();
+        git_run_test(&dir, &["add", "."]);
+        git_run_test(&dir, &["commit", "-m", "init"]);
+
+        std::fs::write(dir.join("src/a.ts"), "export const a = 2;\n").unwrap();
+        std::fs::write(dir.join("src/b.ts"), "export const b = 2;\n").unwrap();
+
+        let d1 = serde_json::to_string(
+            &compute_target_files_digest_manifest(&dir.to_string_lossy(), &["src/a.ts".into()])
+                .unwrap(),
+        )
+        .unwrap();
+        let d2 = serde_json::to_string(
+            &compute_target_files_digest_manifest(&dir.to_string_lossy(), &["src/b.ts".into()])
+                .unwrap(),
+        )
+        .unwrap();
+        {
+            let mut g = rt.inner.lock().unwrap();
+            let t1 = make_test_task(
+                &pid,
+                &dir,
+                "TASK-GC1",
+                1,
+                2,
+                "Hoàn tất phần A",
+                TaskState::Completed,
+                true,
+                vec!["src/a.ts"],
+                vec![],
+                d1,
+            );
+            let t2 = make_test_task(
+                &pid,
+                &dir,
+                "TASK-GC2",
+                2,
+                2,
+                "Hoàn tất phần B",
+                TaskState::Completed,
+                true,
+                vec!["src/b.ts"],
+                vec!["TASK-GC1"],
+                d2,
+            );
+            g.orchestration.tasks = vec![t1, t2];
+            g.orchestration.control.active_task_id = "TASK-GC2".into();
+            g.sync_orchestration_snapshot();
+        }
+
+        let sha = rt
+            .streamlined_execute_designated_commit("TASK-GC1", None)
+            .expect("group commit should succeed");
+        {
+            let g = rt.inner.lock().unwrap();
+            assert_eq!(
+                g.snapshot.streamlined.committed_hashes.get("TASK-GC1"),
+                Some(&sha),
+                "step 1 must record group commit sha"
+            );
+            assert_eq!(
+                g.snapshot.streamlined.committed_hashes.get("TASK-GC2"),
+                Some(&sha),
+                "step 2 must also record group commit sha when all_group_done"
+            );
+            assert_eq!(
+                g.snapshot.v31.code_preservation.get("TASK-GC1"),
+                Some(&crate::orchestration::v31_hardening::CodePreservationStatus::Committed)
+            );
+            assert_eq!(
+                g.snapshot.v31.code_preservation.get("TASK-GC2"),
+                Some(&crate::orchestration::v31_hardening::CodePreservationStatus::Committed)
+            );
+        }
+
+        // Empty task_id in dismiss must fall back to active_task_id, NEVER inserting ""
+        rt.streamlined_dismiss_commit_suggestion("");
+        {
+            let g = rt.inner.lock().unwrap();
+            assert!(!g.snapshot.streamlined.dismissed_commits.contains(""));
+            assert!(g.snapshot.streamlined.dismissed_commits.contains("TASK-GC2"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hardening_mobile_409_no_seq_bump_and_returns_current_revision() {
+        let (dir, rt, pid) = setup_streamlined_test("hardening_409_seq");
+        {
+            let mut g = rt.inner.lock().unwrap();
+            let t1 = make_test_task(
+                &pid,
+                &dir,
+                "TASK-409A",
+                1,
+                1,
+                "Task kiểm tra 409",
+                TaskState::Ready,
+                false,
+                vec!["src/a.ts"],
+                vec![],
+                String::new(),
+            );
+            g.orchestration.tasks = vec![t1];
+            g.orchestration.control.active_task_id = "TASK-409A".into();
+            g.sync_orchestration_snapshot();
+        }
+
+        let db_path = dir.join("state.sqlite").to_string_lossy().to_string();
+        let ctrl = crate::mobile_sync::MobileSyncController::new(
+            Arc::clone(&rt),
+            rt.store.clone(),
+            db_path,
+        );
+
+        let rev0 = rt.store.v31_get_domain_revision("workflow").unwrap_or(1);
+        // Perform one valid command to establish baseline seq_id and rev1
+        let r_ok = ctrl.execute_mobile_command(
+            "dev-test",
+            "cmd-409-base",
+            "streamlined_dismiss_commit",
+            &serde_json::json!({
+                "task_id": "TASK-409A",
+                "expected_revision": rev0
+            }),
+        );
+        assert!(r_ok.ok, "baseline command failed: {:?}", r_ok.error);
+        let seq_before = r_ok.seq_id;
+        let rev1 = *r_ok
+            .state
+            .as_ref()
+            .unwrap()
+            .domain_revisions
+            .get("workflow")
+            .unwrap_or(&0);
+        assert!(rev1 > rev0);
+
+        // Stale expected_revision must return REVISION_CONFLICT WITHOUT bumping seq_id
+        let r_409 = ctrl.execute_mobile_command(
+            "dev-test",
+            "cmd-409-stale",
+            "streamlined_dismiss_commit",
+            &serde_json::json!({
+                "task_id": "TASK-409A",
+                "expected_revision": rev0
+            }),
+        );
+        assert!(!r_409.ok);
+        assert_eq!(
+            r_409.seq_id, seq_before,
+            "409 REVISION_CONFLICT must NOT bump seq_id"
+        );
+        let data = r_409.data.as_ref().expect("409 conflict data");
+        assert_eq!(data.get("code").and_then(|v| v.as_str()), Some("REVISION_CONFLICT"));
+        assert_eq!(
+            data.get("current_revision").and_then(|v| v.as_u64()),
+            Some(rev1)
+        );
+        let st_409 = r_409.state.as_ref().expect("409 must include inline state");
+        assert_eq!(st_409.domain_revisions.get("workflow"), Some(&rev1));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

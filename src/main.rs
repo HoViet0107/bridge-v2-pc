@@ -1416,50 +1416,337 @@ fn empty_pc_notification_model() -> PcNotificationModel {
     }
 }
 
+enum NotifDbCmd {
+    Upsert(NotificationRecord),
+    MarkRead(String),
+    MarkAllRead,
+    ResolveByTarget {
+        cta_kind: String,
+        task_id: String,
+        plan_uid: String,
+        resolution_state: String,
+    },
+    #[cfg(test)]
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+struct NotifMemState {
+    revision: u64,
+    db_path: String,
+    rows: Vec<NotificationRecord>,
+    unread_count: usize,
+    action_count: usize,
+}
+
+impl NotifMemState {
+    fn recompute_counts(&mut self) {
+        self.unread_count = self.rows.iter().filter(|r| !r.is_read).count();
+        self.action_count = self
+            .rows
+            .iter()
+            .filter(|r| r.resolution_state == "pending")
+            .count();
+    }
+}
+
+/// P1-04: Zero-blocking in-memory Notification Center backed by a single persistent background SQLite writer thread.
+/// Eliminates all UI-thread `StateStore::open_at()` + `init_schema()` stalls!
+struct NotificationCenterManager {
+    state: Mutex<NotifMemState>,
+    tx: std::sync::mpsc::Sender<NotifDbCmd>,
+}
+
+impl NotificationCenterManager {
+    fn from_store(store: StateStore, db_path: String) -> Self {
+        let mut rows = store.load_notifications(120).unwrap_or_default();
+        rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let (unread_count, action_count) = store
+            .count_unread_and_action_notifications()
+            .unwrap_or_else(|_| {
+                (
+                    rows.iter().filter(|r| !r.is_read).count(),
+                    rows.iter().filter(|r| r.resolution_state == "pending").count(),
+                )
+            });
+        let (tx, rx) = std::sync::mpsc::channel::<NotifDbCmd>();
+        std::thread::Builder::new()
+            .name("bridge-notif-db-writer".into())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        NotifDbCmd::Upsert(rec) => {
+                            let _ = store.upsert_notification(&rec);
+                        }
+                        NotifDbCmd::MarkRead(id) => {
+                            let _ = store.mark_notification_read(&id);
+                        }
+                        NotifDbCmd::MarkAllRead => {
+                            let _ = store.mark_all_notifications_read();
+                        }
+                        NotifDbCmd::ResolveByTarget {
+                            cta_kind,
+                            task_id,
+                            plan_uid,
+                            resolution_state,
+                        } => {
+                            let _ = store.resolve_notifications_by_target(
+                                &cta_kind,
+                                &task_id,
+                                &plan_uid,
+                                &resolution_state,
+                            );
+                        }
+                        #[cfg(test)]
+                        NotifDbCmd::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            })
+            .expect("spawn notification db writer thread");
+        Self {
+            state: Mutex::new(NotifMemState {
+                revision: 1,
+                db_path,
+                rows,
+                unread_count,
+                action_count,
+            }),
+            tx,
+        }
+    }
+
+    fn reload_for_db_path(&self, db_path: &str) {
+        let Ok(st) = StateStore::open_at(std::path::PathBuf::from(db_path)) else {
+            return;
+        };
+        let mut rows = st.load_notifications(120).unwrap_or_default();
+        rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let (unread, action) = st
+            .count_unread_and_action_notifications()
+            .unwrap_or_else(|_| {
+                (
+                    rows.iter().filter(|r| !r.is_read).count(),
+                    rows.iter().filter(|r| r.resolution_state == "pending").count(),
+                )
+            });
+        if let Ok(mut g) = self.state.lock() {
+            g.db_path = db_path.to_string();
+            g.rows = rows;
+            g.unread_count = unread;
+            g.action_count = action;
+            g.revision = g.revision.wrapping_add(1).max(1);
+        }
+    }
+
+    fn upsert(&self, rec: NotificationRecord) {
+        if let Ok(mut g) = self.state.lock() {
+            if let Some(pos) = g
+                .rows
+                .iter()
+                .position(|r| r.id == rec.id || (!rec.dedupe_key.is_empty() && r.dedupe_key == rec.dedupe_key))
+            {
+                g.rows[pos] = rec.clone();
+            } else {
+                g.rows.insert(0, rec.clone());
+            }
+            g.rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            if g.rows.len() > 120 {
+                g.rows.truncate(120);
+            }
+            g.recompute_counts();
+            g.revision = g.revision.wrapping_add(1).max(1);
+        }
+        let _ = self.tx.send(NotifDbCmd::Upsert(rec));
+    }
+
+    fn mark_read(&self, id: &str) {
+        let mut changed = false;
+        if let Ok(mut g) = self.state.lock() {
+            if let Some(r) = g.rows.iter_mut().find(|r| r.id == id) {
+                if !r.is_read {
+                    r.is_read = true;
+                    changed = true;
+                }
+            }
+            if changed {
+                g.recompute_counts();
+                g.revision = g.revision.wrapping_add(1).max(1);
+            }
+        }
+        let _ = self.tx.send(NotifDbCmd::MarkRead(id.to_string()));
+    }
+
+    fn mark_all_read(&self) {
+        if let Ok(mut g) = self.state.lock() {
+            let mut changed = false;
+            for r in &mut g.rows {
+                if !r.is_read {
+                    r.is_read = true;
+                    changed = true;
+                }
+            }
+            if changed {
+                g.recompute_counts();
+                g.revision = g.revision.wrapping_add(1).max(1);
+            }
+        }
+        let _ = self.tx.send(NotifDbCmd::MarkAllRead);
+    }
+
+    fn resolve_by_target(
+        &self,
+        cta_kind: &str,
+        task_id: &str,
+        plan_uid: &str,
+        resolution_state: &str,
+    ) {
+        if let Ok(mut g) = self.state.lock() {
+            let mut changed = false;
+            let now = Utc::now().to_rfc3339();
+            for r in &mut g.rows {
+                let cta_ok = cta_kind.is_empty() || r.cta_kind == cta_kind;
+                let task_ok = task_id.is_empty() || r.task_id == task_id;
+                let plan_ok = plan_uid.is_empty() || r.plan_uid == plan_uid;
+                if cta_ok && task_ok && plan_ok && r.resolution_state == "pending" {
+                    r.resolution_state = resolution_state.to_string();
+                    r.is_read = true;
+                    r.updated_at = now.clone();
+                    changed = true;
+                }
+            }
+            if changed {
+                g.recompute_counts();
+                g.revision = g.revision.wrapping_add(1).max(1);
+            }
+        }
+        let _ = self.tx.send(NotifDbCmd::ResolveByTarget {
+            cta_kind: cta_kind.to_string(),
+            task_id: task_id.to_string(),
+            plan_uid: plan_uid.to_string(),
+            resolution_state: resolution_state.to_string(),
+        });
+    }
+
+    fn find_by_id(&self, id: &str) -> Option<NotificationRecord> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.rows.iter().find(|r| r.id == id).cloned())
+    }
+
+    #[cfg(test)]
+    fn flush_for_test(&self) {
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        if self.tx.send(NotifDbCmd::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(3));
+        }
+    }
+}
+
+static NOTIF_CENTER_MANAGER: OnceLock<NotificationCenterManager> = OnceLock::new();
+#[allow(dead_code)]
+static UI_NOTIF_SYNC_OPEN_AT_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn init_notification_center_manager(store: StateStore, db_path: &str) {
+    if let Some(mgr) = NOTIF_CENTER_MANAGER.get() {
+        let same_db = mgr
+            .state
+            .lock()
+            .is_ok_and(|g| g.db_path == db_path);
+        if !same_db {
+            mgr.reload_for_db_path(db_path);
+        }
+        return;
+    }
+    let _ = NOTIF_CENTER_MANAGER.set(NotificationCenterManager::from_store(
+        store,
+        db_path.to_string(),
+    ));
+}
+
+fn notif_center_manager(db_path: &str) -> Option<&'static NotificationCenterManager> {
+    if let Some(mgr) = NOTIF_CENTER_MANAGER.get() {
+        return Some(mgr);
+    }
+    if db_path.trim().is_empty() {
+        return None;
+    }
+    let store = StateStore::open_at(std::path::PathBuf::from(db_path)).ok()?;
+    let _ = NOTIF_CENTER_MANAGER.set(NotificationCenterManager::from_store(
+        store,
+        db_path.to_string(),
+    ));
+    NOTIF_CENTER_MANAGER.get()
+}
+
 fn sync_notification_center_ui(ui: &MainWindow, settings: &AppSettingsRecord, db_path: &str) {
+    thread_local! {
+        static LAST_NOTIF_KEY: RefCell<(u64, String, String, bool)> =
+            RefCell::new((0, String::new(), String::new(), false));
+        static NOTIF_MODEL: RefCell<Option<Rc<VecModel<PcNotificationModel>>>> =
+            RefCell::new(None);
+    }
+
     let vi = !settings.language.trim().eq_ignore_ascii_case("en");
     let local_now = Local::now();
     let qh_active = is_quiet_hours_active(settings, local_now.hour(), local_now.minute());
     ui.set_notif_quiet_hours_active(qh_active);
-    ui.set_notif_quiet_hours_range(SharedString::from(format!(
-        "{}–{}",
-        settings.quiet_hours_start, settings.quiet_hours_end
-    )));
+    let qh_range = format!("{}–{}", settings.quiet_hours_start, settings.quiet_hours_end);
+    if ui.get_notif_quiet_hours_range().as_str() != qh_range.as_str() {
+        ui.set_notif_quiet_hours_range(SharedString::from(qh_range));
+    }
     ui.set_notif_paused(!settings.notifications_enabled);
 
     let (filter, selected_id) = notif_drawer_state()
         .lock()
         .map(|g| (g.filter.clone(), g.selected_id.clone()))
         .unwrap_or_else(|_| ("all".to_string(), String::new()));
-    ui.set_notif_active_filter(SharedString::from(filter.as_str()));
+    if ui.get_notif_active_filter().as_str() != filter.as_str() {
+        ui.set_notif_active_filter(SharedString::from(filter.as_str()));
+    }
 
-    if let Ok(store) = StateStore::open_at(std::path::PathBuf::from(db_path)) {
-        if let Ok((unread, action)) = store.count_unread_and_action_notifications() {
-            ui.set_notif_unread_count(unread as i32);
-            ui.set_notif_action_count(action as i32);
-        }
-        if let Ok(all_rows) = store.load_notifications(120) {
-            let filtered: Vec<PcNotificationModel> = all_rows
-                .iter()
-                .filter(|r| match filter.as_str() {
-                    "action" => r.resolution_state == "pending",
-                    "unread" => !r.is_read,
-                    _ => true,
-                })
-                .map(|r| map_notification_to_ui(r, vi))
-                .collect();
-            let detail_opt = if !selected_id.is_empty() {
-                all_rows.iter().find(|r| r.id == selected_id)
-            } else {
-                None
+    if let Some(mgr) = notif_center_manager(db_path) {
+        let maybe_rebuild = {
+            let Ok(g) = mgr.state.lock() else {
+                return;
             };
-            ui.set_notif_has_detail(detail_opt.is_some());
-            ui.set_notif_selected_detail(
-                detail_opt
+            let key = (g.revision, filter.clone(), selected_id.clone(), vi);
+            let unchanged = LAST_NOTIF_KEY.with(|c| *c.borrow() == key);
+            if unchanged {
+                None
+            } else {
+                ui.set_notif_unread_count(g.unread_count as i32);
+                ui.set_notif_action_count(g.action_count as i32);
+                let filtered: Vec<PcNotificationModel> = g
+                    .rows
+                    .iter()
+                    .filter(|r| match filter.as_str() {
+                        "action" => r.resolution_state == "pending",
+                        "unread" => !r.is_read,
+                        _ => true,
+                    })
                     .map(|r| map_notification_to_ui(r, vi))
-                    .unwrap_or_else(empty_pc_notification_model),
-            );
-            ui.set_pc_notifications(ModelRc::new(VecModel::from(filtered)));
+                    .collect();
+                let detail_opt = if !selected_id.is_empty() {
+                    g.rows
+                        .iter()
+                        .find(|r| r.id == selected_id)
+                        .map(|r| map_notification_to_ui(r, vi))
+                } else {
+                    None
+                };
+                Some((key, filtered, detail_opt))
+            }
+        };
+        if let Some((key, filtered, detail_opt)) = maybe_rebuild {
+            ui.set_notif_has_detail(detail_opt.is_some());
+            ui.set_notif_selected_detail(detail_opt.unwrap_or_else(empty_pc_notification_model));
+            NOTIF_MODEL.with(|cell| {
+                sync_vec_model_in_place(cell, |m| ui.set_pc_notifications(m), filtered);
+            });
+            LAST_NOTIF_KEY.with(|c| *c.borrow_mut() = key);
         }
     }
 
@@ -1501,7 +1788,42 @@ fn sync_notification_center_ui(ui: &MainWindow, settings: &AppSettingsRecord, db
             cta_kind: SharedString::new(),
             queue_count: 0,
         });
-    ui.set_business_banner(banner);
+    if ui.get_business_banner() != banner {
+        ui.set_business_banner(banner);
+    }
+}
+
+/// P1-01: Generic in-place `VecModel` synchronizer that preserves `ModelRc` identity, scroll offset,
+/// hover state, and layout cache by patching only changed rows via `set_row_data`.
+fn sync_vec_model_in_place<T: Clone + PartialEq + 'static>(
+    slot: &RefCell<Option<Rc<VecModel<T>>>>,
+    bind: impl FnOnce(ModelRc<T>),
+    next_items: Vec<T>,
+) {
+    let mut guard = slot.borrow_mut();
+    if let Some(ref vm) = *guard {
+        let old_len = vm.row_count();
+        let new_len = next_items.len();
+        let common = old_len.min(new_len);
+        for (i, item) in next_items.iter().take(common).enumerate() {
+            if vm.row_data(i).as_ref() != Some(item) {
+                vm.set_row_data(i, item.clone());
+            }
+        }
+        if new_len > old_len {
+            for item in next_items.into_iter().skip(old_len) {
+                vm.push(item);
+            }
+        } else if old_len > new_len {
+            for i in (new_len..old_len).rev() {
+                vm.remove(i);
+            }
+        }
+        return;
+    }
+    let vm = Rc::new(VecModel::from(next_items));
+    bind(ModelRc::from(Rc::clone(&vm)));
+    *guard = Some(vm);
 }
 
 fn show_action_toast(ui: &MainWindow, tone: &str, title: &str, body: &str) {
@@ -1533,14 +1855,14 @@ fn record_and_enqueue_notifications(
     }
     let vi = !settings.language.trim().eq_ignore_ascii_case("en");
     let local_now = Local::now();
-    let store_opt = StateStore::open_at(std::path::PathBuf::from(db_path)).ok();
+    let mgr_opt = notif_center_manager(db_path);
     for ev in events {
         let rec = event_to_notification_record(ev, vi);
         if !notification_category_enabled(settings, &rec.category, &rec.level) {
             continue;
         }
-        if let Some(ref st) = store_opt {
-            let _ = st.upsert_notification(&rec);
+        if let Some(mgr) = mgr_opt {
+            mgr.upsert(rec.clone());
         }
         if settings.notifications_enabled && should_play_notification_chime(settings, ev) {
             play_notification_chime(&ev.tone);
@@ -2000,7 +2322,7 @@ struct CoalescedUiSyncQueue {
     /// can NEVER overwrite a newer workflow state at a higher `seq_id` (`M2A-F1-R1`).
     sync_order_lock: Mutex<()>,
     runtime_ref: OnceLock<Arc<RuntimeManager>>,
-    latest_snap: Mutex<Option<RuntimeSnapshot>>,
+    latest_snap: Mutex<Option<Arc<RuntimeSnapshot>>>,
     pending_notifications: Mutex<Vec<AppNotificationEvent>>,
     notif_tracker: Mutex<NotificationTracker>,
     ui_sync_queued: AtomicBool,
@@ -2028,16 +2350,14 @@ impl CoalescedUiSyncQueue {
 
     /// Stores the authoritative latest runtime frame under `sync_order_lock`, records notification
     /// transitions, and returns `true` ONLY when the caller won the `false -> true` transition.
-    /// Reading `runtime_ref.snapshot()` **inside** `sync_order_lock` guarantees that even a pre-cloned
-    /// `snap_old` from `RuntimeManager::emit()` waiting on `sync_order_lock` can NEVER overwrite a
-    /// newer `Completed` state in MobileSync, WebSocket, or Windows UI (`M2A-F1-R1`).
+    /// Reading `runtime_ref.snapshot_arc()` **inside** `sync_order_lock` shares one zero-copy `Arc`!
     fn push_snapshot(&self, emitted_snap: RuntimeSnapshot) -> bool {
         let _order = self.sync_order_lock.lock().unwrap();
         let authoritative_snap = self
             .runtime_ref
             .get()
-            .map(|rt| rt.snapshot())
-            .unwrap_or(emitted_snap);
+            .map(|rt| rt.snapshot_arc())
+            .unwrap_or_else(|| Arc::new(emitted_snap));
         let evs = self.notif_tracker.lock().unwrap().observe(&authoritative_snap);
         if let Some(mc) = MOBILE_SYNC_CTRL.get() {
             let mobile_notifs: Vec<mobile_sync::dto::MobileNotificationDto> = evs
@@ -2054,7 +2374,7 @@ impl CoalescedUiSyncQueue {
                     allow_sound_and_lockscreen: e.allow_sound_and_lockscreen,
                 })
                 .collect();
-            mc.on_runtime_snapshot(authoritative_snap.clone(), &mobile_notifs);
+            mc.on_runtime_snapshot_arc(Arc::clone(&authoritative_snap), &mobile_notifs);
         }
         if !evs.is_empty() {
             let mut q = self.pending_notifications.lock().unwrap();
@@ -2070,29 +2390,32 @@ impl CoalescedUiSyncQueue {
             .is_ok()
     }
 
-    /// Serialized refresh for background disk-SHA completion (`M2A-F1-R1`):
-    /// Reads the freshest runtime snapshot **inside** `sync_order_lock` (the exact same lock that
-    /// serializes `push_snapshot`), refreshes MobileSync with that latest state, and schedules UI sync
-    /// without ever letting a stale snapshot overwrite a newer workflow state.
+    /// Coalesced wakeup helper for background disk-SHA / Git probe / attachment probe completions.
+    fn request_coalesced_ui_sync(&self) -> bool {
+        self.ui_sync_queued
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// Serialized refresh for background disk-SHA / probe completion (`M2A-F1-R1`):
     fn refresh_mobile_projection_serialized(
         &self,
-        snap_provider: impl FnOnce() -> RuntimeSnapshot,
+        snap_provider: impl FnOnce() -> Arc<RuntimeSnapshot>,
         mc: Option<&Arc<mobile_sync::MobileSyncController>>,
-    ) -> RuntimeSnapshot {
+    ) -> Arc<RuntimeSnapshot> {
         let _order = self.sync_order_lock.lock().unwrap();
         let fresh_snap = snap_provider();
         if let Some(ctrl) = mc {
-            ctrl.on_runtime_snapshot(fresh_snap.clone(), &[]);
+            ctrl.on_runtime_snapshot_arc(Arc::clone(&fresh_snap), &[]);
         }
+        *self.latest_snap.lock().unwrap() = Some(Arc::clone(&fresh_snap));
         fresh_snap
     }
 
     /// Drains the latest coalesced snapshot and all queued notification events on the UI thread.
-    fn drain_frame(&self) -> (Option<RuntimeSnapshot>, Vec<AppNotificationEvent>) {
+    fn drain_frame(&self) -> (Option<Arc<RuntimeSnapshot>>, Vec<AppNotificationEvent>) {
         self.ui_sync_queued.store(false, Ordering::SeqCst);
         let mut snap = self.latest_snap.lock().unwrap().take();
-        // If another thread pushed right after `take()` and saw `ui_sync_queued == false` -> `true` (or before `store(false)`),
-        // re-check once if a snapshot is still sitting with `ui_sync_queued == false` so no trailing frame can ever strand!
         if snap.is_none() {
             snap = self.latest_snap.lock().unwrap().take();
         }
@@ -4236,7 +4559,7 @@ fn has_multiple_pending_groups(
     else {
         return false;
     };
-    let grp = mobile_sync::dto::project_shared_workflow_group(
+    let grp = mobile_sync::dto::project_shared_workflow_group_cached(
         snap,
         project_tasks,
         Some(anchor),
@@ -4896,9 +5219,19 @@ fn compute_v31_ui_fingerprint(snap: &RuntimeSnapshot, active_tid: &str) -> u64 {
     h.finish()
 }
 
+fn resolve_inspected_or_active_task_id(ui: &MainWindow, snap: &RuntimeSnapshot) -> String {
+    let sel = ui.get_selected_node();
+    if !sel.task_id.is_empty() && sel.state_kind.as_str() != "root" {
+        sel.task_id.to_string()
+    } else {
+        snap.orchestration.control.active_task_id.clone()
+    }
+}
+
 fn sync_v31_projection(ui: &MainWindow, snap: &RuntimeSnapshot) {
     static LAST_V31_UI_FP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let active_tid = snap.orchestration.control.active_task_id.as_str();
+    let active_tid_owned = resolve_inspected_or_active_task_id(ui, snap);
+    let active_tid = active_tid_owned.as_str();
     let fp = compute_v31_ui_fingerprint(snap, active_tid);
     if LAST_V31_UI_FP.swap(fp, std::sync::atomic::Ordering::Relaxed) == fp && fp != 0 {
         return;
@@ -5316,6 +5649,114 @@ fn sync_v31_projection(ui: &MainWindow, snap: &RuntimeSnapshot) {
     }
 }
 
+/// Computes a compact O(1)/O(tasks) domain fingerprint excluding chat message bodies
+/// so streaming `TextDelta`s can skip unrelated subsystems (`sync_v31_projection`,
+/// `sync_orchestration_projection`, `agent_slots`, quota gauges, settings) completely!
+fn compute_non_chat_domain_fp(snap: &RuntimeSnapshot, active_page: i32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    active_page.hash(&mut h);
+    snap.app_settings.language.hash(&mut h);
+    snap.app_settings.startup_behavior.hash(&mut h);
+    snap.app_settings.auto_save_layout.hash(&mut h);
+    snap.app_settings.notifications_enabled.hash(&mut h);
+    snap.app_settings.sound_notifications_enabled.hash(&mut h);
+    snap.app_settings.desktop_banner_enabled.hash(&mut h);
+    snap.app_settings.quiet_hours_enabled.hash(&mut h);
+    snap.app_settings.quiet_hours_start.hash(&mut h);
+    snap.app_settings.quiet_hours_end.hash(&mut h);
+    snap.app_settings.quiet_hours_allow_n4.hash(&mut h);
+    snap.app_settings.mobile_sync_enabled.hash(&mut h);
+    snap.app_settings.mobile_ntfy_enabled.hash(&mut h);
+    snap.app_settings.mobile_ntfy_server.hash(&mut h);
+    snap.app_settings.mobile_ntfy_topic.hash(&mut h);
+    snap.app_settings.vcp_local_commit_enabled.hash(&mut h);
+    snap.app_settings.default_workspace_path.hash(&mut h);
+    snap.app_settings.bridge_docs_enabled.hash(&mut h);
+    snap.app_settings.bridge_docs_folder.hash(&mut h);
+    snap.app_settings.bridge_docs_auto_gitignore.hash(&mut h);
+    snap.app_settings.keep_logs_days.hash(&mut h);
+    snap.app_settings.workflow_layout_style.hash(&mut h);
+    snap.app_settings.diagnostics_level.hash(&mut h);
+    snap.app_settings.auto_sequence_highlight.hash(&mut h);
+    snap.app_settings.notify_on_handoff.hash(&mut h);
+    snap.app_settings.confirm_external_commands.hash(&mut h);
+    snap.app_settings.confirm_dependency_changes.hash(&mut h);
+    snap.app_settings.notify_agent_reply.hash(&mut h);
+    snap.app_settings.notify_plan_ready.hash(&mut h);
+    snap.app_settings.notify_permission_wait.hash(&mut h);
+    snap.app_settings.notify_scope_expansion.hash(&mut h);
+    snap.app_settings.notify_user_acceptance.hash(&mut h);
+    snap.app_settings.notify_workflow_done_or_blocked.hash(&mut h);
+    snap.app_settings.notify_connection_issue.hash(&mut h);
+    snap.app_settings.notify_internal_n0.hash(&mut h);
+    for sid in SlotId::ALL {
+        let sv = snap.slot(sid);
+        sv.connection_state.tone().hash(&mut h);
+        sv.requested_model.hash(&mut h);
+        sv.requested_effort.hash(&mut h);
+        sv.active_session_id.hash(&mut h);
+        sv.selected_session_id.hash(&mut h);
+    }
+    snap.codex_env.quota_snapshot.as_ref().and_then(|q| q.primary.as_ref()).map(|w| w.remaining_percent).hash(&mut h);
+    snap.codex_env.quota_snapshot.as_ref().and_then(|q| q.secondary.as_ref()).map(|w| w.remaining_percent).hash(&mut h);
+    snap.agy_env.quota_snapshot.as_ref().and_then(|q| q.primary.as_ref()).map(|w| w.remaining_percent).hash(&mut h);
+    snap.agy_env.quota_snapshot.as_ref().and_then(|q| q.secondary.as_ref()).map(|w| w.remaining_percent).hash(&mut h);
+    snap.registered_projects.len().hash(&mut h);
+    for p in &snap.registered_projects {
+        if p.is_selected {
+            p.project_id.hash(&mut h);
+        }
+    }
+    snap.detecting.hash(&mut h);
+    snap.quota_refreshing.hash(&mut h);
+    snap.codex_mediating_permission.hash(&mut h);
+    snap.orch_busy_action.hash(&mut h);
+    snap.settings_busy_action.hash(&mut h);
+    snap.retry_backoff_in_flight.hash(&mut h);
+    snap.artifacts_registry.len().hash(&mut h);
+    snap.governance.approvals.len().hash(&mut h);
+    for ap in &snap.governance.approvals {
+        ap.status.label().hash(&mut h);
+    }
+    snap.governance.ownerships.len().hash(&mut h);
+    for own in &snap.governance.ownerships {
+        own.state.label().hash(&mut h);
+    }
+    snap.orchestration.control.control_state.label().hash(&mut h);
+    snap.orchestration.control.active_task_id.hash(&mut h);
+    snap.orchestration.control.active_execution_op_id.hash(&mut h);
+    snap.orchestration.control.execution_mode.as_index().hash(&mut h);
+    snap.orchestration.tasks.len().hash(&mut h);
+    for t in &snap.orchestration.tasks {
+        t.state.label().hash(&mut h);
+        t.technical_accepted.hash(&mut h);
+        t.user_accepted.hash(&mut h);
+    }
+    snap.orchestration.operations.len().hash(&mut h);
+    snap.orchestration.attempts.len().hash(&mut h);
+    snap.streamlined.committed_hashes.len().hash(&mut h);
+    snap.streamlined.commit_errors.len().hash(&mut h);
+    snap.streamlined.dismissed_commits.len().hash(&mut h);
+    snap.streamlined.codex_explanations.len().hash(&mut h);
+    snap.streamlined.forward_replans.len().hash(&mut h);
+    snap.v31.permission_requests.len().hash(&mut h);
+    snap.v31.grants.len().hash(&mut h);
+    snap.v31.recovery_sessions.len().hash(&mut h);
+    snap.v31.quality_reports.len().hash(&mut h);
+    snap.v31.codex_proposals.len().hash(&mut h);
+    snap.v31.commit_candidates.len().hash(&mut h);
+    snap.translations.len().hash(&mut h);
+    snap.translating_keys.len().hash(&mut h);
+    snap.translation_errors.len().hash(&mut h);
+    snap.approving_plan_uids.len().hash(&mut h);
+    mobile_sync::dto::disk_sha_completed_epoch().hash(&mut h);
+    runtime::streamlined_wf::git_probe_completed_epoch().hash(&mut h);
+    runtime::streamlined_wf::attachment_probe_completed_epoch().hash(&mut h);
+    runtime::streamlined_wf::manual_refresh_epoch().hash(&mut h);
+    h.finish()
+}
+
 fn sync_runtime_projection(
     ui: &MainWindow,
     snap: &RuntimeSnapshot,
@@ -5323,221 +5764,268 @@ fn sync_runtime_projection(
     md_cache: &Arc<Mutex<MarkdownRenderCache>>,
     db_path_str: &str,
 ) {
+    let _ui_io_guard = runtime::streamlined_wf::enter_ui_projection_scope();
+    thread_local! {
+        static LAST_NON_CHAT_FP: RefCell<u64> = RefCell::new(0);
+        static LAST_AGENTS_KEY: RefCell<u64> = RefCell::new(0);
+        static LAST_SETTINGS_KEY: RefCell<u64> = RefCell::new(0);
+        static LAST_PROJ_KEY: RefCell<u64> = RefCell::new(0);
+        static AGENT_SLOTS_MODEL: RefCell<Option<Rc<VecModel<AgentSlotModel>>>> = RefCell::new(None);
+        static CONV_CHANNELS_MODEL: RefCell<Option<Rc<VecModel<ConversationChannelModel>>>> = RefCell::new(None);
+        static REG_PROJECTS_MODEL: RefCell<Option<Rc<VecModel<ProjectModel>>>> = RefCell::new(None);
+        static PROJ_OPTS_MODEL: RefCell<Option<Rc<VecModel<DropdownOptionModel>>>> = RefCell::new(None);
+    }
+
     let vi = is_vi(snap);
-    sync_v31_projection(ui, snap);
     let active_page = ui.get_active_page();
     let any_streaming = SlotId::ALL
         .iter()
         .any(|&s| snap.slot(s).operation_state == SlotOperationState::Sending);
-    ui.global::<I18n>().set_vi(vi);
-    if !any_streaming || active_page == 4 {
-        ui.set_settings_categories(map_settings_categories(vi));
+    let non_chat_fp = compute_non_chat_domain_fp(snap, active_page);
+    let non_chat_unchanged = LAST_NON_CHAT_FP.with(|c| {
+        let prev = *c.borrow();
+        prev != 0 && prev == non_chat_fp
+    });
+    // P1-03: Strict streaming `TextDelta` isolation!
+    // During active token streaming when only chat text changed, skip V3.1, Orchestration,
+    // Agents, Settings, Quotas, and Project models completely!
+    let streaming_fast_path = any_streaming && non_chat_unchanged;
+
+    if !streaming_fast_path {
+        sync_v31_projection(ui, snap);
+        ui.global::<I18n>().set_vi(vi);
+        if active_page == 4 {
+            ui.set_settings_categories(map_settings_categories(vi));
+        }
+
+        let codex_slot = snap.slot(SlotId::Codex);
+        let agy_connected_count = snap.connected_agy_slots();
+        let codex_connected = codex_slot.connection_state == SlotConnectionState::Connected;
+        let total_connected_slots = (if codex_connected { 1 } else { 0 }) + agy_connected_count;
+        let agy_avail = snap
+            .agy_env
+            .availability
+            .as_ref()
+            .is_some_and(|a| a.available);
+
+        let total_pending_approvals = snap
+            .governance
+            .approvals
+            .iter()
+            .filter(|a| a.status == ApprovalStatus::Pending)
+            .count() as i32;
+
+        ui.set_connected_slots_count(total_connected_slots as i32);
+        ui.set_total_pending_approvals(total_pending_approvals);
+        ui.set_recovery_summary(SharedString::from(localized_recovery_label(snap, vi)));
+        ui.set_runtime_detecting(snap.detecting);
+        ui.set_quota_refreshing(snap.quota_refreshing);
+        ui.set_sqlite_db_path(SharedString::from(db_path_str));
+
+        // Codex provider diagnostics
+        let (codex_status_label, codex_tone) = (
+            localized_connection_state(codex_slot.connection_state, vi),
+            codex_slot.connection_state.tone(),
+        );
+        ui.set_codex_status_label(SharedString::from(codex_status_label));
+        ui.set_codex_tone(SharedString::from(codex_tone));
+        ui.set_codex_exe_label(SharedString::from(
+            snap.codex_env
+                .availability
+                .as_ref()
+                .filter(|a| !a.executable.is_empty())
+                .map(|a| a.executable.as_str())
+                .unwrap_or(if snap.detecting {
+                    if vi { "Đang phát hiện..." } else { "Detecting..." }
+                } else if vi {
+                    "Chưa phát hiện"
+                } else {
+                    "Not detected"
+                }),
+        ));
+        ui.set_codex_version_label(SharedString::from(
+            snap.codex_env
+                .availability
+                .as_ref()
+                .and_then(|a| a.version.as_deref())
+                .unwrap_or(""),
+        ));
+        ui.set_codex_quota_summary(SharedString::from(format_provider_quota_detail_line(
+            snap.codex_env.quota_snapshot.as_ref(),
+            vi,
+        )));
+        ui.set_agy_quota_summary(SharedString::from(format_provider_quota_detail_line(
+            snap.agy_env.quota_snapshot.as_ref(),
+            vi,
+        )));
+
+        // Compact NavSidebar Dual-Arc `5h` + `Weekly` Quota Gauges (`Codex Pro` & `AGY Ultra`)
+        let (c5_pct, c5_arc, c5_tone, c5_pill) = project_quota_window_cell(
+            "Codex Pro",
+            true,
+            snap.codex_env
+                .quota_snapshot
+                .as_ref()
+                .and_then(|q| q.primary.as_ref()),
+            vi,
+        );
+        let (cw_pct, cw_arc, cw_tone, cw_pill) = project_quota_window_cell(
+            "Codex Pro",
+            false,
+            snap.codex_env
+                .quota_snapshot
+                .as_ref()
+                .and_then(|q| q.secondary.as_ref()),
+            vi,
+        );
+        ui.set_codex_5h_pct(SharedString::from(c5_pct));
+        ui.set_codex_5h_val(
+            snap.codex_env
+                .quota_snapshot
+                .as_ref()
+                .and_then(|q| q.primary.as_ref())
+                .map(|w| w.remaining_percent.clamp(0, 100))
+                .unwrap_or(-1),
+        );
+        ui.set_codex_5h_arc(SharedString::from(c5_arc));
+        ui.set_codex_5h_tone(SharedString::from(c5_tone));
+        ui.set_codex_5h_pill(SharedString::from(c5_pill));
+        ui.set_codex_wk_pct(SharedString::from(cw_pct));
+        ui.set_codex_wk_val(
+            snap.codex_env
+                .quota_snapshot
+                .as_ref()
+                .and_then(|q| q.secondary.as_ref())
+                .map(|w| w.remaining_percent.clamp(0, 100))
+                .unwrap_or(-1),
+        );
+        ui.set_codex_wk_arc(SharedString::from(cw_arc));
+        ui.set_codex_wk_tone(SharedString::from(cw_tone));
+        ui.set_codex_wk_pill(SharedString::from(cw_pill));
+
+        let (a5_pct, a5_arc, a5_tone, a5_pill) = project_quota_window_cell(
+            "AGY Ultra",
+            true,
+            snap.agy_env
+                .quota_snapshot
+                .as_ref()
+                .and_then(|q| q.primary.as_ref()),
+            vi,
+        );
+        let (aw_pct, aw_arc, aw_tone, aw_pill) = project_quota_window_cell(
+            "AGY Ultra",
+            false,
+            snap.agy_env
+                .quota_snapshot
+                .as_ref()
+                .and_then(|q| q.secondary.as_ref()),
+            vi,
+        );
+        ui.set_agy_5h_pct(SharedString::from(a5_pct));
+        ui.set_agy_5h_val(
+            snap.agy_env
+                .quota_snapshot
+                .as_ref()
+                .and_then(|q| q.primary.as_ref())
+                .map(|w| w.remaining_percent.clamp(0, 100))
+                .unwrap_or(-1),
+        );
+        ui.set_agy_5h_arc(SharedString::from(a5_arc));
+        ui.set_agy_5h_tone(SharedString::from(a5_tone));
+        ui.set_agy_5h_pill(SharedString::from(a5_pill));
+        ui.set_agy_wk_pct(SharedString::from(aw_pct));
+        ui.set_agy_wk_val(
+            snap.agy_env
+                .quota_snapshot
+                .as_ref()
+                .and_then(|q| q.secondary.as_ref())
+                .map(|w| w.remaining_percent.clamp(0, 100))
+                .unwrap_or(-1),
+        );
+        ui.set_agy_wk_arc(SharedString::from(aw_arc));
+        ui.set_agy_wk_tone(SharedString::from(aw_tone));
+        ui.set_agy_wk_pill(SharedString::from(aw_pill));
+
+        // AGY provider diagnostics
+        let (agy_status_label, agy_tone) = if !agy_avail && snap.agy_env.availability.is_some() {
+            (if vi { "Không khả dụng".to_string() } else { "Unavailable".to_string() }, "red")
+        } else if agy_connected_count > 0 {
+            (
+                if vi {
+                    format!("{} Đã kết nối", agy_connected_count)
+                } else {
+                    format!("{} Connected", agy_connected_count)
+                },
+                "green",
+            )
+        } else if agy_avail {
+            (if vi { "Sẵn sàng".to_string() } else { "Ready".to_string() }, "gray")
+        } else {
+            (if vi { "Ngắt kết nối".to_string() } else { "Disconnected".to_string() }, "gray")
+        };
+        ui.set_agy_status_label(SharedString::from(agy_status_label.as_str()));
+        ui.set_agy_tone(SharedString::from(agy_tone));
+        ui.set_agy_exe_label(SharedString::from(
+            snap.agy_env
+                .availability
+                .as_ref()
+                .filter(|a| !a.executable.is_empty())
+                .map(|a| a.executable.as_str())
+                .unwrap_or(if snap.detecting {
+                    if vi { "Đang phát hiện..." } else { "Detecting..." }
+                } else if vi {
+                    "Chưa phát hiện"
+                } else {
+                    "Not detected"
+                }),
+        ));
+        ui.set_agy_version_label(SharedString::from(
+            snap.agy_env
+                .availability
+                .as_ref()
+                .and_then(|a| a.version.as_deref())
+                .unwrap_or(""),
+        ));
+
+        // Budgets + 8 Agent Slots (in-place VecModel update!)
+        ui.set_shared_budgets(map_budgets(snap));
     }
 
-    let codex_slot = snap.slot(SlotId::Codex);
-    let agy_connected_count = snap.connected_agy_slots();
-    let codex_connected = codex_slot.connection_state == SlotConnectionState::Connected;
-    let total_connected_slots = (if codex_connected { 1 } else { 0 }) + agy_connected_count;
-    let agy_avail = snap
-        .agy_env
-        .availability
-        .as_ref()
-        .is_some_and(|a| a.available);
-
-    let total_pending_approvals = snap
-        .governance
-        .approvals
-        .iter()
-        .filter(|a| a.status == ApprovalStatus::Pending)
-        .count() as i32;
-
-    ui.set_connected_slots_count(total_connected_slots as i32);
-    ui.set_total_pending_approvals(total_pending_approvals);
-    ui.set_recovery_summary(SharedString::from(localized_recovery_label(snap, vi)));
-    ui.set_runtime_detecting(snap.detecting);
-    ui.set_quota_refreshing(snap.quota_refreshing);
-    ui.set_sqlite_db_path(SharedString::from(db_path_str));
-
-    // Codex provider diagnostics
-    let (codex_status_label, codex_tone) = (
-        localized_connection_state(codex_slot.connection_state, vi),
-        codex_slot.connection_state.tone(),
-    );
-    ui.set_codex_status_label(SharedString::from(codex_status_label));
-    ui.set_codex_tone(SharedString::from(codex_tone));
-    ui.set_codex_exe_label(SharedString::from(
-        snap.codex_env
-            .availability
-            .as_ref()
-            .filter(|a| !a.executable.is_empty())
-            .map(|a| a.executable.as_str())
-            .unwrap_or(if snap.detecting {
-                if vi { "Đang phát hiện..." } else { "Detecting..." }
-            } else if vi {
-                "Chưa phát hiện"
-            } else {
-                "Not detected"
-            }),
-    ));
-    ui.set_codex_version_label(SharedString::from(
-        snap.codex_env
-            .availability
-            .as_ref()
-            .and_then(|a| a.version.as_deref())
-            .unwrap_or(""),
-    ));
-    ui.set_codex_quota_summary(SharedString::from(format_provider_quota_detail_line(
-        snap.codex_env.quota_snapshot.as_ref(),
-        vi,
-    )));
-    ui.set_agy_quota_summary(SharedString::from(format_provider_quota_detail_line(
-        snap.agy_env.quota_snapshot.as_ref(),
-        vi,
-    )));
-
-    // Compact NavSidebar Dual-Arc `5h` + `Weekly` Quota Gauges (`Codex Pro` & `AGY Ultra`)
-    let (c5_pct, c5_arc, c5_tone, c5_pill) = project_quota_window_cell(
-        "Codex Pro",
-        true,
-        snap.codex_env
-            .quota_snapshot
-            .as_ref()
-            .and_then(|q| q.primary.as_ref()),
-        vi,
-    );
-    let (cw_pct, cw_arc, cw_tone, cw_pill) = project_quota_window_cell(
-        "Codex Pro",
-        false,
-        snap.codex_env
-            .quota_snapshot
-            .as_ref()
-            .and_then(|q| q.secondary.as_ref()),
-        vi,
-    );
-    ui.set_codex_5h_pct(SharedString::from(c5_pct));
-    ui.set_codex_5h_val(
-        snap.codex_env
-            .quota_snapshot
-            .as_ref()
-            .and_then(|q| q.primary.as_ref())
-            .map(|w| w.remaining_percent.clamp(0, 100))
-            .unwrap_or(-1),
-    );
-    ui.set_codex_5h_arc(SharedString::from(c5_arc));
-    ui.set_codex_5h_tone(SharedString::from(c5_tone));
-    ui.set_codex_5h_pill(SharedString::from(c5_pill));
-    ui.set_codex_wk_pct(SharedString::from(cw_pct));
-    ui.set_codex_wk_val(
-        snap.codex_env
-            .quota_snapshot
-            .as_ref()
-            .and_then(|q| q.secondary.as_ref())
-            .map(|w| w.remaining_percent.clamp(0, 100))
-            .unwrap_or(-1),
-    );
-    ui.set_codex_wk_arc(SharedString::from(cw_arc));
-    ui.set_codex_wk_tone(SharedString::from(cw_tone));
-    ui.set_codex_wk_pill(SharedString::from(cw_pill));
-
-    let (a5_pct, a5_arc, a5_tone, a5_pill) = project_quota_window_cell(
-        "AGY Ultra",
-        true,
-        snap.agy_env
-            .quota_snapshot
-            .as_ref()
-            .and_then(|q| q.primary.as_ref()),
-        vi,
-    );
-    let (aw_pct, aw_arc, aw_tone, aw_pill) = project_quota_window_cell(
-        "AGY Ultra",
-        false,
-        snap.agy_env
-            .quota_snapshot
-            .as_ref()
-            .and_then(|q| q.secondary.as_ref()),
-        vi,
-    );
-    ui.set_agy_5h_pct(SharedString::from(a5_pct));
-    ui.set_agy_5h_val(
-        snap.agy_env
-            .quota_snapshot
-            .as_ref()
-            .and_then(|q| q.primary.as_ref())
-            .map(|w| w.remaining_percent.clamp(0, 100))
-            .unwrap_or(-1),
-    );
-    ui.set_agy_5h_arc(SharedString::from(a5_arc));
-    ui.set_agy_5h_tone(SharedString::from(a5_tone));
-    ui.set_agy_5h_pill(SharedString::from(a5_pill));
-    ui.set_agy_wk_pct(SharedString::from(aw_pct));
-    ui.set_agy_wk_val(
-        snap.agy_env
-            .quota_snapshot
-            .as_ref()
-            .and_then(|q| q.secondary.as_ref())
-            .map(|w| w.remaining_percent.clamp(0, 100))
-            .unwrap_or(-1),
-    );
-    ui.set_agy_wk_arc(SharedString::from(aw_arc));
-    ui.set_agy_wk_tone(SharedString::from(aw_tone));
-    ui.set_agy_wk_pill(SharedString::from(aw_pill));
-
-    // AGY provider diagnostics
-    let (agy_status_label, agy_tone) = if !agy_avail && snap.agy_env.availability.is_some() {
-        (if vi { "Không khả dụng".to_string() } else { "Unavailable".to_string() }, "red")
-    } else if agy_connected_count > 0 {
-        (
-            if vi {
-                format!("{} Đã kết nối", agy_connected_count)
-            } else {
-                format!("{} Connected", agy_connected_count)
-            },
-            "green",
-        )
-    } else if agy_avail {
-        (if vi { "Sẵn sàng".to_string() } else { "Ready".to_string() }, "gray")
-    } else {
-        (if vi { "Ngắt kết nối".to_string() } else { "Disconnected".to_string() }, "gray")
-    };
-    ui.set_agy_status_label(SharedString::from(agy_status_label.as_str()));
-    ui.set_agy_tone(SharedString::from(agy_tone));
-    ui.set_agy_exe_label(SharedString::from(
-        snap.agy_env
-            .availability
-            .as_ref()
-            .filter(|a| !a.executable.is_empty())
-            .map(|a| a.executable.as_str())
-            .unwrap_or(if snap.detecting {
-                if vi { "Đang phát hiện..." } else { "Detecting..." }
-            } else if vi {
-                "Chưa phát hiện"
-            } else {
-                "Not detected"
-            }),
-    ));
-    ui.set_agy_version_label(SharedString::from(
-        snap.agy_env
-            .availability
-            .as_ref()
-            .and_then(|a| a.version.as_deref())
-            .unwrap_or(""),
-    ));
-
-    // Budgets + 5 Agent Slots
-    ui.set_shared_budgets(map_budgets(snap));
     let slot_models: Vec<AgentSlotModel> = SlotId::ALL
         .iter()
         .map(|sid| build_slot_model(snap.slot(*sid), snap))
         .collect();
     let sel_agent_idx =
         (ui.get_selected_agent_index().max(0) as usize).min(SlotId::ALL.len().saturating_sub(1));
-    ui.set_selected_agent(slot_models[sel_agent_idx].clone());
-    ui.set_agent_slots(ModelRc::new(VecModel::from(slot_models.clone())));
+    if !streaming_fast_path {
+        ui.set_selected_agent(slot_models[sel_agent_idx].clone());
+        AGENT_SLOTS_MODEL.with(|cell| {
+            sync_vec_model_in_place(cell, |m| ui.set_agent_slots(m), slot_models.clone());
+        });
+    }
 
-    // Stage 4B (`AUD-13`): Skip heavy `AgentsPage` dropdown, 15-row governance rule, and approval `VecModel`
-    // rebuilds on every streaming `TextDelta` when `AgentsPage` (`active_page == 2`) is not currently visible!
+    // P0-03: Page-scoped dirty gating for `AgentsPage` (`active_page == 2`) even when NOT streaming!
     let sel_slot_id = SlotId::from_index(sel_agent_idx as i32);
-    if !any_streaming || active_page == 2 {
+    let agents_dirty_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        non_chat_fp.hash(&mut h);
+        sel_agent_idx.hash(&mut h);
+        vi.hash(&mut h);
+        snap.slot(sel_slot_id).connection_state.tone().hash(&mut h);
+        snap.slot(sel_slot_id).requested_model.hash(&mut h);
+        snap.slot(sel_slot_id).requested_effort.hash(&mut h);
+        snap.slot(sel_slot_id).provider.as_str().hash(&mut h);
+        snap.slot(sel_slot_id).active_session_id.hash(&mut h);
+        snap.slot(sel_slot_id).selected_session_id.hash(&mut h);
+        h.finish()
+    };
+    let agents_changed = LAST_AGENTS_KEY.with(|c| {
+        let prev = *c.borrow();
+        prev != agents_dirty_key
+    });
+    if active_page == 2 && !streaming_fast_path && agents_changed {
+        LAST_AGENTS_KEY.with(|c| *c.borrow_mut() = agents_dirty_key);
         let (prov_opts, prov_idx) = slot_provider_dropdown_options(sel_slot_id, snap);
         ui.set_agent_provider_options(ModelRc::new(VecModel::from(prov_opts)));
         ui.set_agent_selected_provider_index(prov_idx as i32);
@@ -5677,57 +6165,61 @@ fn sync_runtime_projection(
         SlotId::from_index(ui.get_interaction_target_index())
     };
 
-    let mut conv_channels = Vec::with_capacity(SlotId::ALL.len() + 1);
-    let codex_conn = snap.slot(SlotId::Codex).connection_state;
-    conv_channels.push(ConversationChannelModel {
-        id: SharedString::from("group"),
-        index_badge: SharedString::from("ALL"),
-        title: SharedString::from(if vi { "Kênh Chung (Nhóm 8)" } else { "Group Chat (8)" }),
-        subtitle: SharedString::from(localized_connection_state(codex_conn, vi)),
-        provider_label: SharedString::from("Codex Hub"),
-        connection_tone: SharedString::from(codex_conn.tone()),
-        unread_count: 0,
-        has_draft: false,
-        is_active: is_group_chat,
-        is_agent6: false,
-        is_orchestrator: false,
-        is_read_only: false,
-    });
-    let primary_slot_count = SlotId::ALL
-        .iter()
-        .filter(|&&s| !s.is_orchestrator_slot())
-        .count();
-    let connected_slots = SlotId::ALL
-        .iter()
-        .filter(|&&s| !s.is_orchestrator_slot() && snap.slot(s).connection_state == SlotConnectionState::Connected)
-        .count();
-    ui.set_header_slot_summary_label(SharedString::from(format!(
-        "{}/{} Slot",
-        connected_slots,
-        primary_slot_count
-    )));
-    for (idx, &sid) in SlotId::ALL.iter().enumerate() {
-        let sview = snap.slot(sid);
-        // Hide redundant 07/08 Orchestrator channels unless historical messages actually exist on them
-        if sid.is_orchestrator_slot() && sview.messages.is_empty() && target_slot_id != sid {
-            continue;
-        }
+    if !streaming_fast_path {
+        let mut conv_channels = Vec::with_capacity(SlotId::ALL.len() + 1);
+        let codex_conn = snap.slot(SlotId::Codex).connection_state;
         conv_channels.push(ConversationChannelModel {
-            id: SharedString::from(sid.id_str()),
-            index_badge: SharedString::from(format!("{:02}", idx + 1)),
-            title: SharedString::from(sid.display_name()),
-            subtitle: SharedString::from(localized_connection_state(sview.connection_state, vi)),
-            provider_label: SharedString::from(sview.provider.display_name()),
-            connection_tone: SharedString::from(sview.connection_state.tone()),
+            id: SharedString::from("group"),
+            index_badge: SharedString::from("ALL"),
+            title: SharedString::from(if vi { "Kênh Chung (Nhóm 8)" } else { "Group Chat (8)" }),
+            subtitle: SharedString::from(localized_connection_state(codex_conn, vi)),
+            provider_label: SharedString::from("Codex Hub"),
+            connection_tone: SharedString::from(codex_conn.tone()),
             unread_count: 0,
             has_draft: false,
-            is_active: !is_group_chat && target_slot_id == sid,
-            is_agent6: sid == SlotId::Agent6,
-            is_orchestrator: sid.is_orchestrator_slot(),
-            is_read_only: sid.is_read_only_channel(),
+            is_active: is_group_chat,
+            is_agent6: false,
+            is_orchestrator: false,
+            is_read_only: false,
+        });
+        let primary_slot_count = SlotId::ALL
+            .iter()
+            .filter(|&&s| !s.is_orchestrator_slot())
+            .count();
+        let connected_slots = SlotId::ALL
+            .iter()
+            .filter(|&&s| !s.is_orchestrator_slot() && snap.slot(s).connection_state == SlotConnectionState::Connected)
+            .count();
+        ui.set_header_slot_summary_label(SharedString::from(format!(
+            "{}/{} Slot",
+            connected_slots,
+            primary_slot_count
+        )));
+        for (idx, &sid) in SlotId::ALL.iter().enumerate() {
+            let sview = snap.slot(sid);
+            // Hide redundant 07/08 Orchestrator channels unless historical messages actually exist on them
+            if sid.is_orchestrator_slot() && sview.messages.is_empty() && target_slot_id != sid {
+                continue;
+            }
+            conv_channels.push(ConversationChannelModel {
+                id: SharedString::from(sid.id_str()),
+                index_badge: SharedString::from(format!("{:02}", idx + 1)),
+                title: SharedString::from(sid.display_name()),
+                subtitle: SharedString::from(localized_connection_state(sview.connection_state, vi)),
+                provider_label: SharedString::from(sview.provider.display_name()),
+                connection_tone: SharedString::from(sview.connection_state.tone()),
+                unread_count: 0,
+                has_draft: false,
+                is_active: !is_group_chat && target_slot_id == sid,
+                is_agent6: sid == SlotId::Agent6,
+                is_orchestrator: sid.is_orchestrator_slot(),
+                is_read_only: sid.is_read_only_channel(),
+            });
+        }
+        CONV_CHANNELS_MODEL.with(|cell| {
+            sync_vec_model_in_place(cell, |m| ui.set_conversation_channels(m), conv_channels);
         });
     }
-    ui.set_conversation_channels(ModelRc::new(VecModel::from(conv_channels)));
     let is_orch_channel = !is_group_chat && target_slot_id.is_orchestrator_slot();
     ui.set_active_channel_is_orchestrator(is_orch_channel);
     if is_orch_channel {
@@ -6366,18 +6858,63 @@ fn sync_runtime_projection(
 
     // Real Project Registry (`X.7`) & Durable Settings (`X.14`) Projection
     let (sel_proj_idx, sel_proj) = selected_project_from_snap(snap);
-    ui.set_registered_projects(ModelRc::new(VecModel::from(project_sidebar_models(snap))));
-    ui.set_project_options(ModelRc::new(VecModel::from(project_dropdown_options(snap))));
-    ui.set_selected_project_index(sel_proj_idx as i32);
-    ui.set_selected_project_name(SharedString::from(sel_proj.name.as_str()));
-    ui.set_selected_project_path(SharedString::from(sel_proj.workspace_path.as_str()));
+    let proj_dirty_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        vi.hash(&mut h);
+        sel_proj_idx.hash(&mut h);
+        snap.registered_projects.len().hash(&mut h);
+        for p in &snap.registered_projects {
+            p.project_id.hash(&mut h);
+            p.name.hash(&mut h);
+            p.is_selected.hash(&mut h);
+            p.workspace_path.hash(&mut h);
+        }
+        h.finish()
+    };
+    if !streaming_fast_path && LAST_PROJ_KEY.with(|c| *c.borrow() != proj_dirty_key) {
+        LAST_PROJ_KEY.with(|c| *c.borrow_mut() = proj_dirty_key);
+        REG_PROJECTS_MODEL.with(|cell| {
+            sync_vec_model_in_place(cell, |m| ui.set_registered_projects(m), project_sidebar_models(snap));
+        });
+        PROJ_OPTS_MODEL.with(|cell| {
+            sync_vec_model_in_place(cell, |m| ui.set_project_options(m), project_dropdown_options(snap));
+        });
+        ui.set_selected_project_index(sel_proj_idx as i32);
+        ui.set_selected_project_name(SharedString::from(sel_proj.name.as_str()));
+        ui.set_selected_project_path(SharedString::from(sel_proj.workspace_path.as_str()));
+    }
 
     let cfg: &AppSettingsRecord = &snap.app_settings;
     ui.set_wf_layout_style(SharedString::from(cfg.workflow_layout_style.as_str()));
 
-    // Stage 4B (`AUD-06` + `AUD-13`): Zero live `std::fs` calls (read from `snap.cached_fs`!),
-    // and skip `SettingsPage` summary/warning `VecModel` rebuilds during active streaming when `active_page != 4`!
-    if !any_streaming || active_page == 4 {
+    // P0-03: Page-scoped dirty gating for `SettingsPage` (`active_page == 4`) even when NOT streaming!
+    let settings_dirty_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        non_chat_fp.hash(&mut h);
+        ui.get_selected_settings_category().hash(&mut h);
+        sel_proj.workspace_path.hash(&mut h);
+        snap.cached_fs.exported_plan_folders_count.hash(&mut h);
+        format!("{:?}", snap.cached_fs.gitignore_status).hash(&mut h);
+        if let Some(mc) = MOBILE_SYNC_CTRL.get() {
+            let mp = mc.ui_projection(vi);
+            mp.listening.hash(&mut h);
+            mp.pin_display.hash(&mut h);
+            mp.paired_count.hash(&mut h);
+            mp.pairing_uri.hash(&mut h);
+            mp.bind_error.hash(&mut h);
+        }
+        cfg.language.hash(&mut h);
+        cfg.mobile_sync_enabled.hash(&mut h);
+        cfg.mobile_ntfy_enabled.hash(&mut h);
+        cfg.notifications_enabled.hash(&mut h);
+        cfg.sound_notifications_enabled.hash(&mut h);
+        cfg.desktop_banner_enabled.hash(&mut h);
+        h.finish()
+    };
+    if active_page == 4 && !streaming_fast_path && LAST_SETTINGS_KEY.with(|c| *c.borrow() != settings_dirty_key) {
+        LAST_SETTINGS_KEY.with(|c| *c.borrow_mut() = settings_dirty_key);
         ui.set_settings_language_index(if cfg.language == "vi" { 1 } else { 0 });
         ui.set_settings_startup_index(match cfg.startup_behavior.as_str() {
             "interaction" => 1,
@@ -6558,12 +7095,14 @@ fn sync_runtime_projection(
         ui.set_settings_warning_text(SharedString::from(combined_warning));
     }
 
-    if ui.get_auxiliary_tab().as_str() == "events" {
-        ui.set_aux_rows(map_runtime_event_rows(snap));
+    if !streaming_fast_path {
+        if ui.get_auxiliary_tab().as_str() == "events" {
+            ui.set_aux_rows(map_runtime_event_rows(snap));
+        }
+        // Phase 5 / 5.5 / Batch A / Stage 1 Runtime Orchestration & Cross-Page Sync Projection
+        sync_orchestration_projection(ui, snap, &sel_proj.name, is_interaction_task_detached());
+        LAST_NON_CHAT_FP.with(|c| *c.borrow_mut() = non_chat_fp);
     }
-
-    // Phase 5 / 5.5 / Batch A / Stage 1 Runtime Orchestration & Cross-Page Sync Projection
-    sync_orchestration_projection(ui, snap, &sel_proj.name, is_interaction_task_detached());
 }
 
 #[allow(dead_code)]
@@ -6744,8 +7283,29 @@ fn compute_workflow_run_controls(
     } else {
         project_tasks.first().copied()
     };
-    let Some(task) = active_task else {
+    let Some(active_cand) = active_task else {
         return (false, false, String::new());
+    };
+    let (task, switched_to_next_step) = if matches!(active_cand.state, TaskState::Completed | TaskState::Accepted) {
+        let group = mobile_sync::dto::collect_viewed_plan_tasks(&project_tasks, active_cand, false);
+        let next_step = group.into_iter().find(|cand| {
+            cand.task_id != active_cand.task_id
+                && !matches!(
+                    cand.state,
+                    TaskState::Completed | TaskState::Accepted | TaskState::Cancelled
+                )
+                && cand.depends_on.iter().all(|dep_id| {
+                    orch.tasks.iter().find(|t| &t.task_id == dep_id).is_none_or(|dep| {
+                        matches!(dep.state, TaskState::Accepted | TaskState::Completed)
+                    })
+                })
+        });
+        match next_step {
+            Some(ns) => (ns, true),
+            None => return (false, false, String::new()),
+        }
+    } else {
+        (active_cand, false)
     };
     if matches!(task.state, TaskState::Completed | TaskState::Cancelled) {
         return (false, false, String::new());
@@ -6774,16 +7334,17 @@ fn compute_workflow_run_controls(
         .collect();
     task_ops.sort_by_key(|o| o.sequence_order);
 
-    let hg07_missing_approval = orch.last_handover_eval.as_ref().is_some_and(|ev| {
-        ev.gates.iter().any(|g| {
-            g.gate_id == "HG-07"
-                && !g.passed
-                && (g.detail.contains("Waiting for Approval")
-                    || g.detail.contains("ApprovalRequired")
-                    || g.detail.contains("No active scoped approval")
-                    || g.detail.contains("Request approval"))
-        })
-    });
+    let hg07_missing_approval = !switched_to_next_step
+        && orch.last_handover_eval.as_ref().is_some_and(|ev| {
+            ev.gates.iter().any(|g| {
+                g.gate_id == "HG-07"
+                    && !g.passed
+                    && (g.detail.contains("Waiting for Approval")
+                        || g.detail.contains("ApprovalRequired")
+                        || g.detail.contains("No active scoped approval")
+                        || g.detail.contains("Request approval"))
+            })
+        });
     let has_active_task_write_grant = snap.governance.approvals.iter().any(|ap| {
         ap.is_active_grant()
             && ap.action_kind == "write_workspace_source"
@@ -6842,6 +7403,7 @@ fn sync_orchestration_projection(
     selected_project_name: &str,
     interaction_detached: bool,
 ) {
+    let _ui_io_guard = runtime::streamlined_wf::enter_ui_projection_scope();
     let vi = is_vi(snap);
     let orch = &snap.orchestration;
     let ctrl = &orch.control;
@@ -7059,7 +7621,9 @@ fn sync_orchestration_projection(
             });
         }
     }
-    ui.set_inspector_pending_actions(ModelRc::new(VecModel::from(pending_actions)));
+    PENDING_ACTIONS_MODEL.with(|cell| {
+        sync_vec_model_in_place(cell, |m| ui.set_inspector_pending_actions(m), pending_actions);
+    });
 
     // Real Task Dropdowns for Workflows & Interaction (filtered by active Project!)
     let project_tasks: Vec<&orchestration::OrchestratedTask> = orch
@@ -7073,6 +7637,18 @@ fn sync_orchestration_projection(
         .copied()
         .filter(|t| mobile_sync::dto::is_workflow_task_still_pending(snap, &project_tasks, t, vi))
         .collect();
+
+    thread_local! {
+        static PENDING_ACTIONS_MODEL: RefCell<Option<Rc<VecModel<PendingActionModel>>>> = RefCell::new(None);
+        static WF_TASK_OPTS_MODEL: RefCell<Option<Rc<VecModel<DropdownOptionModel>>>> = RefCell::new(None);
+        static LINKED_TASK_OPTS_MODEL: RefCell<Option<Rc<VecModel<DropdownOptionModel>>>> = RefCell::new(None);
+        static WF_NODES_MODEL: RefCell<Option<Rc<VecModel<WorkflowNodeModel>>>> = RefCell::new(None);
+        static WF_EDGES_MODEL: RefCell<Option<Rc<VecModel<WorkflowEdgeModel>>>> = RefCell::new(None);
+        static TURN_HISTORY_MODEL: RefCell<Option<Rc<VecModel<StepTurnHistoryUiItem>>>> = RefCell::new(None);
+        static ATTACHMENTS_MODEL: RefCell<Option<Rc<VecModel<StepAttachmentUiItem>>>> = RefCell::new(None);
+        static ATT_IMG_CACHE: RefCell<std::collections::HashMap<(String, String), slint::Image>> =
+            RefCell::new(std::collections::HashMap::new());
+    }
 
     let mut wf_task_opts: Vec<DropdownOptionModel> = Vec::new();
     let free_chat_label = if vi {
@@ -7175,13 +7751,17 @@ fn sync_orchestration_projection(
         });
 
     if wf_task_opts.is_empty() {
-        ui.set_wf_task_options(ModelRc::new(VecModel::from(Vec::<DropdownOptionModel>::new())));
+        WF_TASK_OPTS_MODEL.with(|cell| {
+            sync_vec_model_in_place(cell, |m| ui.set_wf_task_options(m), Vec::new());
+        });
         ui.set_wf_selected_task_index(-1);
         ui.set_wf_selected_task_label(active_label);
     } else if view_all_project_steps && has_multiple_groups {
         let all_idx = wf_task_opts.len() - 1;
         let all_lbl = wf_task_opts[all_idx].label.clone();
-        ui.set_wf_task_options(ModelRc::new(VecModel::from(wf_task_opts)));
+        WF_TASK_OPTS_MODEL.with(|cell| {
+            sync_vec_model_in_place(cell, |m| ui.set_wf_task_options(m), wf_task_opts);
+        });
         ui.set_wf_selected_task_index(all_idx as i32);
         ui.set_wf_selected_task_label(all_lbl);
     } else {
@@ -7189,7 +7769,9 @@ fn sync_orchestration_projection(
             .and_then(|at| wf_task_opts.iter().position(|o| o.id.as_str() == at.task_id))
             .map(|idx| idx as i32)
             .unwrap_or(-1);
-        ui.set_wf_task_options(ModelRc::new(VecModel::from(wf_task_opts)));
+        WF_TASK_OPTS_MODEL.with(|cell| {
+            sync_vec_model_in_place(cell, |m| ui.set_wf_task_options(m), wf_task_opts);
+        });
         ui.set_wf_selected_task_index(active_opt_idx);
         ui.set_wf_selected_task_label(active_label);
     }
@@ -7273,9 +7855,16 @@ fn sync_orchestration_projection(
         .get(linked_idx)
         .map(|o| o.label.clone())
         .unwrap_or_else(|| SharedString::from(free_chat_label));
-    ui.set_interaction_linked_task_options(ModelRc::new(VecModel::from(linked_task_opts)));
+    LINKED_TASK_OPTS_MODEL.with(|cell| {
+        sync_vec_model_in_place(cell, |m| ui.set_interaction_linked_task_options(m), linked_task_opts);
+    });
     ui.set_interaction_linked_task_index(linked_idx as i32);
     ui.set_interaction_linked_task_label(linked_label);
+
+    // P0-03: Only build heavy Canvas Flowcard nodes/edges/attachments/turn history when on Workflows page (1)!
+    if page_idx != 1 {
+        return;
+    }
 
     if let Some(task) = active_task {
         let mut task_ops: Vec<&orchestration::RuntimeOperation> = orch
@@ -7286,7 +7875,7 @@ fn sync_orchestration_projection(
         task_ops.sort_by_key(|o| o.sequence_order);
 
         // Single authoritative original-step & turn-history projection shared 1:1 with iPhone (`dto.rs`)!
-        let shared_group = mobile_sync::dto::project_shared_workflow_group(
+        let shared_group = mobile_sync::dto::project_shared_workflow_group_cached(
             snap,
             if view_all_project_steps {
                 &pending_tasks
@@ -7302,22 +7891,46 @@ fn sync_orchestration_projection(
         ui.set_workflow_total_steps(shared_group.total_steps.max(1) as i32);
         ui.set_orch_has_active_task(true);
 
-        // Reflect truthful original-step status on header badge (`Đạt kiểm tra`, `Cần bạn xử lý`, `Cần kiểm tra lại`, `Đã nghiệm thu`, `Lượt đã hoàn tất`)
+        // Reflect truthful workflow-group status on header badge (`Chờ chạy Bước 3`, `Đạt kiểm tra`, `Cần bạn xử lý`, `Đã nghiệm thu`)
         let active_step_proj = shared_group
             .steps
             .iter()
             .find(|s| s.task_id == task.task_id);
-        let (hdr_state_lbl, hdr_state_tone) = match active_step_proj {
-            Some(sp) => (sp.status_label.clone(), sp.status_tone.clone()),
-            None => (
-                localized_task_state_label(task.state, vi).to_string(),
-                task.state.tone().to_string(),
-            ),
+        let group_is_running = matches!(
+            ctrl.control_state,
+            OrchestrationControlState::Running
+                | OrchestrationControlState::PauseRequested
+                | OrchestrationControlState::CancelRequested
+        ) || ctrl.active_execution_op_id.is_some();
+        let all_group_user_accepted = !shared_group.steps.is_empty()
+            && shared_group.completed_steps >= shared_group.total_steps
+            && shared_group
+                .steps
+                .iter()
+                .all(|s| s.status_kind == "user_accepted");
+        let (hdr_state_lbl, hdr_state_tone, hdr_user_accepted) = if shared_group.total_steps > 1 {
+            mobile_sync::dto::compute_workflow_group_header_status(
+                &shared_group,
+                group_is_running,
+                is_paused,
+                hdr_ctrl.is_cancelling,
+                all_group_user_accepted,
+                vi,
+            )
+        } else {
+            let (l, tn) = match active_step_proj {
+                Some(sp) => (sp.status_label.clone(), sp.status_tone.clone()),
+                None => (
+                    localized_task_state_label(task.state, vi).to_string(),
+                    task.state.tone().to_string(),
+                ),
+            };
+            (l, tn, task.user_accepted)
         };
         ui.set_orch_task_state_label(SharedString::from(hdr_state_lbl));
         ui.set_orch_task_state_tone(SharedString::from(hdr_state_tone));
         ui.set_orch_task_tech_accepted(task.technical_accepted);
-        ui.set_orch_task_user_accepted(task.user_accepted);
+        ui.set_orch_task_user_accepted(hdr_user_accepted);
         ui.set_active_workflow_title(SharedString::from(format!(
             "{}: {}",
             task.task_id, task.title
@@ -7369,6 +7982,23 @@ fn sync_orchestration_projection(
                         && step_exists(&shared_group.attention_task_id)
                     {
                         shared_group.attention_task_id.clone()
+                    } else if matches!(task.state, TaskState::Completed | TaskState::Accepted) {
+                        shared_group
+                            .steps
+                            .iter()
+                            .find(|s| s.can_start_step)
+                            .map(|s| s.task_id.clone())
+                            .unwrap_or_else(|| {
+                                if step_exists(&task.task_id) {
+                                    task.task_id.clone()
+                                } else {
+                                    shared_group
+                                        .steps
+                                        .first()
+                                        .map(|s| s.task_id.clone())
+                                        .unwrap_or_default()
+                                }
+                            })
                     } else if step_exists(&task.task_id) {
                         task.task_id.clone()
                     } else {
@@ -7682,16 +8312,30 @@ fn sync_orchestration_projection(
             ui.set_streamlined_codex_explanation(SharedString::from(
                 sp.codex_explanation_vi.as_str(),
             ));
+            ui.set_streamlined_can_start_step(sp.can_start_step);
 
             let att_items: Vec<StepAttachmentUiItem> = sp
                 .attachments
                 .iter()
                 .map(|att| {
                     let (has_prev, prev_img) = if att.media_kind == "image" {
-                        match slint::Image::load_from_path(std::path::Path::new(&att.local_path)) {
-                            Ok(img) => (true, img),
-                            Err(_) => (false, slint::Image::default()),
-                        }
+                        let cache_k = (att.local_path.clone(), att.size_label.clone());
+                        ATT_IMG_CACHE.with(|c| {
+                            let mut map = c.borrow_mut();
+                            if let Some(cached_img) = map.get(&cache_k) {
+                                return (true, cached_img.clone());
+                            }
+                            match slint::Image::load_from_path(std::path::Path::new(&att.local_path)) {
+                                Ok(img) => {
+                                    if map.len() > 64 {
+                                        map.clear();
+                                    }
+                                    map.insert(cache_k, img.clone());
+                                    (true, img)
+                                }
+                                Err(_) => (false, slint::Image::default()),
+                            }
+                        })
                     } else {
                         (false, slint::Image::default())
                     };
@@ -7706,7 +8350,9 @@ fn sync_orchestration_projection(
                     }
                 })
                 .collect();
-            ui.set_streamlined_attachments(ModelRc::new(VecModel::from(att_items)));
+            ATTACHMENTS_MODEL.with(|cell| {
+                sync_vec_model_in_place(cell, |m| ui.set_streamlined_attachments(m), att_items);
+            });
 
             let turn_hist: Vec<StepTurnHistoryUiItem> = sp
                 .turns
@@ -7725,7 +8371,9 @@ fn sync_orchestration_projection(
                     }),
                 })
                 .collect();
-            ui.set_streamlined_turn_history(ModelRc::new(VecModel::from(turn_hist)));
+            TURN_HISTORY_MODEL.with(|cell| {
+                sync_vec_model_in_place(cell, |m| ui.set_streamlined_turn_history(m), turn_hist);
+            });
 
             if let Some(ref rp) = sp.forward_replan {
                 let locked_txt = rp
@@ -7953,13 +8601,18 @@ fn sync_orchestration_projection(
             ui.set_scope_can_request_manual(false);
             ui.set_streamlined_blocker_case(SharedString::new());
             ui.set_streamlined_codex_explanation(SharedString::new());
+            ui.set_streamlined_can_start_step(false);
             ui.set_streamlined_attachments(ModelRc::new(VecModel::from(Vec::<StepAttachmentUiItem>::new())));
             ui.set_streamlined_turn_history(ModelRc::new(VecModel::from(Vec::<StepTurnHistoryUiItem>::new())));
             ui.set_streamlined_replan(StreamlinedReplanUiModel::default());
             ui.set_streamlined_commit(StreamlinedCommitUiModel::default());
         }
-        ui.set_workflow_nodes(ModelRc::new(VecModel::from(wf_nodes)));
-        ui.set_workflow_edges(ModelRc::new(VecModel::from(wf_edges)));
+        WF_NODES_MODEL.with(|cell| {
+            sync_vec_model_in_place(cell, |m| ui.set_workflow_nodes(m), wf_nodes);
+        });
+        WF_EDGES_MODEL.with(|cell| {
+            sync_vec_model_in_place(cell, |m| ui.set_workflow_edges(m), wf_edges);
+        });
 
         // Human-readable contextual action banner (replaces raw HG-01..HG-07 pills!)
         let has_unresolved_unknown_or_hold = orch.operations.iter().any(|o| {
@@ -8005,8 +8658,21 @@ fn sync_orchestration_projection(
         });
 
         // Earliest halted operation whose predecessors are all `Completed` (`Stage 3.3 §2.3`)
-        let recoverable_head_op = find_recoverable_head_operation(&task_ops);
-        if recoverable_head_op.is_some()
+        let recoverable_head_op = if matches!(task.state, TaskState::Completed | TaskState::Accepted)
+        {
+            None
+        } else {
+            find_recoverable_head_operation(&task_ops)
+        };
+        if matches!(task.state, TaskState::Completed | TaskState::Accepted) {
+            if let Some(ns) = shared_group.steps.iter().find(|s| s.can_start_step) {
+                ui.set_wf_run_button_label(SharedString::from(if vi {
+                    format!("Chạy Bước {}", ns.step_number)
+                } else {
+                    format!("Run Step {}", ns.step_number)
+                }));
+            }
+        } else if recoverable_head_op.is_some()
             && !has_unresolved_unknown_or_hold
             && !needs_reassessment
             && snap.active_operations() == 0
@@ -8436,6 +9102,7 @@ fn sync_orchestration_projection(
         ui.set_has_selected_node(false);
         ui.set_streamlined_blocker_case(SharedString::new());
         ui.set_streamlined_codex_explanation(SharedString::new());
+        ui.set_streamlined_can_start_step(false);
         ui.set_streamlined_attachments(ModelRc::new(VecModel::from(Vec::<StepAttachmentUiItem>::new())));
         ui.set_streamlined_turn_history(ModelRc::new(VecModel::from(Vec::<StepTurnHistoryUiItem>::new())));
         ui.set_streamlined_replan(StreamlinedReplanUiModel::default());
@@ -8992,23 +9659,55 @@ fn sync_window_projection(
     md_cache: &Arc<Mutex<MarkdownRenderCache>>,
     db_path_str: &str,
 ) {
+    let _ui_io_guard = runtime::streamlined_wf::enter_ui_projection_scope();
+    thread_local! {
+        static LAST_ART_KEY: RefCell<u64> = RefCell::new(0);
+        static ARTIFACTS_MODEL: RefCell<Option<Rc<VecModel<ArtifactModel>>>> = RefCell::new(None);
+        static WIN_REG_PROJ_MODEL: RefCell<Option<Rc<VecModel<ProjectModel>>>> = RefCell::new(None);
+        static WIN_PROJ_OPTS_MODEL: RefCell<Option<Rc<VecModel<DropdownOptionModel>>>> = RefCell::new(None);
+        static LAST_WIN_PROJ_KEY: RefCell<u64> = RefCell::new(0);
+    }
+
     let vi = is_vi(snap);
     ui.global::<I18n>().set_vi(vi);
     let (sel_proj_idx, proj) = selected_project_from_snap(snap);
 
     ui.set_active_page(state.page.as_index());
-    ui.set_registered_projects(ModelRc::new(VecModel::from(project_sidebar_models(snap))));
-    ui.set_project_options(ModelRc::new(VecModel::from(project_dropdown_options(snap))));
-    ui.set_selected_project_index(sel_proj_idx as i32);
-    ui.set_selected_project_name(SharedString::from(proj.name.as_str()));
-    ui.set_selected_project_path(SharedString::from(proj.workspace_path.as_str()));
+    let win_proj_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        vi.hash(&mut h);
+        sel_proj_idx.hash(&mut h);
+        snap.registered_projects.len().hash(&mut h);
+        for p in &snap.registered_projects {
+            p.project_id.hash(&mut h);
+            p.name.hash(&mut h);
+            p.is_selected.hash(&mut h);
+            p.workspace_path.hash(&mut h);
+        }
+        h.finish()
+    };
+    if LAST_WIN_PROJ_KEY.with(|c| *c.borrow() != win_proj_key) {
+        LAST_WIN_PROJ_KEY.with(|c| *c.borrow_mut() = win_proj_key);
+        WIN_REG_PROJ_MODEL.with(|cell| {
+            sync_vec_model_in_place(cell, |m| ui.set_registered_projects(m), project_sidebar_models(snap));
+        });
+        WIN_PROJ_OPTS_MODEL.with(|cell| {
+            sync_vec_model_in_place(cell, |m| ui.set_project_options(m), project_dropdown_options(snap));
+        });
+        ui.set_selected_project_index(sel_proj_idx as i32);
+        ui.set_selected_project_name(SharedString::from(proj.name.as_str()));
+        ui.set_selected_project_path(SharedString::from(proj.workspace_path.as_str()));
+    }
     ui.set_inspector_collapsed(state.inspector_collapsed);
     ui.set_auxiliary_open(state.auxiliary_open);
     ui.set_auxiliary_tab(SharedString::from(state.auxiliary_tab));
-    if state.auxiliary_tab == "events" {
-        ui.set_aux_rows(map_runtime_event_rows(snap));
-    } else {
-        ui.set_aux_rows(map_aux_rows(state.auxiliary_tab, vi));
+    if state.auxiliary_open {
+        if state.auxiliary_tab == "events" {
+            ui.set_aux_rows(map_runtime_event_rows(snap));
+        } else {
+            ui.set_aux_rows(map_aux_rows(state.auxiliary_tab, vi));
+        }
     }
 
     ui.set_interaction_is_group_chat(state.interaction_group_chat);
@@ -9016,117 +9715,146 @@ fn sync_window_projection(
     ui.set_selected_agent_index(state.selected_agent_index as i32);
     ui.set_selected_node_index(state.selected_node_index);
 
-    // Live Artifacts filter dropdowns + real work products (filtered by active Project, zero sample:// rows!)
-    let project_tasks: Vec<&orchestration::OrchestratedTask> = snap
-        .orchestration
-        .tasks
-        .iter()
-        .filter(|t| project_matches(&t.project_id, &proj.name))
-        .collect();
-    let all_tasks_lbl = if vi {
-        format!("Tất cả ({})", project_tasks.len())
-    } else {
-        format!("All ({})", project_tasks.len())
-    };
-    let mut art_task_opts = vec![DropdownOptionModel {
-        id: SharedString::from(""),
-        label: SharedString::from(all_tasks_lbl.as_str()),
-        subtitle: SharedString::from(if vi {
-            "Hiển thị sản phẩm của mọi tác vụ trong dự án này"
-        } else {
-            "Show work products across all tasks in this project"
-        }),
-        disabled: false,
-    }];
-    for t in &project_tasks {
-        art_task_opts.push(DropdownOptionModel {
-            id: SharedString::from(t.task_id.as_str()),
-            label: SharedString::from(format!("{}: {}", t.task_id, t.title)),
-            subtitle: SharedString::from(localized_task_state_label(t.state, vi)),
-            disabled: false,
-        });
-    }
-    let art_task_idx = art_task_opts
-        .iter()
-        .position(|o| o.id.as_str() == state.artifact_filter_task_id.as_str())
-        .unwrap_or(0);
-    let art_task_label = art_task_opts
-        .get(art_task_idx)
-        .map(|o| o.label.clone())
-        .unwrap_or_else(|| SharedString::from(all_tasks_lbl.as_str()));
-    ui.set_art_task_filter_options(ModelRc::new(VecModel::from(art_task_opts)));
-    ui.set_art_selected_task_filter_index(art_task_idx as i32);
-    ui.set_art_selected_task_filter_label(art_task_label);
-
-    let art_type_opts = artifact_type_filter_options(vi);
-    let art_type_idx = art_type_opts
-        .iter()
-        .position(|o| o.id.as_str() == state.artifact_filter_category)
-        .unwrap_or(0);
-    let art_type_label = art_type_opts
-        .get(art_type_idx)
-        .map(|o| o.label.clone())
-        .unwrap_or_else(|| {
-            SharedString::from(if vi {
-                "Tất cả"
+    // P0-03: Only build the 434-row Artifacts list + Markdown preview when actually viewing ArtifactsPage (3)!
+    if state.page == AppPage::Artifacts {
+        let art_dirty_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            vi.hash(&mut h);
+            proj.name.hash(&mut h);
+            snap.artifacts_registry.len().hash(&mut h);
+            snap.governance.approvals.len().hash(&mut h);
+            for ap in &snap.governance.approvals {
+                ap.status.label().hash(&mut h);
+            }
+            snap.governance.verification_refs.len().hash(&mut h);
+            snap.orchestration.tasks.len().hash(&mut h);
+            for t in &snap.orchestration.tasks {
+                t.state.label().hash(&mut h);
+            }
+            state.artifact_filter_task_id.hash(&mut h);
+            state.artifact_filter_category.hash(&mut h);
+            state.artifact_filter_validity.hash(&mut h);
+            state.artifact_search_query.hash(&mut h);
+            state.selected_artifact_index.hash(&mut h);
+            h.finish()
+        };
+        if LAST_ART_KEY.with(|c| *c.borrow() != art_dirty_key) {
+            LAST_ART_KEY.with(|c| *c.borrow_mut() = art_dirty_key);
+            let project_tasks: Vec<&orchestration::OrchestratedTask> = snap
+                .orchestration
+                .tasks
+                .iter()
+                .filter(|t| project_matches(&t.project_id, &proj.name))
+                .collect();
+            let all_tasks_lbl = if vi {
+                format!("Tất cả ({})", project_tasks.len())
             } else {
-                "All"
-            })
-        });
-    ui.set_art_type_filter_options(ModelRc::new(VecModel::from(art_type_opts)));
-    ui.set_art_selected_type_filter_index(art_type_idx as i32);
-    ui.set_art_selected_type_filter_label(art_type_label);
+                format!("All ({})", project_tasks.len())
+            };
+            let mut art_task_opts = vec![DropdownOptionModel {
+                id: SharedString::from(""),
+                label: SharedString::from(all_tasks_lbl.as_str()),
+                subtitle: SharedString::from(if vi {
+                    "Hiển thị sản phẩm của mọi tác vụ trong dự án này"
+                } else {
+                    "Show work products across all tasks in this project"
+                }),
+                disabled: false,
+            }];
+            for t in &project_tasks {
+                art_task_opts.push(DropdownOptionModel {
+                    id: SharedString::from(t.task_id.as_str()),
+                    label: SharedString::from(format!("{}: {}", t.task_id, t.title)),
+                    subtitle: SharedString::from(localized_task_state_label(t.state, vi)),
+                    disabled: false,
+                });
+            }
+            let art_task_idx = art_task_opts
+                .iter()
+                .position(|o| o.id.as_str() == state.artifact_filter_task_id.as_str())
+                .unwrap_or(0);
+            let art_task_label = art_task_opts
+                .get(art_task_idx)
+                .map(|o| o.label.clone())
+                .unwrap_or_else(|| SharedString::from(all_tasks_lbl.as_str()));
+            ui.set_art_task_filter_options(ModelRc::new(VecModel::from(art_task_opts)));
+            ui.set_art_selected_task_filter_index(art_task_idx as i32);
+            ui.set_art_selected_task_filter_label(art_task_label);
 
-    let art_validity_opts = artifact_validity_filter_options(vi);
-    let art_val_idx = art_validity_opts
-        .iter()
-        .position(|o| o.id.as_str() == state.artifact_filter_validity)
-        .unwrap_or(0);
-    let art_val_label = art_validity_opts
-        .get(art_val_idx)
-        .map(|o| o.label.clone())
-        .unwrap_or_else(|| SharedString::from(if vi { "Tất cả" } else { "All" }));
-    ui.set_art_validity_filter_options(ModelRc::new(VecModel::from(art_validity_opts)));
-    ui.set_art_selected_validity_filter_index(art_val_idx as i32);
-    ui.set_art_selected_validity_filter_label(art_val_label);
+            let art_type_opts = artifact_type_filter_options(vi);
+            let art_type_idx = art_type_opts
+                .iter()
+                .position(|o| o.id.as_str() == state.artifact_filter_category)
+                .unwrap_or(0);
+            let art_type_label = art_type_opts
+                .get(art_type_idx)
+                .map(|o| o.label.clone())
+                .unwrap_or_else(|| {
+                    SharedString::from(if vi {
+                        "Tất cả"
+                    } else {
+                        "All"
+                    })
+                });
+            ui.set_art_type_filter_options(ModelRc::new(VecModel::from(art_type_opts)));
+            ui.set_art_selected_type_filter_index(art_type_idx as i32);
+            ui.set_art_selected_type_filter_label(art_type_label);
 
-    let arts_raw = build_live_artifacts(
-        snap,
-        &proj.name,
-        &state.artifact_filter_task_id,
-        state.artifact_filter_category,
-        &state.artifact_search_query,
-    );
-    let arts: Vec<ArtifactModel> = arts_raw
-        .into_iter()
-        .filter(|a| match state.artifact_filter_validity {
-            "Valid" => a.validity_tone.as_str() == "green",
-            "Superseded" => a.validity_tone.as_str() == "amber",
-            "Invalid" => a.validity_tone.as_str() == "red",
-            "Unknown" => a.validity_tone.as_str() == "gray",
-            _ => true,
-        })
-        .collect();
-    let has_art = !arts.is_empty();
-    let art_idx = if arts.is_empty() {
-        0
-    } else {
-        state.selected_artifact_index.min(arts.len() - 1)
-    };
-    let selected_art = arts
-        .get(art_idx)
-        .cloned()
-        .unwrap_or_else(empty_artifact_model);
-    let sel_art_blocks = if has_art {
-        map_md_blocks(&crate::markdown::parse_markdown_blocks(selected_art.preview.as_str()))
-    } else {
-        ModelRc::new(VecModel::from(Vec::<MdBlockModel>::new()))
-    };
-    ui.set_artifacts(ModelRc::new(VecModel::from(arts)));
-    ui.set_has_selected_artifact(has_art);
-    ui.set_selected_artifact_index(art_idx as i32);
-    ui.set_selected_artifact(selected_art);
-    ui.set_selected_artifact_blocks(sel_art_blocks);
+            let art_validity_opts = artifact_validity_filter_options(vi);
+            let art_val_idx = art_validity_opts
+                .iter()
+                .position(|o| o.id.as_str() == state.artifact_filter_validity)
+                .unwrap_or(0);
+            let art_val_label = art_validity_opts
+                .get(art_val_idx)
+                .map(|o| o.label.clone())
+                .unwrap_or_else(|| SharedString::from(if vi { "Tất cả" } else { "All" }));
+            ui.set_art_validity_filter_options(ModelRc::new(VecModel::from(art_validity_opts)));
+            ui.set_art_selected_validity_filter_index(art_val_idx as i32);
+            ui.set_art_selected_validity_filter_label(art_val_label);
+
+            let arts_raw = build_live_artifacts(
+                snap,
+                &proj.name,
+                &state.artifact_filter_task_id,
+                state.artifact_filter_category,
+                &state.artifact_search_query,
+            );
+            let arts: Vec<ArtifactModel> = arts_raw
+                .into_iter()
+                .filter(|a| match state.artifact_filter_validity {
+                    "Valid" => a.validity_tone.as_str() == "green",
+                    "Superseded" => a.validity_tone.as_str() == "amber",
+                    "Invalid" => a.validity_tone.as_str() == "red",
+                    "Unknown" => a.validity_tone.as_str() == "gray",
+                    _ => true,
+                })
+                .collect();
+            let has_art = !arts.is_empty();
+            let art_idx = if arts.is_empty() {
+                0
+            } else {
+                state.selected_artifact_index.min(arts.len() - 1)
+            };
+            let selected_art = arts
+                .get(art_idx)
+                .cloned()
+                .unwrap_or_else(empty_artifact_model);
+            let sel_art_blocks = if has_art {
+                map_md_blocks(&crate::markdown::parse_markdown_blocks(selected_art.preview.as_str()))
+            } else {
+                ModelRc::new(VecModel::from(Vec::<MdBlockModel>::new()))
+            };
+            ARTIFACTS_MODEL.with(|cell| {
+                sync_vec_model_in_place(cell, |m| ui.set_artifacts(m), arts);
+            });
+            ui.set_has_selected_artifact(has_art);
+            ui.set_selected_artifact_index(art_idx as i32);
+            ui.set_selected_artifact(selected_art);
+            ui.set_selected_artifact_blocks(sel_art_blocks);
+        }
+    }
 
     ui.set_selected_settings_category(state.selected_settings_category as i32);
 
@@ -9147,7 +9875,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let store = StateStore::open_default().expect("Failed initializing Bridge V2 SQLite store");
     let store_for_mobile = store.clone();
+    let store_for_notif = store.clone();
     let db_path_str: Arc<String> = Arc::new(store.db_path().to_string_lossy().to_string());
+    init_notification_center_manager(store_for_notif, db_path_str.as_str());
 
     let ui_weak_runtime = ui.as_weak();
     let picker_runtime = Arc::clone(&picker_state);
@@ -9169,12 +9899,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 let _ = slint::invoke_from_event_loop(move || {
                     let (snap_opt, events) = q.drain_frame();
                     if let (Some(ui), Some(queued_snap)) = (weak.upgrade(), snap_opt) {
-                        // Always project the freshest runtime snapshot on the UI thread so an earlier
-                        // queued Windows frame can never regress a newer displayed workflow state (`M2A-F1-R1`).
+                        // Zero-copy `Arc<RuntimeSnapshot>` on UI thread (`P1-02`)!
                         let fresh_snap = q
                             .runtime_ref
                             .get()
-                            .map(|rt| rt.snapshot())
+                            .map(|rt| rt.snapshot_arc())
                             .unwrap_or(queued_snap);
                         sync_runtime_projection(&ui, &fresh_snap, &pk, &md, &dbp);
                         record_and_enqueue_notifications(
@@ -9191,7 +9920,7 @@ fn main() -> Result<(), slint::PlatformError> {
     );
     ui_sync_queue.bind_runtime(Arc::clone(&runtime));
 
-    let initial_snap = runtime.snapshot();
+    let initial_snap = runtime.snapshot_arc();
     let mobile_ctrl = mobile_sync::MobileSyncController::new(
         Arc::clone(&runtime),
         store_for_mobile,
@@ -9203,46 +9932,60 @@ fn main() -> Result<(), slint::PlatformError> {
         let pk_w = Arc::clone(&picker_state);
         let md_w = Arc::clone(&md_cache);
         let dbp_w = Arc::clone(&db_path_str);
+        let q_w = Arc::clone(&ui_sync_queue);
         mobile_ctrl.set_on_ui_refresh(Arc::new(move || {
+            if !q_w.request_coalesced_ui_sync() {
+                return;
+            }
             let weak = ui_w.clone();
             let rt_c = Arc::clone(&rt_w);
             let pk_c = Arc::clone(&pk_w);
             let md_c = Arc::clone(&md_w);
             let dbp_c = Arc::clone(&dbp_w);
+            let q_drain = Arc::clone(&q_w);
             let _ = slint::invoke_from_event_loop(move || {
+                let (_s, evs) = q_drain.drain_frame();
                 if let Some(ui) = weak.upgrade() {
-                    let snap = rt_c.snapshot();
+                    let snap = rt_c.snapshot_arc();
                     sync_runtime_projection(&ui, &snap, &pk_c, &md_c, &dbp_c);
+                    record_and_enqueue_notifications(&dbp_c, &snap.app_settings, &evs, &ui);
                 }
             });
         }));
     }
     let _ = MOBILE_SYNC_CTRL.set(Arc::clone(&mobile_ctrl));
     {
-        let ui_w = ui.as_weak();
-        let rt_w = Arc::clone(&runtime);
-        let pk_w = Arc::clone(&picker_state);
-        let md_w = Arc::clone(&md_cache);
-        let dbp_w = Arc::clone(&db_path_str);
-        let mc_w = Arc::clone(&mobile_ctrl);
-        let q_w = Arc::clone(&ui_sync_queue);
-        mobile_sync::dto::set_disk_sha_completed_listener(Arc::new(move || {
-            // Serialize MobileSync projection refresh with `push_snapshot` via `sync_order_lock`
-            // so a background disk-SHA callback can NEVER overwrite a newer workflow state (`M2A-F1-R1`).
-            let _ = q_w.refresh_mobile_projection_serialized(|| rt_w.snapshot(), Some(&mc_w));
-            let weak = ui_w.clone();
-            let rt_ui = Arc::clone(&rt_w);
-            let pk_c = Arc::clone(&pk_w);
-            let md_c = Arc::clone(&md_w);
-            let dbp_c = Arc::clone(&dbp_w);
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = weak.upgrade() {
-                    // Always read the latest runtime snapshot ON the UI thread (`M2A-F1-R1`).
-                    let fresh_snap = rt_ui.snapshot();
-                    sync_runtime_projection(&ui, &fresh_snap, &pk_c, &md_c, &dbp_c);
+        let schedule_probe_wakeup: Arc<dyn Fn() + Send + Sync> = {
+            let ui_w = ui.as_weak();
+            let rt_w = Arc::clone(&runtime);
+            let pk_w = Arc::clone(&picker_state);
+            let md_w = Arc::clone(&md_cache);
+            let dbp_w = Arc::clone(&db_path_str);
+            let mc_w = Arc::clone(&mobile_ctrl);
+            let q_w = Arc::clone(&ui_sync_queue);
+            Arc::new(move || {
+                let _ = q_w.refresh_mobile_projection_serialized(|| rt_w.snapshot_arc(), Some(&mc_w));
+                if !q_w.request_coalesced_ui_sync() {
+                    return;
                 }
-            });
-        }));
+                let weak = ui_w.clone();
+                let rt_ui = Arc::clone(&rt_w);
+                let pk_c = Arc::clone(&pk_w);
+                let md_c = Arc::clone(&md_w);
+                let dbp_c = Arc::clone(&dbp_w);
+                let q_drain = Arc::clone(&q_w);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let (_s, evs) = q_drain.drain_frame();
+                    if let Some(ui) = weak.upgrade() {
+                        let fresh_snap = rt_ui.snapshot_arc();
+                        sync_runtime_projection(&ui, &fresh_snap, &pk_c, &md_c, &dbp_c);
+                        record_and_enqueue_notifications(&dbp_c, &fresh_snap.app_settings, &evs, &ui);
+                    }
+                });
+            })
+        };
+        mobile_sync::dto::set_disk_sha_completed_listener(Arc::clone(&schedule_probe_wakeup));
+        runtime::streamlined_wf::set_background_probe_completed_listener(schedule_probe_wakeup);
     }
     ui_sync_queue.seed_from_snapshot(&initial_snap);
     sync_notification_center_ui(&ui, &initial_snap.app_settings, &db_path_str);
@@ -9286,7 +10029,7 @@ fn main() -> Result<(), slint::PlatformError> {
             rt.save_ui_layout_pref_async("last_active_page", &s.page.as_index().to_string());
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_link_feedback(SharedString::new());
-                let snap_now = rt.snapshot();
+                let snap_now = rt.snapshot_arc();
                 if s.page == AppPage::Settings {
                     set_last_settings_clamp_notice(String::new());
                     sync_settings_tunable_text_inputs(&ui, &snap_now);
@@ -9309,7 +10052,7 @@ fn main() -> Result<(), slint::PlatformError> {
             s.selected_agent_index = s.interaction_target_index;
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_expanded_editor_open(false);
-                sync_window_projection(&ui, &s, &rt.snapshot(), &pk, &md, &dbp);
+                sync_window_projection(&ui, &s, &rt.snapshot_arc(), &pk, &md, &dbp);
             }
         });
     }
@@ -9356,7 +10099,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let md = Arc::clone(&md_cache);
         let dbp = Arc::clone(&db_path_str);
         ui.on_select_project(move |idx, proj_id| {
-            let snap_before = rt.snapshot();
+            let snap_before = rt.snapshot_arc();
             let resolved_id = if !proj_id.trim().is_empty() {
                 proj_id.trim().to_string()
             } else if idx >= 0 && (idx as usize) < snap_before.registered_projects.len() {
@@ -9364,28 +10107,37 @@ fn main() -> Result<(), slint::PlatformError> {
             } else {
                 String::new()
             };
-            let switch_err = if !resolved_id.is_empty() {
-                rt.select_registered_project(&resolved_id).err()
-            } else {
-                None
-            };
-            let snap_after = rt.snapshot();
+            if resolved_id.is_empty() {
+                return;
+            }
+            let rt_bg = Arc::clone(&rt);
+            let ui_done = ui_weak.clone();
+            let pk_done = Arc::clone(&pk);
+            let md_done = Arc::clone(&md);
+            let dbp_done = Arc::clone(&dbp);
+            std::thread::spawn(move || {
+                let switch_err = rt_bg.select_registered_project(&resolved_id).err();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let snap_after = rt_bg.snapshot_arc();
+                    if let Some(ui) = ui_done.upgrade() {
+                        if switch_err.is_none() {
+                            ui.set_selected_node_index(-1);
+                            ui.set_selected_artifact_index(0);
+                        }
+                        sync_runtime_projection(&ui, &snap_after, &pk_done, &md_done, &dbp_done);
+                        if let Some(err_msg) = switch_err {
+                            ui.set_interaction_error_text(SharedString::from(err_msg.as_str()));
+                            ui.set_settings_feedback(SharedString::from(err_msg.as_str()));
+                            ui.set_wf_banner_kind(SharedString::from("error"));
+                            ui.set_wf_banner_text(SharedString::from(err_msg));
+                        }
+                    }
+                });
+            });
             let mut s = st.borrow_mut();
-            s.selected_project_index = selected_project_from_snap(&snap_after).0;
-            if switch_err.is_none() {
-                s.selected_node_index = -1;
-                s.selected_artifact_index = 0;
-                s.artifact_filter_task_id.clear();
-            }
-            if let Some(ui) = ui_weak.upgrade() {
-                sync_window_projection(&ui, &s, &snap_after, &pk, &md, &dbp);
-                if let Some(err_msg) = switch_err {
-                    ui.set_interaction_error_text(SharedString::from(err_msg.as_str()));
-                    ui.set_settings_feedback(SharedString::from(err_msg.as_str()));
-                    ui.set_wf_banner_kind(SharedString::from("error"));
-                    ui.set_wf_banner_text(SharedString::from(err_msg));
-                }
-            }
+            s.selected_node_index = -1;
+            s.selected_artifact_index = 0;
+            s.artifact_filter_task_id.clear();
         });
     }
 
@@ -9725,9 +10477,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let drafts = Rc::clone(&draft_store);
         ui.on_interaction_draft_edited(move |text| {
             let slot_id = SlotId::from_index(st.borrow().interaction_target_index as i32);
-            let snap = rt.snapshot();
-            let sid = slot_bound_session_key(snap.slot(slot_id));
-            drafts.borrow_mut().set(slot_id, sid, text.to_string());
+            let sid = rt.slot_bound_session_key_fast(slot_id);
+            drafts.borrow_mut().set(slot_id, &sid, text.to_string());
         });
     }
 
@@ -10019,7 +10770,22 @@ fn main() -> Result<(), slint::PlatformError> {
                     ui.set_wf_pan_x(0.0);
                     ui.set_wf_pan_y(py);
                 }
-                sync_window_projection(&ui, &s, &rt.snapshot(), &pk, &md, &dbp);
+                let snap_arc = rt.snapshot_arc();
+                if idx == -2 {
+                    sync_window_projection(&ui, &s, &snap_arc, &pk, &md, &dbp);
+                } else {
+                    // P0-03 fast-path Flowcard click: zero Artifacts/Agents/Settings/Notification/Git work!
+                    ui.set_selected_node_index(s.selected_node_index);
+                    ui.set_inspector_collapsed(s.inspector_collapsed);
+                    let (_, sel_proj) = selected_project_from_snap(&snap_arc);
+                    sync_orchestration_projection(
+                        &ui,
+                        &snap_arc,
+                        &sel_proj.name,
+                        is_interaction_task_detached(),
+                    );
+                    sync_v31_projection(&ui, &snap_arc);
+                }
             }
         });
     }
@@ -10040,7 +10806,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_gov_reconcile_feedback(SharedString::new());
                 ui.set_gov_reconcile_feedback_error(false);
                 ui.set_gov_reconcile_note(SharedString::new());
-                sync_window_projection(&ui, &s, &rt.snapshot(), &pk, &md, &dbp);
+                sync_window_projection(&ui, &s, &rt.snapshot_arc(), &pk, &md, &dbp);
             }
         });
     }
@@ -10392,6 +11158,55 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    {
+        let ui_weak = ui.as_weak();
+        let rt = Arc::clone(&runtime);
+        let pk = Arc::clone(&picker_state);
+        let md = Arc::clone(&md_cache);
+        let dbp = Arc::clone(&db_path_str);
+        let refresh_busy = Arc::new(AtomicBool::new(false));
+        ui.on_refresh_page_state(move || {
+            if refresh_busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_page_refreshing(true);
+            }
+            let ws = current_workspace(&rt);
+            let rt_bg = Arc::clone(&rt);
+            let ui_done = ui_weak.clone();
+            let pk_done = Arc::clone(&pk);
+            let md_done = Arc::clone(&md);
+            let dbp_done = Arc::clone(&dbp);
+            let busy_done = Arc::clone(&refresh_busy);
+            std::thread::spawn(move || {
+                rt_bg.refresh_pc_state_sync(&ws);
+                busy_done.store(false, Ordering::SeqCst);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_done.upgrade() {
+                        let snap = rt_bg.snapshot();
+                        let vi = is_vi(&snap);
+                        ui.set_page_refreshing(false);
+                        sync_runtime_projection(&ui, &snap, &pk_done, &md_done, &dbp_done);
+                        show_action_toast(
+                            &ui,
+                            "success",
+                            if vi { "Đã làm mới trang" } else { "Page Refreshed" },
+                            if vi {
+                                "Đã cập nhật trạng thái quy trình, tệp Git, bằng chứng và phiên kết nối."
+                            } else {
+                                "Updated workflow state, Git files, evidence, and session status."
+                            },
+                        );
+                    }
+                });
+            });
+        });
+    }
+
     // Layer 3 On-Demand Vietnamese Sidecar Translator Callback (`translate_or_toggle_vi`)
     {
         let rt = Arc::clone(&runtime);
@@ -10495,8 +11310,8 @@ fn main() -> Result<(), slint::PlatformError> {
                         match res {
                             Ok((task, _ops, note)) => {
                                 set_interaction_task_detached(false);
-                                if let Ok(st_db) = StateStore::open_at(std::path::PathBuf::from(dbp_done.as_str())) {
-                                    let _ = st_db.resolve_notifications_by_target(
+                                if let Some(mgr) = notif_center_manager(dbp_done.as_str()) {
+                                    mgr.resolve_by_target(
                                         "open_plan",
                                         "",
                                         plan_uid.as_str(),
@@ -10928,8 +11743,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let tid = rt.snapshot().orchestration.control.active_task_id;
             match rt.approve_or_grant_active_task_write(&tid) {
                 Ok(rec) => {
-                    if let Ok(st_db) = StateStore::open_at(std::path::PathBuf::from(dbp.as_str())) {
-                        let _ = st_db.resolve_notifications_by_target(
+                    if let Some(mgr) = notif_center_manager(dbp.as_str()) {
+                        mgr.resolve_by_target(
                             "open_permission",
                             &tid,
                             "",
@@ -11345,8 +12160,8 @@ fn main() -> Result<(), slint::PlatformError> {
                         if let Some(ui) = ui_done.upgrade() {
                             match res {
                                 Ok(t) => {
-                                    if let Ok(st_db) = StateStore::open_at(std::path::PathBuf::from(dbp_done.as_str())) {
-                                        let _ = st_db.resolve_notifications_by_target(
+                                    if let Some(mgr) = notif_center_manager(dbp_done.as_str()) {
+                                        mgr.resolve_by_target(
                                             "open_acceptance",
                                             &t.task_id,
                                             "",
@@ -11458,8 +12273,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let tid = rt.snapshot().orchestration.control.active_task_id;
             match rt.accept_task_as_user(&tid) {
                 Ok(t) => {
-                    if let Ok(st_db) = StateStore::open_at(std::path::PathBuf::from(dbp.as_str())) {
-                        let _ = st_db.resolve_notifications_by_target(
+                    if let Some(mgr) = notif_center_manager(dbp.as_str()) {
+                        mgr.resolve_by_target(
                             "open_acceptance",
                             &t.task_id,
                             "",
@@ -11504,25 +12319,36 @@ fn main() -> Result<(), slint::PlatformError> {
         let _md = Arc::clone(&md_cache);
         let _dbp = Arc::clone(&db_path_str);
         ui.on_wf_banner_vcp_commit(move || {
-            let tid = rt.snapshot().orchestration.control.active_task_id;
-            if let Some(ui) = ui_weak.upgrade() {
-                // Section 13: Real runtime check for Codex Luna – Low (zero hardcoded `true`, zero fallback!)
-                match rt.v31_prepare_luna_commit_candidate_checked(&tid, None, "pc-ui") {
-                    Ok(ent) => {
-                        sync_v31_projection(&ui, &rt.snapshot());
-                        ui.set_wf_banner_kind(SharedString::from("v31-commit-ready"));
-                        ui.set_wf_banner_text(SharedString::from(format!(
-                            "Đã tạo gói Commit {} (gpt-6-luna · low). Xem diff, chọn hunk và phê duyệt ngay ở thanh Bảo toàn mã cấp quy trình.",
-                            ent.candidate.candidate_id
-                        )));
-                    }
-                    Err(e) => {
-                        sync_v31_projection(&ui, &rt.snapshot());
-                        ui.set_wf_banner_kind(SharedString::from("error"));
-                        ui.set_wf_banner_text(SharedString::from(e));
-                    }
-                }
+            let tid = rt.snapshot_arc().orchestration.control.active_task_id.clone();
+            let rt_bg = Arc::clone(&rt);
+            let ui_done = ui_weak.clone();
+            static BUSY: AtomicBool = AtomicBool::new(false);
+            if BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                return;
             }
+            std::thread::spawn(move || {
+                let res = rt_bg.v31_prepare_luna_commit_candidate_checked(&tid, None, "pc-ui");
+                BUSY.store(false, Ordering::SeqCst);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_done.upgrade() {
+                        match res {
+                            Ok(ent) => {
+                                sync_v31_projection(&ui, &rt_bg.snapshot_arc());
+                                ui.set_wf_banner_kind(SharedString::from("v31-commit-ready"));
+                                ui.set_wf_banner_text(SharedString::from(format!(
+                                    "Đã tạo gói Commit {} (gpt-6-luna · low). Xem diff, chọn hunk và phê duyệt ngay ở thanh Bảo toàn mã cấp quy trình.",
+                                    ent.candidate.candidate_id
+                                )));
+                            }
+                            Err(e) => {
+                                sync_v31_projection(&ui, &rt_bg.snapshot_arc());
+                                ui.set_wf_banner_kind(SharedString::from("error"));
+                                ui.set_wf_banner_text(SharedString::from(e));
+                            }
+                        }
+                    }
+                });
+            });
         });
     }
 
@@ -11552,7 +12378,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_v31_ask_codex_step(move |q| {
             let snap = rt.snapshot();
-            let tid = snap.orchestration.control.active_task_id.clone();
+            let tid = ui_weak
+                .upgrade()
+                .map(|ui| resolve_inspected_or_active_task_id(&ui, &snap))
+                .unwrap_or_else(|| snap.orchestration.control.active_task_id.clone());
             let step_id = resolve_active_v31_step_id(&snap, &tid);
             let _ = rt.v31_ask_codex_flowcard(&tid, &step_id, q.as_str());
             if let Some(ui) = ui_weak.upgrade() {
@@ -11566,7 +12395,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_v31_recheck_step(move || {
             let snap = rt.snapshot();
-            let tid = snap.orchestration.control.active_task_id.clone();
+            let tid = ui_weak
+                .upgrade()
+                .map(|ui| resolve_inspected_or_active_task_id(&ui, &snap))
+                .unwrap_or_else(|| snap.orchestration.control.active_task_id.clone());
             let step_id = resolve_active_v31_step_id(&snap, &tid);
             let _ = rt.v31_recheck_flowcard(&tid, &step_id, &std::collections::BTreeMap::new(), &[]);
             if let Some(ui) = ui_weak.upgrade() {
@@ -11579,7 +12411,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_v31_analyze_rca(move || {
             let snap = rt.snapshot();
-            let tid = snap.orchestration.control.active_task_id.clone();
+            let tid = ui_weak
+                .upgrade()
+                .map(|ui| resolve_inspected_or_active_task_id(&ui, &snap))
+                .unwrap_or_else(|| snap.orchestration.control.active_task_id.clone());
             let step_id = resolve_active_v31_step_id(&snap, &tid);
             let _ = rt.v31_analyze_flowcard_rca(&tid, &step_id);
             if let Some(ui) = ui_weak.upgrade() {
@@ -11828,8 +12663,15 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
         ui.on_v31_diagnose_propose(move || {
-            let snap = rt.snapshot();
-            let tid = snap.orchestration.control.active_task_id.clone();
+            static BUSY: AtomicBool = AtomicBool::new(false);
+            if BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                return;
+            }
+            let snap = rt.snapshot_arc();
+            let tid = ui_weak
+                .upgrade()
+                .map(|ui| resolve_inspected_or_active_task_id(&ui, &snap))
+                .unwrap_or_else(|| snap.orchestration.control.active_task_id.clone());
             let step_id = snap
                 .orchestration
                 .operations
@@ -11838,21 +12680,28 @@ fn main() -> Result<(), slint::PlatformError> {
                 .last()
                 .map(|o| o.operation_id.clone())
                 .unwrap_or_else(|| "step-active".to_string());
-            let res = rt.v31_diagnose_and_propose(
-                &tid,
-                &format!("STG-{}-01", tid),
-                &step_id,
-                "",
-                None,
-                Vec::new(),
-                Vec::new(),
-            );
-            if let Some(ui) = ui_weak.upgrade() {
-                sync_v31_projection(&ui, &rt.snapshot());
-                if let Err(err) = res {
-                    ui.set_v31_flowcard_answer(SharedString::from(err));
-                }
-            }
+            let rt_bg = Arc::clone(&rt);
+            let ui_done = ui_weak.clone();
+            std::thread::spawn(move || {
+                let res = rt_bg.v31_diagnose_and_propose(
+                    &tid,
+                    &format!("STG-{}-01", tid),
+                    &step_id,
+                    "",
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                );
+                BUSY.store(false, Ordering::SeqCst);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_done.upgrade() {
+                        sync_v31_projection(&ui, &rt_bg.snapshot_arc());
+                        if let Err(err) = res {
+                            ui.set_v31_flowcard_answer(SharedString::from(err));
+                        }
+                    }
+                });
+            });
         });
     }
     {
@@ -11885,8 +12734,15 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
         ui.on_v31_run_quality_check(move |scope_str| {
-            let snap = rt.snapshot();
-            let tid = snap.orchestration.control.active_task_id.clone();
+            static BUSY: AtomicBool = AtomicBool::new(false);
+            if BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                return;
+            }
+            let snap = rt.snapshot_arc();
+            let tid = ui_weak
+                .upgrade()
+                .map(|ui| resolve_inspected_or_active_task_id(&ui, &snap))
+                .unwrap_or_else(|| snap.orchestration.control.active_task_id.clone());
             let step_id = snap
                 .orchestration
                 .operations
@@ -11896,21 +12752,28 @@ fn main() -> Result<(), slint::PlatformError> {
                 .map(|o| o.operation_id.clone())
                 .unwrap_or_default();
             let scope = orchestration::v31_hardening::QualityCheckScope::from_str_lossy(scope_str.as_str());
-            let res = rt.v31_run_quality_check(
-                &tid,
-                &format!("STG-{}-01", tid),
-                &step_id,
-                scope,
-                &tid,
-                orchestration::v31_hardening::QualityCheckCategory::ALL.to_vec(),
-                None,
-            );
-            if let Some(ui) = ui_weak.upgrade() {
-                sync_v31_projection(&ui, &rt.snapshot());
-                if let Err(err) = res {
-                    ui.set_v31_flowcard_answer(SharedString::from(err));
-                }
-            }
+            let rt_bg = Arc::clone(&rt);
+            let ui_done = ui_weak.clone();
+            std::thread::spawn(move || {
+                let res = rt_bg.v31_run_quality_check(
+                    &tid,
+                    &format!("STG-{}-01", tid),
+                    &step_id,
+                    scope,
+                    &tid,
+                    orchestration::v31_hardening::QualityCheckCategory::ALL.to_vec(),
+                    None,
+                );
+                BUSY.store(false, Ordering::SeqCst);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_done.upgrade() {
+                        sync_v31_projection(&ui, &rt_bg.snapshot_arc());
+                        if let Err(err) = res {
+                            ui.set_v31_flowcard_answer(SharedString::from(err));
+                        }
+                    }
+                });
+            });
         });
     }
     {
@@ -11961,14 +12824,25 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
         ui.on_v31_prepare_commit(move || {
-            let tid = rt.snapshot().orchestration.control.active_task_id;
-            let res = rt.v31_prepare_luna_commit_candidate_checked(&tid, None, "pc-ui");
-            if let Some(ui) = ui_weak.upgrade() {
-                sync_v31_projection(&ui, &rt.snapshot());
-                if let Err(err) = res {
-                    ui.set_v31_flowcard_answer(SharedString::from(err));
-                }
+            static BUSY: AtomicBool = AtomicBool::new(false);
+            if BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                return;
             }
+            let tid = rt.snapshot_arc().orchestration.control.active_task_id.clone();
+            let rt_bg = Arc::clone(&rt);
+            let ui_done = ui_weak.clone();
+            std::thread::spawn(move || {
+                let res = rt_bg.v31_prepare_luna_commit_candidate_checked(&tid, None, "pc-ui");
+                BUSY.store(false, Ordering::SeqCst);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_done.upgrade() {
+                        sync_v31_projection(&ui, &rt_bg.snapshot_arc());
+                        if let Err(err) = res {
+                            ui.set_v31_flowcard_answer(SharedString::from(err));
+                        }
+                    }
+                });
+            });
         });
     }
     {
@@ -12002,56 +12876,88 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
         ui.on_v31_approve_commit(move || {
-            let snap = rt.snapshot();
+            let snap = rt.snapshot_arc();
             let tid = snap.orchestration.control.active_task_id.clone();
-            if let Some(ent) = snap.v31.commit_candidates.get(&tid) {
-                let _ = rt.v31_approve_luna_commit_candidate(
-                    &ent.candidate.candidate_id,
-                    &ent.candidate.candidate_digest,
-                    "pc-ui",
-                );
-            }
-            if let Some(ui) = ui_weak.upgrade() {
-                sync_v31_projection(&ui, &rt.snapshot());
-            }
+            let Some((cid, dig)) = snap
+                .v31
+                .commit_candidates
+                .get(&tid)
+                .map(|ent| (ent.candidate.candidate_id.clone(), ent.candidate.candidate_digest.clone()))
+            else {
+                return;
+            };
+            let rt_bg = Arc::clone(&rt);
+            let ui_done = ui_weak.clone();
+            std::thread::spawn(move || {
+                let _ = rt_bg.v31_approve_luna_commit_candidate(&cid, &dig, "pc-ui");
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_done.upgrade() {
+                        sync_v31_projection(&ui, &rt_bg.snapshot_arc());
+                    }
+                });
+            });
         });
     }
     {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
         ui.on_v31_execute_commit(move || {
-            let snap = rt.snapshot();
+            static BUSY: AtomicBool = AtomicBool::new(false);
+            if BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                return;
+            }
+            let snap = rt.snapshot_arc();
             let tid = snap.orchestration.control.active_task_id.clone();
-            if let Some(ent) = snap.v31.commit_candidates.get(&tid) {
+            let Some(cid) = snap
+                .v31
+                .commit_candidates
+                .get(&tid)
+                .map(|ent| ent.candidate.candidate_id.clone())
+            else {
+                BUSY.store(false, Ordering::SeqCst);
+                return;
+            };
+            let rt_bg = Arc::clone(&rt);
+            let ui_done = ui_weak.clone();
+            std::thread::spawn(move || {
                 let req_id = format!("pc-commit-{}", uuid::Uuid::new_v4().simple());
-                let res = rt.v31_execute_luna_commit_checked(
-                    &ent.candidate.candidate_id,
-                    &req_id,
-                    "pc-ui",
-                );
-                if let Err(err) = res {
-                    if let Some(ui) = ui_weak.upgrade() {
-                        ui.set_v31_flowcard_answer(SharedString::from(err));
+                let res = rt_bg.v31_execute_luna_commit_checked(&cid, &req_id, "pc-ui");
+                BUSY.store(false, Ordering::SeqCst);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_done.upgrade() {
+                        if let Err(err) = res {
+                            ui.set_v31_flowcard_answer(SharedString::from(err));
+                        }
+                        sync_v31_projection(&ui, &rt_bg.snapshot_arc());
                     }
-                }
-            }
-            if let Some(ui) = ui_weak.upgrade() {
-                sync_v31_projection(&ui, &rt.snapshot());
-            }
+                });
+            });
         });
     }
     {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
         ui.on_v31_reconcile_commit(move || {
-            let snap = rt.snapshot();
+            let snap = rt.snapshot_arc();
             let tid = snap.orchestration.control.active_task_id.clone();
-            if let Some(ent) = snap.v31.commit_candidates.get(&tid) {
-                let _ = rt.v31_reconcile_luna_commit(&ent.candidate.candidate_id, "");
-            }
-            if let Some(ui) = ui_weak.upgrade() {
-                sync_v31_projection(&ui, &rt.snapshot());
-            }
+            let Some(cid) = snap
+                .v31
+                .commit_candidates
+                .get(&tid)
+                .map(|ent| ent.candidate.candidate_id.clone())
+            else {
+                return;
+            };
+            let rt_bg = Arc::clone(&rt);
+            let ui_done = ui_weak.clone();
+            std::thread::spawn(move || {
+                let _ = rt_bg.v31_reconcile_luna_commit(&cid, "");
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_done.upgrade() {
+                        sync_v31_projection(&ui, &rt_bg.snapshot_arc());
+                    }
+                });
+            });
         });
     }
 
@@ -12069,24 +12975,85 @@ fn main() -> Result<(), slint::PlatformError> {
         {
             let rt = Arc::clone(&runtime);
             let ui_weak = ui.as_weak();
+            ui.on_streamlined_start_step(move || {
+                static BUSY: AtomicBool = AtomicBool::new(false);
+                if BUSY
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return;
+                }
+                let Some(ui) = ui_weak.upgrade() else {
+                    BUSY.store(false, Ordering::SeqCst);
+                    return;
+                };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                let rt_bg = Arc::clone(&rt);
+                let ui_done = ui_weak.clone();
+                std::thread::spawn(move || {
+                    let res = rt_bg.streamlined_start_step(&tid, true);
+                    BUSY.store(false, Ordering::SeqCst);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_done.upgrade() {
+                            match res {
+                                Ok(msg) => {
+                                    show_action_toast(&ui, "success", "Đã bắt đầu bước", &msg)
+                                }
+                                Err(err) => {
+                                    show_action_toast(&ui, "error", "Chưa thể bắt đầu bước", &err)
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        }
+
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
             ui.on_streamlined_explain_permission(move || {
                 let Some(ui) = ui_weak.upgrade() else { return; };
                 let tid = resolve_selected_step_tid(&rt, &ui);
-                if let Err(err) = rt.streamlined_explain_permission(&tid) {
-                    show_action_toast(&ui, "error", "Không thể giải thích", &err);
-                }
+                let rt_bg = Arc::clone(&rt);
+                let ui_done = ui_weak.clone();
+                std::thread::spawn(move || {
+                    let res = rt_bg.streamlined_explain_permission(&tid);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let (Some(ui), Err(err)) = (ui_done.upgrade(), res) {
+                            show_action_toast(&ui, "error", "Không thể giải thích", &err);
+                        }
+                    });
+                });
             });
         }
         {
             let rt = Arc::clone(&runtime);
             let ui_weak = ui.as_weak();
             ui.on_streamlined_approve_and_continue(move || {
-                let Some(ui) = ui_weak.upgrade() else { return; };
-                let tid = resolve_selected_step_tid(&rt, &ui);
-                match rt.streamlined_approve_and_continue(&tid, true) {
-                    Ok(msg) => show_action_toast(&ui, "success", "Đã cấp quyền & chạy tiếp", &msg),
-                    Err(err) => show_action_toast(&ui, "error", "Chưa thể chạy tiếp", &err),
+                static BUSY: AtomicBool = AtomicBool::new(false);
+                if BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                    return;
                 }
+                let Some(ui) = ui_weak.upgrade() else {
+                    BUSY.store(false, Ordering::SeqCst);
+                    return;
+                };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                let rt_bg = Arc::clone(&rt);
+                let ui_done = ui_weak.clone();
+                std::thread::spawn(move || {
+                    let res = rt_bg.streamlined_approve_and_continue(&tid, true);
+                    BUSY.store(false, Ordering::SeqCst);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_done.upgrade() {
+                            match res {
+                                Ok(msg) => show_action_toast(&ui, "success", "Đã cấp quyền & chạy tiếp", &msg),
+                                Err(err) => show_action_toast(&ui, "error", "Chưa thể chạy tiếp", &err),
+                            }
+                        }
+                    });
+                });
             });
         }
         {
@@ -12095,46 +13062,106 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.on_streamlined_pause_step(move || {
                 let Some(ui) = ui_weak.upgrade() else { return; };
                 let tid = resolve_selected_step_tid(&rt, &ui);
-                match rt.streamlined_pause_step(&tid) {
-                    Ok(msg) => show_action_toast(&ui, "info", "Đã tạm dừng", &msg),
-                    Err(err) => show_action_toast(&ui, "error", "Lỗi tạm dừng", &err),
-                }
+                let rt_bg = Arc::clone(&rt);
+                let ui_done = ui_weak.clone();
+                std::thread::spawn(move || {
+                    let res = rt_bg.streamlined_pause_step(&tid);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_done.upgrade() {
+                            match res {
+                                Ok(msg) => show_action_toast(&ui, "info", "Đã tạm dừng", &msg),
+                                Err(err) => show_action_toast(&ui, "error", "Lỗi tạm dừng", &err),
+                            }
+                        }
+                    });
+                });
             });
         }
         {
             let rt = Arc::clone(&runtime);
             let ui_weak = ui.as_weak();
             ui.on_streamlined_change_approach(move || {
-                let Some(ui) = ui_weak.upgrade() else { return; };
-                let tid = resolve_selected_step_tid(&rt, &ui);
-                match rt.streamlined_change_approach_and_retry(&tid, true) {
-                    Ok(msg) => show_action_toast(&ui, "info", "Đã đổi hướng sửa & chạy lại", &msg),
-                    Err(err) => show_action_toast(&ui, "error", "Chưa thể chạy lại", &err),
+                static BUSY: AtomicBool = AtomicBool::new(false);
+                if BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                    return;
                 }
+                let Some(ui) = ui_weak.upgrade() else {
+                    BUSY.store(false, Ordering::SeqCst);
+                    return;
+                };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                let rt_bg = Arc::clone(&rt);
+                let ui_done = ui_weak.clone();
+                std::thread::spawn(move || {
+                    let res = rt_bg.streamlined_change_approach_and_retry(&tid, true);
+                    BUSY.store(false, Ordering::SeqCst);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_done.upgrade() {
+                            match res {
+                                Ok(msg) => show_action_toast(&ui, "info", "Đã đổi hướng sửa & chạy lại", &msg),
+                                Err(err) => show_action_toast(&ui, "error", "Chưa thể chạy lại", &err),
+                            }
+                        }
+                    });
+                });
             });
         }
         {
             let rt = Arc::clone(&runtime);
             let ui_weak = ui.as_weak();
             ui.on_streamlined_force_pass(move || {
-                let Some(ui) = ui_weak.upgrade() else { return; };
-                let tid = resolve_selected_step_tid(&rt, &ui);
-                match rt.streamlined_force_pass_and_advance(&tid, true) {
-                    Ok(msg) => show_action_toast(&ui, "success", "Đã chốt đạt bước", &msg),
-                    Err(err) => show_action_toast(&ui, "error", "Chưa thể chốt đạt", &err),
+                static BUSY: AtomicBool = AtomicBool::new(false);
+                if BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                    return;
                 }
+                let Some(ui) = ui_weak.upgrade() else {
+                    BUSY.store(false, Ordering::SeqCst);
+                    return;
+                };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                let rt_bg = Arc::clone(&rt);
+                let ui_done = ui_weak.clone();
+                std::thread::spawn(move || {
+                    let res = rt_bg.streamlined_force_pass_and_advance(&tid, true);
+                    BUSY.store(false, Ordering::SeqCst);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_done.upgrade() {
+                            match res {
+                                Ok(msg) => show_action_toast(&ui, "success", "Đã chốt đạt bước", &msg),
+                                Err(err) => show_action_toast(&ui, "error", "Chưa thể chốt đạt", &err),
+                            }
+                        }
+                    });
+                });
             });
         }
         {
             let rt = Arc::clone(&runtime);
             let ui_weak = ui.as_weak();
             ui.on_streamlined_reconnect_continue(move || {
-                let Some(ui) = ui_weak.upgrade() else { return; };
-                let tid = resolve_selected_step_tid(&rt, &ui);
-                match rt.streamlined_reconnect_and_continue(&tid, true) {
-                    Ok(msg) => show_action_toast(&ui, "success", "Đã kết nối lại & chạy tiếp", &msg),
-                    Err(err) => show_action_toast(&ui, "error", "Chưa kết nối được", &err),
+                static BUSY: AtomicBool = AtomicBool::new(false);
+                if BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                    return;
                 }
+                let Some(ui) = ui_weak.upgrade() else {
+                    BUSY.store(false, Ordering::SeqCst);
+                    return;
+                };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                let rt_bg = Arc::clone(&rt);
+                let ui_done = ui_weak.clone();
+                std::thread::spawn(move || {
+                    let res = rt_bg.streamlined_reconnect_and_continue(&tid, true);
+                    BUSY.store(false, Ordering::SeqCst);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_done.upgrade() {
+                            match res {
+                                Ok(msg) => show_action_toast(&ui, "success", "Đã kết nối lại & chạy tiếp", &msg),
+                                Err(err) => show_action_toast(&ui, "error", "Chưa kết nối được", &err),
+                            }
+                        }
+                    });
+                });
             });
         }
         {
@@ -12143,21 +13170,45 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.on_streamlined_propose_replan(move || {
                 let Some(ui) = ui_weak.upgrade() else { return; };
                 let tid = resolve_selected_step_tid(&rt, &ui);
-                if let Err(err) = rt.streamlined_propose_forward_replan(&tid) {
-                    show_action_toast(&ui, "error", "Không thể tạo lộ trình mới", &err);
-                }
+                let rt_bg = Arc::clone(&rt);
+                let ui_done = ui_weak.clone();
+                std::thread::spawn(move || {
+                    let res = rt_bg.streamlined_propose_forward_replan(&tid);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let (Some(ui), Err(err)) = (ui_done.upgrade(), res) {
+                            show_action_toast(&ui, "error", "Không thể tạo lộ trình mới", &err);
+                        }
+                    });
+                });
             });
         }
         {
             let rt = Arc::clone(&runtime);
             let ui_weak = ui.as_weak();
             ui.on_streamlined_apply_replan(move || {
-                let Some(ui) = ui_weak.upgrade() else { return; };
-                let tid = resolve_selected_step_tid(&rt, &ui);
-                match rt.streamlined_apply_forward_replan(&tid, None, true) {
-                    Ok(msg) => show_action_toast(&ui, "success", "Đã áp dụng lộ trình mới", &msg),
-                    Err(err) => show_action_toast(&ui, "error", "Lỗi áp dụng lộ trình", &err),
+                static BUSY: AtomicBool = AtomicBool::new(false);
+                if BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                    return;
                 }
+                let Some(ui) = ui_weak.upgrade() else {
+                    BUSY.store(false, Ordering::SeqCst);
+                    return;
+                };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                let rt_bg = Arc::clone(&rt);
+                let ui_done = ui_weak.clone();
+                std::thread::spawn(move || {
+                    let res = rt_bg.streamlined_apply_forward_replan(&tid, None, true);
+                    BUSY.store(false, Ordering::SeqCst);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_done.upgrade() {
+                            match res {
+                                Ok(msg) => show_action_toast(&ui, "success", "Đã áp dụng lộ trình mới", &msg),
+                                Err(err) => show_action_toast(&ui, "error", "Lỗi áp dụng lộ trình", &err),
+                            }
+                        }
+                    });
+                });
             });
         }
         {
@@ -12173,32 +13224,77 @@ fn main() -> Result<(), slint::PlatformError> {
             let rt = Arc::clone(&runtime);
             let ui_weak = ui.as_weak();
             ui.on_streamlined_luna_commit(move || {
-                let Some(ui) = ui_weak.upgrade() else { return; };
-                let tid = resolve_selected_step_tid(&rt, &ui);
-                match rt.streamlined_execute_designated_commit(&tid, None) {
-                    Ok(sha) => {
-                        let short: String = sha.chars().take(8).collect();
-                        show_action_toast(
-                            &ui,
-                            "success",
-                            "Luna đã lưu code cục bộ",
-                            &format!("Mã commit: {} (chỉ commit đúng tệp chỉ định, không push)", short),
-                        );
-                    }
-                    Err(err) => show_action_toast(&ui, "error", "Commit thất bại (xem chi tiết trên thẻ)", &err),
+                static BUSY: AtomicBool = AtomicBool::new(false);
+                if BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                    return;
                 }
+                let Some(ui) = ui_weak.upgrade() else {
+                    BUSY.store(false, Ordering::SeqCst);
+                    return;
+                };
+                let commit_tid = ui.get_streamlined_commit().task_id.to_string();
+                let tid = if !commit_tid.trim().is_empty() {
+                    commit_tid.trim().to_string()
+                } else {
+                    resolve_selected_step_tid(&rt, &ui)
+                };
+                show_action_toast(&ui, "info", "Luna đang lưu code...", "Đang kiểm tra tệp chỉ định và thực hiện commit cục bộ.");
+                let rt_bg = Arc::clone(&rt);
+                let ui_done = ui_weak.clone();
+                std::thread::spawn(move || {
+                    let res = rt_bg.streamlined_execute_designated_commit(&tid, None);
+                    BUSY.store(false, Ordering::SeqCst);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_done.upgrade() {
+                            match res {
+                                Ok(sha) => {
+                                    let short: String = sha.chars().take(8).collect();
+                                    show_action_toast(
+                                        &ui,
+                                        "success",
+                                        "Luna đã lưu code cục bộ",
+                                        &format!("Mã commit: {} (chỉ commit đúng tệp chỉ định, không push)", short),
+                                    );
+                                }
+                                Err(err) => show_action_toast(&ui, "error", "Commit thất bại (xem chi tiết trên thẻ)", &err),
+                            }
+                        }
+                    });
+                });
             });
         }
         {
             let rt = Arc::clone(&runtime);
             let ui_weak = ui.as_weak();
             ui.on_streamlined_apply_gitignore(move || {
-                let Some(ui) = ui_weak.upgrade() else { return; };
-                let tid = resolve_selected_step_tid(&rt, &ui);
-                match rt.streamlined_apply_gitignore_suggestions(&tid) {
-                    Ok(msg) => show_action_toast(&ui, "success", "Đã cập nhật .gitignore", &msg),
-                    Err(err) => show_action_toast(&ui, "error", "Lỗi cập nhật .gitignore", &err),
+                static BUSY: AtomicBool = AtomicBool::new(false);
+                if BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                    return;
                 }
+                let Some(ui) = ui_weak.upgrade() else {
+                    BUSY.store(false, Ordering::SeqCst);
+                    return;
+                };
+                let commit_tid = ui.get_streamlined_commit().task_id.to_string();
+                let tid = if !commit_tid.trim().is_empty() {
+                    commit_tid.trim().to_string()
+                } else {
+                    resolve_selected_step_tid(&rt, &ui)
+                };
+                let rt_bg = Arc::clone(&rt);
+                let ui_done = ui_weak.clone();
+                std::thread::spawn(move || {
+                    let res = rt_bg.streamlined_apply_gitignore_suggestions(&tid);
+                    BUSY.store(false, Ordering::SeqCst);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_done.upgrade() {
+                            match res {
+                                Ok(msg) => show_action_toast(&ui, "success", "Đã cập nhật .gitignore", &msg),
+                                Err(err) => show_action_toast(&ui, "error", "Lỗi cập nhật .gitignore", &err),
+                            }
+                        }
+                    });
+                });
             });
         }
         {
@@ -12206,29 +13302,41 @@ fn main() -> Result<(), slint::PlatformError> {
             let ui_weak = ui.as_weak();
             ui.on_streamlined_dismiss_commit(move || {
                 let Some(ui) = ui_weak.upgrade() else { return; };
-                let tid = resolve_selected_step_tid(&rt, &ui);
+                let commit_tid = ui.get_streamlined_commit().task_id.to_string();
+                let tid = if !commit_tid.trim().is_empty() {
+                    commit_tid.trim().to_string()
+                } else {
+                    resolve_selected_step_tid(&rt, &ui)
+                };
                 rt.streamlined_dismiss_commit_suggestion(&tid);
             });
         }
         {
             ui.on_streamlined_open_attachment(move |local_path, reveal_folder| {
-                let p_str = local_path.to_string().replace('/', "\\");
-                if p_str.trim().is_empty() {
+                let raw = local_path.to_string();
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
                     return;
                 }
+                let p = std::path::PathBuf::from(trimmed);
+                let Ok(canon) = std::fs::canonicalize(&p) else {
+                    return;
+                };
+                if !canon.is_file() {
+                    return;
+                }
+                let clean = canon
+                    .to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .replace('/', "\\");
                 if reveal_folder {
                     let _ = std::process::Command::new("explorer.exe")
-                        .arg(format!("/select,{}", p_str))
+                        .arg(format!("/select,{}", clean))
                         .spawn();
                 } else {
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        let _ = std::process::Command::new("cmd")
-                            .args(["/C", "start", "", &p_str])
-                            .creation_flags(0x0800_0000)
-                            .spawn();
-                    }
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(clean)
+                        .spawn();
                 }
             });
         }
@@ -12248,7 +13356,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 s.inspector_collapsed = false;
             }
             if let Some(ui) = ui_weak.upgrade() {
-                sync_window_projection(&ui, &s, &rt.snapshot(), &pk, &md, &dbp);
+                sync_window_projection(&ui, &s, &rt.snapshot_arc(), &pk, &md, &dbp);
             }
         });
     }
@@ -12265,7 +13373,7 @@ fn main() -> Result<(), slint::PlatformError> {
             s.artifact_filter_task_id = task_id.to_string();
             s.selected_artifact_index = 0;
             if let Some(ui) = ui_weak.upgrade() {
-                sync_window_projection(&ui, &s, &rt.snapshot(), &pk, &md, &dbp);
+                sync_window_projection(&ui, &s, &rt.snapshot_arc(), &pk, &md, &dbp);
             }
         });
     }
@@ -12288,7 +13396,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             s.selected_artifact_index = 0;
             if let Some(ui) = ui_weak.upgrade() {
-                sync_window_projection(&ui, &s, &rt.snapshot(), &pk, &md, &dbp);
+                sync_window_projection(&ui, &s, &rt.snapshot_arc(), &pk, &md, &dbp);
             }
         });
     }
@@ -12305,7 +13413,7 @@ fn main() -> Result<(), slint::PlatformError> {
             s.artifact_search_query = query.to_string();
             s.selected_artifact_index = 0;
             if let Some(ui) = ui_weak.upgrade() {
-                sync_window_projection(&ui, &s, &rt.snapshot(), &pk, &md, &dbp);
+                sync_window_projection(&ui, &s, &rt.snapshot_arc(), &pk, &md, &dbp);
             }
         });
     }
@@ -13838,8 +14946,8 @@ fn main() -> Result<(), slint::PlatformError> {
                         sync_runtime_projection(&ui, &snap, &pk_done, &md_done, &dbp_done);
                         match res {
                             Ok(decision_res) => {
-                                if let Ok(st_db) = StateStore::open_at(std::path::PathBuf::from(dbp_done.as_str())) {
-                                    let _ = st_db.resolve_notifications_by_target(
+                                if let Some(mgr) = notif_center_manager(dbp_done.as_str()) {
+                                    mgr.resolve_by_target(
                                         "open_scope_expansion",
                                         &decision_res.task_id,
                                         "",
@@ -14170,11 +15278,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&runtime);
         let dbp = Arc::clone(&db_path_str);
         ui.on_notif_mark_all_read(move || {
-            if let Ok(st_db) = StateStore::open_at(std::path::PathBuf::from(dbp.as_str())) {
-                let _ = st_db.mark_all_notifications_read();
+            if let Some(mgr) = notif_center_manager(dbp.as_str()) {
+                mgr.mark_all_read();
             }
             if let Some(ui) = ui_weak.upgrade() {
-                let snap = rt.snapshot();
+                let snap = rt.snapshot_arc();
                 sync_notification_center_ui(&ui, &snap.app_settings, &dbp);
                 show_action_toast(
                     &ui,
@@ -14191,14 +15299,14 @@ fn main() -> Result<(), slint::PlatformError> {
         let dbp = Arc::clone(&db_path_str);
         ui.on_notif_open_detail(move |nid| {
             let id_str = nid.to_string();
-            if let Ok(st_db) = StateStore::open_at(std::path::PathBuf::from(dbp.as_str())) {
-                let _ = st_db.mark_notification_read(&id_str);
+            if let Some(mgr) = notif_center_manager(dbp.as_str()) {
+                mgr.mark_read(&id_str);
             }
             if let Ok(mut g) = notif_drawer_state().lock() {
                 g.selected_id = id_str;
             }
             if let Some(ui) = ui_weak.upgrade() {
-                sync_notification_center_ui(&ui, &rt.snapshot().app_settings, &dbp);
+                sync_notification_center_ui(&ui, &rt.snapshot_arc().app_settings, &dbp);
             }
         });
     }
@@ -14211,7 +15319,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 g.selected_id.clear();
             }
             if let Some(ui) = ui_weak.upgrade() {
-                sync_notification_center_ui(&ui, &rt.snapshot().app_settings, &dbp);
+                sync_notification_center_ui(&ui, &rt.snapshot_arc().app_settings, &dbp);
             }
         });
     }
@@ -14224,25 +15332,20 @@ fn main() -> Result<(), slint::PlatformError> {
         let dbp = Arc::clone(&db_path_str);
         ui.on_notif_execute_cta(move |nid| {
             let id_str = nid.to_string();
-            let rec_opt = StateStore::open_at(std::path::PathBuf::from(dbp.as_str()))
-                .ok()
-                .and_then(|st_db| {
-                    let _ = st_db.mark_notification_read(&id_str);
-                    st_db
-                        .load_notifications(120)
-                        .ok()
-                        .and_then(|rows| rows.into_iter().find(|r| r.id == id_str))
-                });
+            let rec_opt = notif_center_manager(dbp.as_str()).and_then(|mgr| {
+                mgr.mark_read(&id_str);
+                mgr.find_by_id(&id_str)
+            });
             if let Ok(mut q) = business_banner_queue().lock() {
                 q.retain(|item| item.id != id_str);
             }
             let Some(rec) = rec_opt else {
                 if let Some(ui) = ui_weak.upgrade() {
-                    sync_notification_center_ui(&ui, &rt.snapshot().app_settings, &dbp);
+                    sync_notification_center_ui(&ui, &rt.snapshot_arc().app_settings, &dbp);
                 }
                 return;
             };
-            let snap = rt.snapshot();
+            let snap = rt.snapshot_arc();
             let vi = is_vi(&snap);
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_notif_drawer_open(false);
@@ -14271,10 +15374,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     s.page = AppPage::Workflows;
                     s.selected_node_index = -1;
                     s.inspector_collapsed = false;
-                    let fresh = rt.snapshot();
+                    let fresh = rt.snapshot_arc();
                     sync_window_projection(&ui, &s, &fresh, &pk, &md, &dbp);
                 }
-                sync_notification_center_ui(&ui, &rt.snapshot().app_settings, &dbp);
+                sync_notification_center_ui(&ui, &rt.snapshot_arc().app_settings, &dbp);
             }
         });
     }
@@ -14290,11 +15393,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 .lock()
                 .ok()
                 .and_then(|mut q| q.pop_front());
-            let snap = rt.snapshot();
+            let snap = rt.snapshot_arc();
             let vi = is_vi(&snap);
             if let Some(rec) = popped {
-                if let Ok(st_db) = StateStore::open_at(std::path::PathBuf::from(dbp.as_str())) {
-                    let _ = st_db.mark_notification_read(&rec.id);
+                if let Some(mgr) = notif_center_manager(dbp.as_str()) {
+                    mgr.mark_read(&rec.id);
                 }
                 if let Some(ui) = ui_weak.upgrade() {
                     if rec.cta_kind == "open_plan" && !rec.plan_uid.is_empty() {
@@ -22419,7 +23522,7 @@ VERDICT: PASS",
         assert_eq!(snap_completed_live.app_settings.language, "vi");
 
         // 3. Background disk-SHA refresh runs first -> emits `Completed` ("vi").
-        let sha_synced = queue.refresh_mobile_projection_serialized(|| rt.snapshot(), None);
+        let sha_synced = queue.refresh_mobile_projection_serialized(|| rt.snapshot_arc(), None);
         assert_eq!(sha_synced.app_settings.language, "vi");
 
         // 4. NOW the late pre-cloned `snap_running_held` ("en" / Running) finally enters `push_snapshot`!
@@ -23395,5 +24498,660 @@ VERDICT: PASS",
         rt.shutdown_all();
         let _ = std::fs::remove_dir_all(&tmp_ws);
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_real_dataset_benchmark() {
+        use std::time::Instant;
+
+        fn pct(sorted: &[f64], p: f64) -> f64 {
+            if sorted.is_empty() {
+                return 0.0;
+            }
+            let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+            sorted[idx.min(sorted.len() - 1)]
+        }
+
+        fn stats(label: &str, mut samples: Vec<f64>) -> (String, f64, f64, f64) {
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let p50 = pct(&samples, 0.50);
+            let p95 = pct(&samples, 0.95);
+            let max = *samples.last().unwrap_or(&0.0);
+            println!(
+                "{:<38} n={:<3} p50={:>8.3} ms  p95={:>8.3} ms  max={:>8.3} ms",
+                label,
+                samples.len(),
+                p50,
+                p95,
+                max
+            );
+            (label.to_string(), p50, p95, max)
+        }
+
+        // Safely clone the live SQLite DB (read-only source -> disposable temp copy!)
+        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let live_db = std::path::PathBuf::from(&local_app)
+            .join("BridgeV2")
+            .join("state")
+            .join("bridge-v2.sqlite");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "bridge_v2_perf_clone_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp perf dir");
+        let db_path = tmp_dir.join("bridge-v2.sqlite");
+        if live_db.is_file() {
+            std::fs::copy(&live_db, &db_path).expect("copy live sqlite");
+            for suf in ["-wal", "-shm"] {
+                let s_src = std::path::PathBuf::from(format!("{}{}", live_db.display(), suf));
+                if s_src.is_file() {
+                    let s_dst = std::path::PathBuf::from(format!("{}{}", db_path.display(), suf));
+                    let _ = std::fs::copy(&s_src, &s_dst);
+                }
+            }
+            println!(
+                "PERF: Cloned real DB ({} bytes) to {}",
+                std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0),
+                db_path.display()
+            );
+        } else {
+            println!("PERF: Live DB not found at {}, using fresh empty DB", live_db.display());
+        }
+
+        let db_path_str = db_path.to_string_lossy().to_string();
+        let store = StateStore::open_at(db_path.clone()).expect("open temp cloned store");
+        let rt = Arc::new(
+            RuntimeManager::new(store.clone(), Arc::new(|_| {})).expect("init RuntimeManager"),
+        );
+        let init_snap = rt.snapshot();
+        println!(
+            "PERF: Scale msgs_codex={} ops={} attempts={} approvals={} artifacts={} tasks={}",
+            init_snap.slot(SlotId::Codex).messages.len(),
+            init_snap.orchestration.operations.len(),
+            init_snap.orchestration.attempts.len(),
+            init_snap.governance.approvals.len(),
+            init_snap.artifacts_registry.len(),
+            init_snap.orchestration.tasks.len()
+        );
+
+        let ui = MainWindow::new().expect("create MainWindow");
+        let picker_state = Arc::new(Mutex::new(PickerUiState::default()));
+        let md_cache = Arc::new(Mutex::new(MarkdownRenderCache::default()));
+        let mut shell_state = UiShellState::default();
+        let mut results = Vec::new();
+
+        let _prod_async = ProdAsyncPerfModeGuard::enter();
+        runtime::streamlined_wf::reset_ui_proj_io_counters();
+
+        // Warmup once
+        sync_window_projection(&ui, &shell_state, &init_snap, &picker_state, &md_cache, &db_path_str);
+
+        // 1. snapshot_read (Arc zero-copy share)
+        let mut s_snap = Vec::with_capacity(30);
+        for _ in 0..30 {
+            let t0 = Instant::now();
+            let s = rt.snapshot_arc();
+            std::hint::black_box(s.orchestration.operations.len());
+            s_snap.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        results.push(stats("1_snapshot_read", s_snap));
+
+        // Prepare project task refs for workflow group projection
+        let (_, sel_proj) = selected_project_from_snap(&init_snap);
+        let proj_tasks: Vec<&orchestration::OrchestratedTask> = init_snap
+            .orchestration
+            .tasks
+            .iter()
+            .filter(|t| project_matches(&t.project_id, &sel_proj.name))
+            .collect();
+        let focus_task = init_snap
+            .orchestration
+            .tasks
+            .iter()
+            .find(|t| t.task_id == init_snap.orchestration.control.active_task_id)
+            .or_else(|| proj_tasks.first().copied());
+
+        // 2a. workflow_group_projection (cold / after disk_sha epoch bump)
+        let mut s_wfg_cold = Vec::with_capacity(10);
+        for _ in 0..10 {
+            mobile_sync::dto::invalidate_disk_sha_cache();
+            let t0 = Instant::now();
+            let g = mobile_sync::dto::project_shared_workflow_group(
+                &init_snap,
+                &proj_tasks,
+                focus_task,
+                false,
+                true,
+            );
+            std::hint::black_box(g.steps.len());
+            s_wfg_cold.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        results.push(stats("2a_wf_group_proj_cold_disk_sha", s_wfg_cold));
+
+        // 2b. workflow_group_projection (warm steady-state)
+        let mut s_wfg_warm = Vec::with_capacity(30);
+        for _ in 0..30 {
+            let t0 = Instant::now();
+            let g = mobile_sync::dto::project_shared_workflow_group(
+                &init_snap,
+                &proj_tasks,
+                focus_task,
+                false,
+                true,
+            );
+            std::hint::black_box(g.steps.len());
+            s_wfg_warm.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        results.push(stats("2b_wf_group_proj_warm", s_wfg_warm));
+
+        // 3. page_switch_cycle
+        let cycle = [
+            AppPage::Interaction,
+            AppPage::Workflows,
+            AppPage::Agents,
+            AppPage::Artifacts,
+            AppPage::Settings,
+            AppPage::Workflows,
+        ];
+        let mut s_pages = Vec::with_capacity(30);
+        for i in 0..30 {
+            shell_state.page = cycle[i % cycle.len()];
+            let snap_now = rt.snapshot();
+            let t0 = Instant::now();
+            sync_window_projection(&ui, &shell_state, &snap_now, &picker_state, &md_cache, &db_path_str);
+            s_pages.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        results.push(stats("3_page_switch_cycle", s_pages));
+
+        // 3b. cached_page_switch_cycle (steady-state after all 5 pages visited once)
+        let mut s_pages_cached = Vec::with_capacity(30);
+        for i in 0..30 {
+            shell_state.page = cycle[i % cycle.len()];
+            let snap_now = rt.snapshot_arc();
+            let t0 = Instant::now();
+            sync_window_projection(&ui, &shell_state, &snap_now, &picker_state, &md_cache, &db_path_str);
+            s_pages_cached.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        results.push(stats("3b_cached_page_switch_cycle", s_pages_cached));
+
+        // 4. flowcard_selection on Workflows page
+        shell_state.page = AppPage::Workflows;
+        let snap_now = rt.snapshot();
+        sync_window_projection(&ui, &shell_state, &snap_now, &picker_state, &md_cache, &db_path_str);
+        let meta_len = workflow_tree_ui_state()
+            .lock()
+            .map(|g| g.rendered_nodes_meta.len())
+            .unwrap_or(1)
+            .max(1);
+        let mut s_fc = Vec::with_capacity(30);
+        for i in 0..30 {
+            let node_idx = (i % meta_len) as i32;
+            let t0 = Instant::now();
+            if let Ok(mut tree_st) = workflow_tree_ui_state().lock() {
+                if let Some((_nid, node_tid, sk, _)) = tree_st.rendered_nodes_meta.get(node_idx as usize).cloned() {
+                    if sk.starts_with("step") {
+                        tree_st.expanded_step_task_id = node_tid;
+                        tree_st.selected_turn_id.clear();
+                        tree_st.explicitly_deselected = false;
+                    } else {
+                        tree_st.selected_turn_id.clear();
+                        tree_st.explicitly_deselected = false;
+                    }
+                }
+            }
+            shell_state.selected_node_index = node_idx;
+            shell_state.inspector_collapsed = false;
+            ui.set_selected_node_index(node_idx);
+            ui.set_inspector_collapsed(false);
+            let (_, sel_proj_fc) = selected_project_from_snap(&snap_now);
+            sync_orchestration_projection(&ui, &snap_now, &sel_proj_fc.name, is_interaction_task_detached());
+            s_fc.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        results.push(stats("4_flowcard_selection", s_fc));
+
+        // 5. notification_center_sync
+        let mut s_notif = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            sync_notification_center_ui(&ui, &snap_now.app_settings, &db_path_str);
+            s_notif.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        results.push(stats("5_notification_center_sync", s_notif));
+
+        // 6a. streaming_text_delta while on Page 0 (Interaction)
+        shell_state.page = AppPage::Interaction;
+        sync_window_projection(&ui, &shell_state, &snap_now, &picker_state, &md_cache, &db_path_str);
+        let mut stream_snap = snap_now.clone();
+        let mut s_str0 = Vec::with_capacity(30);
+        for i in 0..30 {
+            if let Some(last) = stream_snap.slot_mut(SlotId::Codex).messages.last_mut() {
+                last.streaming = true;
+                last.body.push_str(&format!(" tok{}", i));
+            }
+            stream_snap.slot_mut(SlotId::Codex).operation_state = SlotOperationState::Sending;
+            let t0 = Instant::now();
+            sync_runtime_projection(&ui, &stream_snap, &picker_state, &md_cache, &db_path_str);
+            s_str0.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        results.push(stats("6a_streaming_delta_page0", s_str0));
+
+        // 6b. streaming_text_delta while on Page 1 (Workflows)
+        shell_state.page = AppPage::Workflows;
+        ui.set_active_page(1);
+        let mut s_str1 = Vec::with_capacity(30);
+        for i in 0..30 {
+            if let Some(last) = stream_snap.slot_mut(SlotId::Codex).messages.last_mut() {
+                last.streaming = true;
+                last.body.push_str(&format!(" w{}", i));
+            }
+            let t0 = Instant::now();
+            sync_runtime_projection(&ui, &stream_snap, &picker_state, &md_cache, &db_path_str);
+            s_str1.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        results.push(stats("6b_streaming_delta_page1", s_str1));
+
+        let out_tag = std::env::var("BRIDGE_PERF_OUT_TAG").unwrap_or_else(|_| "baseline".into());
+        let json_path = std::env::temp_dir().join(format!("bridge_v2_perf_{}.json", out_tag));
+        let json_entries: Vec<String> = results
+            .iter()
+            .map(|(lbl, p50, p95, max)| {
+                format!(
+                    "  {{\"metric\":\"{}\",\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"max_ms\":{:.3}}}",
+                    lbl, p50, p95, max
+                )
+            })
+            .collect();
+        let _ = std::fs::write(&json_path, format!("[\n{}\n]\n", json_entries.join(",\n")));
+        println!("PERF: Saved {}", json_path.display());
+
+        let git_spawns = runtime::streamlined_wf::ui_proj_git_spawn_count();
+        let fs_scans = runtime::streamlined_wf::ui_proj_fs_scan_count();
+        let notif_opens = UI_NOTIF_SYNC_OPEN_AT_COUNT.load(Ordering::Relaxed);
+        println!(
+            "PERF IO COUNTERS: ui_git_spawns={} ui_fs_scans={} ui_notif_open_at={}",
+            git_spawns, fs_scans, notif_opens
+        );
+        assert_eq!(git_spawns, 0, "UI projection must spawn ZERO git.exe processes!");
+        assert_eq!(fs_scans, 0, "UI projection must perform ZERO attachment FS scans!");
+        assert_eq!(notif_opens, 0, "UI notification sync must perform ZERO StateStore::open_at calls!");
+
+        rt.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    struct ProdAsyncPerfModeGuard;
+    impl ProdAsyncPerfModeGuard {
+        fn enter() -> Self {
+            mobile_sync::dto::set_disk_sha_force_async_in_test(true);
+            mobile_sync::dto::set_wf_group_cache_force_in_test(true);
+            runtime::streamlined_wf::set_bg_probes_force_async_in_test(true);
+            Self
+        }
+    }
+    impl Drop for ProdAsyncPerfModeGuard {
+        fn drop(&mut self) {
+            mobile_sync::dto::set_disk_sha_force_async_in_test(false);
+            mobile_sync::dto::set_wf_group_cache_force_in_test(false);
+            runtime::streamlined_wf::set_bg_probes_force_async_in_test(false);
+        }
+    }
+
+    #[test]
+    fn p0_01_p0_04_async_workers_populate_commit_and_attachments_without_ui_io() {
+        let _prod = ProdAsyncPerfModeGuard::enter();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "bridge_async_probe_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo_dir = tmp_dir.join("repo");
+        let ev_dir = repo_dir.join(".bridge").join("evidence").join("TASK-ASYNC-1");
+        std::fs::create_dir_all(&ev_dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "bridge-test@local"]);
+        run_git(&["config", "user.name", "Bridge Test"]);
+        std::fs::write(repo_dir.join("app.ts"), "export const v = 1;\n").unwrap();
+        run_git(&["add", "app.ts"]);
+        run_git(&["commit", "-m", "init"]);
+        std::fs::write(repo_dir.join("app.ts"), "export const v = 2;\n").unwrap();
+        std::fs::write(ev_dir.join("proof.png"), b"\x89PNG\r\n\x1a\nfakebytes").unwrap();
+        let app_sha = crate::orchestration::workspace::sha256_bytes(b"export const v = 2;\n");
+        let verified_digest_json = serde_json::to_string(&std::collections::BTreeMap::from([(
+            "app.ts".to_string(),
+            app_sha.clone(),
+        )]))
+        .unwrap();
+        mobile_sync::dto::warm_disk_sha_cache_from_manifest(
+            &repo_dir.to_string_lossy(),
+            &std::collections::BTreeMap::from([("app.ts".to_string(), app_sha)]),
+        );
+
+        let db_path = tmp_dir.join("state.sqlite");
+        let store = StateStore::open_at(db_path).unwrap();
+        let rt = Arc::new(RuntimeManager::new(store, Arc::new(|_| {})).unwrap());
+        rt.seed_task_for_test(orchestration::OrchestratedTask {
+            task_id: "TASK-ASYNC-1".into(),
+            project_id: "TestProj".into(),
+            workspace_path: repo_dir.to_string_lossy().to_string(),
+            title: "Async probe step".into(),
+            objective: "Verify async workers populate UI cache with 0 UI IO".into(),
+            target_paths: vec!["app.ts".into()],
+            depends_on: vec![],
+            supervisor_slot: SlotId::Codex,
+            executor_slot: SlotId::Neon,
+            verifier_slot: SlotId::Carbon,
+            state: TaskState::Completed,
+            technical_accepted: true,
+            user_accepted: true,
+            consecutive_revision_failures: 0,
+            reassessment_required: false,
+            reassessment_completed: false,
+            blocker_reason: String::new(),
+            verified_digest_json,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        });
+
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        runtime::streamlined_wf::set_background_probe_completed_listener(Arc::new(move || {
+            let _ = wake_tx.send(());
+        }));
+        runtime::streamlined_wf::reset_ui_proj_io_counters();
+
+        let snap = rt.snapshot_arc();
+        let refs: Vec<&orchestration::OrchestratedTask> = snap.orchestration.tasks.iter().collect();
+        let focus = refs.first().copied();
+
+        // First call under UI projection scope MUST do ZERO git spawns and ZERO FS scans!
+        {
+            let _ui_scope = runtime::streamlined_wf::enter_ui_projection_scope();
+            let _g1 = mobile_sync::dto::project_shared_workflow_group_cached(&snap, &refs, focus, false, true);
+        }
+        assert_eq!(runtime::streamlined_wf::ui_proj_git_spawn_count(), 0);
+        assert_eq!(runtime::streamlined_wf::ui_proj_fs_scan_count(), 0);
+
+        // Wait for background workers to notify completion (up to 3s)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut ready = false;
+        while std::time::Instant::now() < deadline {
+            let _ = wake_rx.recv_timeout(std::time::Duration::from_millis(120));
+            let _ui_scope = runtime::streamlined_wf::enter_ui_projection_scope();
+            let g2 = mobile_sync::dto::project_shared_workflow_group_cached(&snap, &refs, focus, false, true);
+            if g2.steps[0].commit_suggestion.is_some() && g2.steps[0].attachments.len() == 1 {
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready, "Background Git & attachment workers must populate step cache within 3s");
+        assert_eq!(runtime::streamlined_wf::ui_proj_git_spawn_count(), 0);
+        assert_eq!(runtime::streamlined_wf::ui_proj_fs_scan_count(), 0);
+
+        rt.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn p0_02_designated_commit_error_branches_never_deadlock() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "bridge_p002_deadlock_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("state.sqlite");
+        let store = StateStore::open_at(db_path).unwrap();
+        let rt = Arc::new(RuntimeManager::new(store, Arc::new(|_| {})).unwrap());
+
+        // Seed an incomplete task so `is_done` returns false
+        let incomplete_task = orchestration::OrchestratedTask {
+            task_id: "TASK-P002-INC".into(),
+            project_id: "TestProj".into(),
+            workspace_path: tmp_dir.to_string_lossy().to_string(),
+            title: "Incomplete Step".into(),
+            objective: "Should reject commit without deadlocking".into(),
+            target_paths: vec!["a.txt".into()],
+            depends_on: vec![],
+            supervisor_slot: SlotId::Codex,
+            executor_slot: SlotId::Neon,
+            verifier_slot: SlotId::Carbon,
+            state: TaskState::InProgress,
+            technical_accepted: false,
+            user_accepted: false,
+            consecutive_revision_failures: 0,
+            reassessment_required: false,
+            reassessment_completed: false,
+            blocker_reason: String::new(),
+            verified_digest_json: String::new(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+        rt.seed_task_for_test(incomplete_task);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let rt_t = Arc::clone(&rt);
+        std::thread::spawn(move || {
+            let e1 = rt_t.streamlined_execute_designated_commit("TASK-DOES-NOT-EXIST", None);
+            let e2 = rt_t.streamlined_execute_designated_commit("TASK-P002-INC", None);
+            let _ = done_tx.send((e1, e2));
+        });
+
+        let (e1, e2) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("P0-02 DEADLOCK: error branches did not return within 3 seconds!");
+        assert!(e1.is_err(), "Missing task must error cleanly");
+        assert!(e2.is_err(), "Incomplete task must error cleanly");
+        let snap = rt.snapshot_arc();
+        assert!(snap.streamlined.commit_errors.contains_key("TASK-DOES-NOT-EXIST"));
+        assert!(snap.streamlined.commit_errors.contains_key("TASK-P002-INC"));
+        rt.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn p0_01_git_probe_nonblocking_and_stale_generation_rejection() {
+        let _prod = ProdAsyncPerfModeGuard::enter();
+        let ws = format!(
+            "C:\\temp_p001_ws_{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let ws_norm = governance::normalize_workspace_path(&ws);
+
+        // Insert generation 5 snapshot
+        let snap_v5 = runtime::streamlined_wf::WorkspaceGitStatusSnapshot {
+            ws_norm: ws_norm.clone(),
+            generation: 5,
+            is_git_repo: true,
+            has_head: true,
+            status_entries: vec![(' ', 'M', "src/new.ts".into())],
+            diff_from_head_paths: ["src/new.ts".to_string()].into_iter().collect(),
+            workspace_junk_rules: vec![],
+            workspace_junk_count: 0,
+            existing_cargo_locks: Default::default(),
+        };
+        assert!(
+            runtime::streamlined_wf::commit_workspace_git_snapshot_if_newer(snap_v5),
+            "Newer generation 5 must be stored"
+        );
+
+        // Attempt out-of-order stale generation 3 write -> MUST be rejected!
+        let snap_v3 = runtime::streamlined_wf::WorkspaceGitStatusSnapshot {
+            ws_norm: ws_norm.clone(),
+            generation: 3,
+            is_git_repo: true,
+            has_head: true,
+            status_entries: vec![(' ', 'M', "src/stale.ts".into())],
+            diff_from_head_paths: ["src/stale.ts".to_string()].into_iter().collect(),
+            workspace_junk_rules: vec![],
+            workspace_junk_count: 0,
+            existing_cargo_locks: Default::default(),
+        };
+        assert!(
+            !runtime::streamlined_wf::commit_workspace_git_snapshot_if_newer(snap_v3),
+            "Stale generation 3 MUST NEVER overwrite generation 5"
+        );
+
+        // Non-blocking UI probe returns immediately with generation 5 data (zero git spawn!)
+        let (des, _, _, _) = runtime::streamlined_wf::probe_designated_git_changes_nonblocking(
+            &ws,
+            &["src/new.ts".into(), "src/stale.ts".into()],
+        );
+        assert_eq!(des, vec!["src/new.ts".to_string()]);
+    }
+
+    #[test]
+    fn p0_01_live_commit_verifies_real_git_state_ignoring_stale_ui_cache() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "bridge_p001_live_commit_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo_dir = tmp_dir.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "bridge-test@local"]);
+        run_git(&["config", "user.name", "Bridge Test"]);
+        std::fs::write(repo_dir.join("scoped.txt"), "v1\n").unwrap();
+        std::fs::write(repo_dir.join("user_staged.txt"), "u1\n").unwrap();
+        run_git(&["add", "scoped.txt", "user_staged.txt"]);
+        run_git(&["commit", "-m", "initial"]);
+
+        // User stages unrelated file AND modifies scoped file
+        std::fs::write(repo_dir.join("user_staged.txt"), "u2\n").unwrap();
+        run_git(&["add", "user_staged.txt"]);
+        std::fs::write(repo_dir.join("scoped.txt"), "v2\n").unwrap();
+
+        let ws_str = repo_dir.to_string_lossy().to_string();
+        let ws_norm = governance::normalize_workspace_path(&ws_str);
+        // Poison UI cache with empty snapshot (simulating stale cache)
+        let _ = runtime::streamlined_wf::commit_workspace_git_snapshot_if_newer(
+            runtime::streamlined_wf::WorkspaceGitStatusSnapshot {
+                ws_norm,
+                generation: 9999,
+                is_git_repo: true,
+                has_head: true,
+                status_entries: vec![],
+                diff_from_head_paths: Default::default(),
+                workspace_junk_rules: vec![],
+                workspace_junk_count: 0,
+                existing_cargo_locks: Default::default(),
+            },
+        );
+
+        let db_path = tmp_dir.join("state.sqlite");
+        let store = StateStore::open_at(db_path).unwrap();
+        let rt = Arc::new(RuntimeManager::new(store, Arc::new(|_| {})).unwrap());
+        rt.seed_task_for_test(orchestration::OrchestratedTask {
+            task_id: "TASK-P001-LIVE".into(),
+            project_id: "TestProj".into(),
+            workspace_path: ws_str.clone(),
+            title: "Completed step".into(),
+            objective: "Commit only scoped.txt".into(),
+            target_paths: vec!["scoped.txt".into()],
+            depends_on: vec![],
+            supervisor_slot: SlotId::Codex,
+            executor_slot: SlotId::Neon,
+            verifier_slot: SlotId::Carbon,
+            state: TaskState::Completed,
+            technical_accepted: true,
+            user_accepted: true,
+            consecutive_revision_failures: 0,
+            reassessment_required: false,
+            reassessment_completed: false,
+            blocker_reason: String::new(),
+            verified_digest_json: String::new(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        });
+
+        let sha = rt
+            .streamlined_execute_designated_commit("TASK-P001-LIVE", Some("test live commit".into()))
+            .expect("Live commit must ignore stale empty UI cache and commit scoped.txt");
+        assert!(!sha.is_empty());
+
+        // Verify user_staged.txt remained staged & untouched in HEAD
+        let staged_out = std::process::Command::new("git")
+            .current_dir(&repo_dir)
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .unwrap();
+        let staged_txt = String::from_utf8_lossy(&staged_out.stdout);
+        assert_eq!(staged_txt.trim(), "user_staged.txt", "Unrelated user staged file must remain preserved!");
+
+        rt.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn p1_04_notification_cache_zero_ui_open_at_and_persists_async() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "bridge_p104_notif_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("notif.sqlite");
+        let db_path_s = db_path.to_string_lossy().to_string();
+        let store = StateStore::open_at(db_path.clone()).unwrap();
+        let mgr = NotificationCenterManager::from_store(store, db_path_s.clone());
+        let rec = NotificationRecord {
+            id: "ntf-p104-test".into(),
+            level: "N3".into(),
+            category: "plan_review".into(),
+            title: "Plan ready".into(),
+            body: "Test body".into(),
+            detail_md: "Test body".into(),
+            project_id: "Test".into(),
+            task_id: "TASK-1".into(),
+            step_number: 1,
+            operation_id: "OP-1".into(),
+            channel: "group".into(),
+            plan_uid: "PLAN-1".into(),
+            cta_kind: "open_plan".into(),
+            cta_label: "Open".into(),
+            is_read: false,
+            resolution_state: "pending".into(),
+            unavailable_reason: String::new(),
+            dedupe_key: "p104:dedupe".into(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+        mgr.upsert(rec);
+        mgr.mark_read("ntf-p104-test");
+        mgr.flush_for_test();
+
+        let verify_store = StateStore::open_at(db_path).unwrap();
+        let loaded = verify_store.load_notifications(10).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].is_read, "Async SQLite writer must persist mark_read!");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn p0_03_p1_01_in_place_vec_model_preserves_rc_identity() {
+        let slot: RefCell<Option<Rc<VecModel<i32>>>> = RefCell::new(None);
+        let mut bind_count = 0usize;
+        sync_vec_model_in_place(&slot, |_| bind_count += 1, vec![1, 2, 3]);
+        assert_eq!(bind_count, 1);
+        let rc_first = Rc::clone(slot.borrow().as_ref().unwrap());
+        sync_vec_model_in_place(&slot, |_| bind_count += 1, vec![1, 99, 3]);
+        assert_eq!(bind_count, 1, "Same-length update must NEVER rebind ModelRc!");
+        assert!(Rc::ptr_eq(&rc_first, slot.borrow().as_ref().unwrap()));
+        assert_eq!(rc_first.row_data(1), Some(99));
+        sync_vec_model_in_place(&slot, |_| bind_count += 1, vec![1, 99, 3, 4]);
+        assert_eq!(bind_count, 1, "Append update must patch in-place!");
+        assert_eq!(rc_first.row_count(), 4);
     }
 }

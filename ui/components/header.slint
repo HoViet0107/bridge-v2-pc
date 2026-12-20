@@ -29,11 +29,13 @@ export component AppHeader inherits Rectangle {
     in property <bool> notif-quiet-hours-active: false;
     in property <bool> notif-paused: false;
     in property <string> slot-summary-label: "5/6 Slot";
+    in property <bool> is-refreshing: false;
 
     callback project-selected(int, string);
     callback toggle-project-popover();
     callback toggle-workflow-popover();
     callback toggle-notification-drawer();
+    callback refresh-page();
     callback toggle-pause-resume();
     callback cancel-orchestration();
     callback toggle-inspector();
@@ -404,6 +406,48 @@ export component AppHeader inherits Rectangle {
                         color: Theme.text-secondary;
                         vertical-alignment: center;
                     }
+                }
+            }
+
+            // Manual Page State Refresh Button (`Làm mới`)
+            Rectangle {
+                height: 30px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 8px;
+                border-width: 1px;
+                background: root.is-refreshing ? Theme.accent-blue-soft
+                          : refresh-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
+                border-color: root.is-refreshing ? Theme.accent-blue
+                            : refresh-ta.has-hover ? Theme.border-strong : Theme.border-strong;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 9px;
+                    spacing: 5px;
+                    alignment: center;
+
+                    VectorIcon {
+                        kind: "refresh";
+                        icon-size: 13px;
+                        stroke-color: root.is-refreshing ? Theme.accent-blue : Theme.text-secondary;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    Text {
+                        text: root.is-refreshing
+                            ? (I18n.vi ? "Đang làm mới…" : "Refreshing…")
+                            : (I18n.vi ? "Làm mới" : "Refresh");
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: root.is-refreshing ? Theme.accent-blue : Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+                }
+
+                refresh-ta := TouchArea {
+                    enabled: !root.is-refreshing;
+                    mouse-cursor: self.enabled ? pointer : default;
+                    clicked => { root.refresh-page(); }
                 }
             }
 

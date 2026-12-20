@@ -4216,23 +4216,45 @@ impl RuntimeManager {
         } else {
             None
         };
-        let res = {
-            let mut g = self.inner.lock().unwrap();
-            execute_local_commit(
-                Path::new(&ws_path),
-                &self.store,
-                &mut g.snapshot.v31.locks,
-                &cand,
-                approval.as_ref(),
-                &cand.commit_message,
-                cur_pv,
-                request_id,
-                luna_available,
-                simulate_lost_ack,
-            )
+        let ws_mutex = crate::runtime::streamlined_wf::workspace_commit_mutex(&ws_path);
+        let _ws_guard = ws_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let ws_key = Path::new(&ws_path).to_string_lossy().to_string();
+        let mut locks_copy = {
+            let g = self.inner.lock().unwrap();
+            let mut single = crate::orchestration::v31_hardening::WorkspaceLockTable::default();
+            if let Some(existing) = g.snapshot.v31.locks.locks.get(&ws_key) {
+                single.locks.insert(ws_key.clone(), existing.clone());
+            }
+            single
         };
+        let res = execute_local_commit(
+            Path::new(&ws_path),
+            &self.store,
+            &mut locks_copy,
+            &cand,
+            approval.as_ref(),
+            &cand.commit_message,
+            cur_pv,
+            request_id,
+            luna_available,
+            simulate_lost_ack,
+        );
         {
             let mut g = self.inner.lock().unwrap();
+            if let Some(rec) = locks_copy.locks.remove(&ws_key) {
+                g.snapshot.v31.locks.locks.insert(ws_key, rec);
+            } else {
+                // Only remove if no other operation acquired it meanwhile
+                if g.snapshot
+                    .v31
+                    .locks
+                    .locks
+                    .get(&ws_key)
+                    .is_some_and(|r| r.lock_kind == "commit_tx" && r.workflow_id == cand.workflow_id)
+                {
+                    g.snapshot.v31.locks.locks.remove(&ws_key);
+                }
+            }
             g.snapshot
                 .v31
                 .code_preservation
@@ -4250,9 +4272,6 @@ impl RuntimeManager {
                 }
             }
             if res.status == CodePreservationStatus::Committed {
-                let _ = self
-                    .store
-                    .v31_update_commit_candidate_status(candidate_id, "committed");
                 g.push_event(
                     "V31-LUNA-COMMIT",
                     actor,
@@ -4260,6 +4279,12 @@ impl RuntimeManager {
                     "Committed",
                 );
             }
+        }
+        if res.status == CodePreservationStatus::Committed {
+            let _ = self
+                .store
+                .v31_update_commit_candidate_status(candidate_id, "committed");
+            crate::runtime::streamlined_wf::bump_workspace_git_epoch(&ws_path);
         }
         self.emit();
         Ok(res)

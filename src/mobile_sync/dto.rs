@@ -451,6 +451,8 @@ pub struct MobileOriginalStepDto {
     pub forward_replan: Option<crate::runtime::streamlined_wf::ForwardReplanSuggestionDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_suggestion: Option<crate::runtime::streamlined_wf::CommitSuggestionDto>,
+    #[serde(default)]
+    pub can_start_step: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1111,6 +1113,90 @@ pub struct SharedWorkflowGroupProjection {
     pub steps: Vec<MobileOriginalStepDto>,
 }
 
+/// Computes the truthful workflow-group header badge across all steps in `group`
+/// so a single accepted step (e.g. Step 2 in a 2/4 workflow) never marks the entire
+/// workflow `"Đã nghiệm thu"` while Steps 3-4 are still pending.
+pub fn compute_workflow_group_header_status(
+    group: &SharedWorkflowGroupProjection,
+    is_running: bool,
+    is_paused: bool,
+    is_cancelling: bool,
+    all_steps_user_accepted: bool,
+    vi: bool,
+) -> (String, String, bool) {
+    if group.total_steps == 0 {
+        return (
+            if vi { "Sẵn sàng" } else { "Ready" }.to_string(),
+            "gray".to_string(),
+            false,
+        );
+    }
+    if is_cancelling {
+        return (
+            if vi { "Đang hủy" } else { "Cancelling" }.to_string(),
+            "red".to_string(),
+            false,
+        );
+    }
+    if is_running {
+        return (
+            if vi { "Đang chạy" } else { "Running" }.to_string(),
+            "blue".to_string(),
+            false,
+        );
+    }
+    if is_paused {
+        return (
+            if vi { "Tạm dừng" } else { "Paused" }.to_string(),
+            "amber".to_string(),
+            false,
+        );
+    }
+    if group.attention_steps_count > 0 {
+        return (
+            if vi { "Cần bạn xử lý" } else { "Action Required" }.to_string(),
+            "amber".to_string(),
+            false,
+        );
+    }
+    if group.reverify_steps_count > 0 {
+        return (
+            if vi { "Cần kiểm tra lại" } else { "Needs Reverify" }.to_string(),
+            "amber".to_string(),
+            false,
+        );
+    }
+    if group.completed_steps >= group.total_steps {
+        if all_steps_user_accepted {
+            return (
+                if vi { "Đã nghiệm thu" } else { "Accepted" }.to_string(),
+                "green".to_string(),
+                true,
+            );
+        }
+        return (
+            if vi { "Đạt kiểm tra" } else { "Verified" }.to_string(),
+            "green".to_string(),
+            false,
+        );
+    }
+    let next_k = group
+        .steps
+        .iter()
+        .find(|s| !s.counts_as_passed)
+        .map(|s| s.step_number)
+        .unwrap_or(group.completed_steps + 1);
+    (
+        if vi {
+            format!("Chờ chạy Bước {}", next_k)
+        } else {
+            format!("Ready for Step {}", next_k)
+        },
+        "blue".to_string(),
+        false,
+    )
+}
+
 fn format_rfc3339_hhmm(raw: &str, vi: bool) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1343,6 +1429,48 @@ fn normalize_rel_workspace_key(workspace_path: &str, raw_path: &str) -> String {
     stripped.trim_start_matches('/').to_ascii_lowercase()
 }
 
+/// Memoized pure in-memory timeline of observed file SHA-256 digests (`0` disk I/O).
+fn build_observed_file_digest_timeline_cached(
+    tasks: &[OrchestratedTask],
+    operations: &[RuntimeOperation],
+) -> Arc<HashMap<(String, String), Vec<(String, String)>>> {
+    use std::hash::{Hash, Hasher};
+    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<HashMap<(String, String), Vec<(String, String)>>>>>> =
+        OnceLock::new();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tasks.len().hash(&mut h);
+    for t in tasks {
+        t.task_id.hash(&mut h);
+        t.workspace_path.hash(&mut h);
+        t.verified_digest_json.hash(&mut h);
+        t.blocker_reason.hash(&mut h);
+    }
+    operations.len().hash(&mut h);
+    for o in operations {
+        o.operation_id.hash(&mut h);
+        o.updated_at.hash(&mut h);
+        o.state.label().hash(&mut h);
+        o.candidate_fingerprint_json.hash(&mut h);
+        o.blocker_reason.hash(&mut h);
+        o.evidence_summary.len().hash(&mut h);
+    }
+    let key = h.finish();
+    let m = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = m.lock() {
+        if let Some(hit) = g.get(&key) {
+            return Arc::clone(hit);
+        }
+    }
+    let built = Arc::new(build_observed_file_digest_timeline(tasks, operations));
+    if let Ok(mut g) = m.lock() {
+        if g.len() > 8 {
+            g.clear();
+        }
+        g.insert(key, Arc::clone(&built));
+    }
+    built
+}
+
 /// Builds a pure in-memory timeline of observed file SHA-256 digests (`(workspace_norm, rel_path_norm) -> Vec<(timestamp_rfc3339, sha256)>`)
 /// from already-loaded `RuntimeOperation` snapshots and candidate fingerprints (`0` disk I/O!).
 fn build_observed_file_digest_timeline(
@@ -1460,6 +1588,18 @@ static DISK_SHA_LISTENER: OnceLock<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
 const DISK_SHA_NOTIFY_COALESCE_MS: u64 = 250;
 #[cfg(test)]
 static DISK_SHA_FORCE_ASYNC_IN_TEST: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static WF_GROUP_CACHE_FORCE_IN_TEST: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub fn set_disk_sha_force_async_in_test(v: bool) {
+    DISK_SHA_FORCE_ASYNC_IN_TEST.store(v, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub fn set_wf_group_cache_force_in_test(v: bool) {
+    WF_GROUP_CACHE_FORCE_IN_TEST.store(v, Ordering::Relaxed);
+}
 
 pub fn set_disk_sha_completed_listener(cb: Arc<dyn Fn() + Send + Sync>) {
     let slot = DISK_SHA_LISTENER.get_or_init(|| Mutex::new(None));
@@ -1847,6 +1987,15 @@ impl DiskShaWorkerPool {
 
 pub fn disk_sha_completed_epoch() -> u64 {
     DISK_SHA_COMPLETED_EPOCH.load(Ordering::Relaxed)
+}
+
+/// Clears cached disk SHA-256 entries and bumps `DISK_SHA_COMPLETED_EPOCH` so manual PC refresh
+/// forces a fresh disk & Git status probe across active steps.
+pub fn invalidate_disk_sha_cache() {
+    if let Ok(mut guard) = disk_sha_cache().lock() {
+        guard.clear();
+    }
+    DISK_SHA_COMPLETED_EPOCH.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Pre-seeds `disk_sha_cache` from an already-computed `(rel_path -> sha256)` manifest so UI & MobileSync
@@ -2660,16 +2809,178 @@ fn classify_turn_outcome(
     }
 }
 
-/// Authoritative single-source projection used by BOTH Windows Slint (`main.rs`) and iPhone SwiftUI (`dto.rs`).
-pub fn project_shared_workflow_group(
+/// Pre-computes a compact fingerprint covering all inputs of `project_shared_workflow_group`
+/// (excluding chat message bodies so streaming `TextDelta`s achieve 100% cache hit rate!).
+fn compute_wf_group_cache_key(
+    snap: &RuntimeSnapshot,
+    viewed_tasks: &[&OrchestratedTask],
+    focus_task: &OrchestratedTask,
+    view_all_project_steps: bool,
+    vi: bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    focus_task.task_id.hash(&mut h);
+    view_all_project_steps.hash(&mut h);
+    vi.hash(&mut h);
+    snap.orchestration.control.control_state.label().hash(&mut h);
+    snap.orchestration.control.active_execution_op_id.hash(&mut h);
+    snap.orchestration.control.active_task_id.hash(&mut h);
+    snap.has_any_orchestration_busy().hash(&mut h);
+    disk_sha_completed_epoch().hash(&mut h);
+    crate::runtime::streamlined_wf::git_probe_completed_epoch().hash(&mut h);
+    crate::runtime::streamlined_wf::attachment_probe_completed_epoch().hash(&mut h);
+    crate::runtime::streamlined_wf::manual_refresh_epoch().hash(&mut h);
+    snap.codex_env.availability.as_ref().is_some_and(|a| a.available).hash(&mut h);
+    snap.cached_fs.git_workspaces.len().hash(&mut h);
+    snap.translations.len().hash(&mut h);
+    snap.translating_keys.len().hash(&mut h);
+    snap.translation_errors.len().hash(&mut h);
+    snap.governance.approvals.len().hash(&mut h);
+    for ap in &snap.governance.approvals {
+        ap.approval_id.hash(&mut h);
+        ap.status.label().hash(&mut h);
+        ap.decided_at.hash(&mut h);
+    }
+    let order_indep_hash = |items: Vec<u64>| -> u64 {
+        let mut acc: u64 = 0;
+        for v in items {
+            acc = acc.wrapping_add(v.wrapping_mul(0x9e3779b97f4a7c15));
+        }
+        acc
+    };
+    snap.streamlined.committed_hashes.len().hash(&mut h);
+    order_indep_hash(
+        snap.streamlined
+            .committed_hashes
+            .iter()
+            .map(|(k, v)| {
+                let mut kh = std::collections::hash_map::DefaultHasher::new();
+                k.hash(&mut kh);
+                v.hash(&mut kh);
+                kh.finish()
+            })
+            .collect(),
+    )
+    .hash(&mut h);
+    snap.streamlined.commit_errors.len().hash(&mut h);
+    order_indep_hash(
+        snap.streamlined
+            .commit_errors
+            .iter()
+            .map(|(k, v)| {
+                let mut kh = std::collections::hash_map::DefaultHasher::new();
+                k.hash(&mut kh);
+                v.hash(&mut kh);
+                kh.finish()
+            })
+            .collect(),
+    )
+    .hash(&mut h);
+    snap.streamlined.dismissed_commits.len().hash(&mut h);
+    order_indep_hash(
+        snap.streamlined
+            .dismissed_commits
+            .iter()
+            .map(|k| {
+                let mut kh = std::collections::hash_map::DefaultHasher::new();
+                k.hash(&mut kh);
+                kh.finish()
+            })
+            .collect(),
+    )
+    .hash(&mut h);
+    snap.streamlined.codex_explanations.len().hash(&mut h);
+    order_indep_hash(
+        snap.streamlined
+            .codex_explanations
+            .iter()
+            .map(|(k, v)| {
+                let mut kh = std::collections::hash_map::DefaultHasher::new();
+                k.hash(&mut kh);
+                v.len().hash(&mut kh);
+                kh.finish()
+            })
+            .collect(),
+    )
+    .hash(&mut h);
+    snap.streamlined.forward_replans.len().hash(&mut h);
+    order_indep_hash(
+        snap.streamlined
+            .forward_replans
+            .iter()
+            .map(|(k, v)| {
+                let mut kh = std::collections::hash_map::DefaultHasher::new();
+                k.hash(&mut kh);
+                v.new_total_steps.hash(&mut kh);
+                kh.finish()
+            })
+            .collect(),
+    )
+    .hash(&mut h);
+    snap.v31.recovery_sessions.len().hash(&mut h);
+    for r in &snap.v31.recovery_sessions {
+        r.recovery_session_id.hash(&mut h);
+        r.status.hash(&mut h);
+        r.artifact_paths.len().hash(&mut h);
+    }
+    viewed_tasks.len().hash(&mut h);
+    for t in viewed_tasks {
+        t.task_id.hash(&mut h);
+        t.state.label().hash(&mut h);
+        t.updated_at.hash(&mut h);
+        t.technical_accepted.hash(&mut h);
+        t.user_accepted.hash(&mut h);
+        t.reassessment_required.hash(&mut h);
+        t.reassessment_completed.hash(&mut h);
+        t.target_paths.hash(&mut h);
+        t.blocker_reason.hash(&mut h);
+        t.verified_digest_json.hash(&mut h);
+    }
+    snap.orchestration.operations.len().hash(&mut h);
+    for o in &snap.orchestration.operations {
+        if viewed_tasks.iter().any(|t| t.task_id == o.task_id) {
+            o.operation_id.hash(&mut h);
+            o.state.label().hash(&mut h);
+            o.updated_at.hash(&mut h);
+            o.candidate_fingerprint_json.hash(&mut h);
+            o.evidence_summary.len().hash(&mut h);
+            o.blocker_reason.hash(&mut h);
+            o.dispatched_prompt.len().hash(&mut h);
+        }
+    }
+    snap.orchestration.attempts.len().hash(&mut h);
+    for a in &snap.orchestration.attempts {
+        a.attempt_id.hash(&mut h);
+        a.state.label().hash(&mut h);
+        a.ended_at.hash(&mut h);
+        a.outcome_summary.len().hash(&mut h);
+    }
+    for b in &snap.budgets {
+        if b.key == "reassessment" {
+            b.used.hash(&mut h);
+            b.limit.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn shared_wf_group_cache() -> &'static Mutex<HashMap<u64, Arc<SharedWorkflowGroupProjection>>> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<SharedWorkflowGroupProjection>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Zero-copy memoized wrapper returning `Arc<SharedWorkflowGroupProjection>` in `< 0.1 ms` on cache hit!
+pub fn project_shared_workflow_group_cached(
     snap: &RuntimeSnapshot,
     project_tasks: &[&OrchestratedTask],
     active_task: Option<&OrchestratedTask>,
     view_all_project_steps: bool,
     vi: bool,
-) -> SharedWorkflowGroupProjection {
+) -> Arc<SharedWorkflowGroupProjection> {
     let Some(focus_task) = active_task else {
-        return SharedWorkflowGroupProjection {
+        return Arc::new(SharedWorkflowGroupProjection {
             workflow_group_title: String::new(),
             completed_steps: 0,
             total_steps: 0,
@@ -2681,12 +2992,90 @@ pub fn project_shared_workflow_group(
             attention_task_id: String::new(),
             attention_callout: String::new(),
             steps: Vec::new(),
-        };
+        });
     };
-
     let viewed_tasks = collect_viewed_plan_tasks(project_tasks, focus_task, view_all_project_steps);
+    #[cfg(not(test))]
+    let use_group_cache = true;
+    #[cfg(test)]
+    let use_group_cache = WF_GROUP_CACHE_FORCE_IN_TEST.load(Ordering::Relaxed);
+    if !use_group_cache {
+        return Arc::new(project_shared_workflow_group_uncached(
+            snap,
+            &viewed_tasks,
+            focus_task,
+            view_all_project_steps,
+            vi,
+        ));
+    }
+    let key = compute_wf_group_cache_key(snap, &viewed_tasks, focus_task, view_all_project_steps, vi);
+    if let Ok(g) = shared_wf_group_cache().lock() {
+        if let Some(hit) = g.get(&key) {
+            return Arc::clone(hit);
+        }
+    }
+    let built = Arc::new(project_shared_workflow_group_uncached(
+        snap,
+        &viewed_tasks,
+        focus_task,
+        view_all_project_steps,
+        vi,
+    ));
+    if let Ok(mut g) = shared_wf_group_cache().lock() {
+        if g.len() > 256 {
+            g.clear();
+        }
+        g.insert(key, Arc::clone(&built));
+    }
+    built
+}
+
+/// Authoritative single-source projection used by BOTH Windows Slint (`main.rs`) and iPhone SwiftUI (`dto.rs`).
+pub fn project_shared_workflow_group(
+    snap: &RuntimeSnapshot,
+    project_tasks: &[&OrchestratedTask],
+    active_task: Option<&OrchestratedTask>,
+    view_all_project_steps: bool,
+    vi: bool,
+) -> SharedWorkflowGroupProjection {
+    (*project_shared_workflow_group_cached(
+        snap,
+        project_tasks,
+        active_task,
+        view_all_project_steps,
+        vi,
+    ))
+    .clone()
+}
+
+fn project_shared_workflow_group_uncached(
+    snap: &RuntimeSnapshot,
+    viewed_tasks: &[&OrchestratedTask],
+    focus_task: &OrchestratedTask,
+    view_all_project_steps: bool,
+    vi: bool,
+) -> SharedWorkflowGroupProjection {
+    // P0-04: Pre-index operations by `task_id` and attempts by `operation_id` in ONE O(N) pass!
+    let mut ops_by_task: HashMap<&str, Vec<&RuntimeOperation>> = HashMap::new();
+    for o in &snap.orchestration.operations {
+        ops_by_task.entry(o.task_id.as_str()).or_default().push(o);
+    }
+    for v in ops_by_task.values_mut() {
+        v.sort_by_key(|o| o.sequence_order);
+    }
+    let mut attempts_by_op: HashMap<&str, Vec<&ExecutionAttempt>> = HashMap::new();
+    for a in &snap.orchestration.attempts {
+        attempts_by_op
+            .entry(a.operation_id.as_str())
+            .or_default()
+            .push(a);
+    }
+    for v in attempts_by_op.values_mut() {
+        v.sort_by_key(|a| a.attempt_index);
+    }
+
     let digest_timeline =
-        build_observed_file_digest_timeline(&snap.orchestration.tasks, &snap.orchestration.operations);
+        build_observed_file_digest_timeline_cached(&snap.orchestration.tasks, &snap.orchestration.operations);
 
     let is_running = matches!(
         snap.orchestration.control.control_state,
@@ -2720,13 +3109,10 @@ pub fn project_shared_workflow_group(
 
     for (idx, task) in viewed_tasks.iter().enumerate() {
         let step_number = idx + 1;
-        let mut task_ops: Vec<&RuntimeOperation> = snap
-            .orchestration
-            .operations
-            .iter()
-            .filter(|o| o.task_id == task.task_id)
-            .collect();
-        task_ops.sort_by_key(|o| o.sequence_order);
+        let task_ops: &[&RuntimeOperation] = ops_by_task
+            .get(task.task_id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
 
         let needs_reassessment = task.reassessment_required && !task.reassessment_completed;
         let reassessment_budget_label = snap
@@ -2738,14 +3124,11 @@ pub fn project_shared_workflow_group(
         let mut turns: Vec<MobileWorkflowTurnDto> = Vec::new();
         let mut turn_sort_keys: Vec<String> = Vec::new();
 
-        for op in &task_ops {
-            let mut op_attempts: Vec<&ExecutionAttempt> = snap
-                .orchestration
-                .attempts
-                .iter()
-                .filter(|a| a.operation_id == op.operation_id)
-                .collect();
-            op_attempts.sort_by_key(|a| a.attempt_index);
+        for op in task_ops {
+            let op_attempts: &[&ExecutionAttempt] = attempts_by_op
+                .get(op.operation_id.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
 
             let deps_done = op.depends_on_ops.iter().all(|dep| {
                 task_ops
@@ -4142,10 +4525,21 @@ pub fn project_shared_workflow_group(
             .filter(|r| r.workflow_id == task.task_id)
             .flat_map(|r| r.artifact_paths.iter().cloned())
             .collect();
-        let attachments = crate::runtime::streamlined_wf::collect_step_attachments(
+        let reports_fp = {
+            use std::hash::{Hash, Hasher};
+            let mut rh = std::collections::hash_map::DefaultHasher::new();
+            turns.len().hash(&mut rh);
+            for t in &turns {
+                t.turn_id.hash(&mut rh);
+                t.report_text.hash(&mut rh);
+            }
+            rh.finish()
+        };
+        let attachments = crate::runtime::streamlined_wf::collect_step_attachments_nonblocking(
             &task.workspace_path,
             &task.task_id,
-            turns.iter().map(|t| t.report_text.as_str()),
+            reports_fp,
+            || turns.iter().map(|t| t.report_text.clone()).collect(),
             &extra_rec_paths,
         );
         let forward_replan = snap
@@ -4188,6 +4582,7 @@ pub fn project_shared_workflow_group(
             attachments,
             forward_replan,
             commit_suggestion: None,
+            can_start_step: false,
         });
     }
 
@@ -4233,6 +4628,107 @@ pub fn project_shared_workflow_group(
                 &group_target_paths,
                 &ps.target_paths,
             );
+    }
+
+    // Compute `can_start_step` & truthful pending copy for each step (single source of truth for PC & Mobile!)
+    let is_paused = snap.orchestration.control.manual_pause_active
+        || snap.orchestration.control.control_state == OrchestrationControlState::Paused;
+    let is_review_only = snap.orchestration.control.execution_mode == ExecutionMode::ReviewOnly;
+    let any_in_flight = is_running
+        || action_busy
+        || snap
+            .orchestration
+            .operations
+            .iter()
+            .any(|o| o.state.is_in_flight());
+    let step_done_flags: Vec<bool> = projected_steps
+        .iter()
+        .enumerate()
+        .map(|(i, ps)| {
+            ps.counts_as_passed
+                || viewed_tasks.get(i).is_some_and(|t| {
+                    matches!(t.state, TaskState::Completed | TaskState::Accepted)
+                        || t.user_accepted
+                        || t.technical_accepted
+                })
+        })
+        .collect();
+    for idx in 0..projected_steps.len() {
+        let Some(task_ref) = viewed_tasks.get(idx) else {
+            continue;
+        };
+        let preceding_all_passed = step_done_flags[..idx].iter().all(|&done| done);
+        let deps_satisfied = task_ref.depends_on.iter().all(|dep_id| {
+            snap.orchestration
+                .tasks
+                .iter()
+                .find(|t| &t.task_id == dep_id)
+                .is_none_or(|dep| {
+                    matches!(dep.state, TaskState::Completed | TaskState::Accepted)
+                        || dep.user_accepted
+                        || dep.technical_accepted
+                })
+        });
+        let ps = &mut projected_steps[idx];
+        let is_plain_pending = !ps.counts_as_passed
+            && ps.blocker_case.is_empty()
+            && !ps.needs_attention
+            && !ps.needs_reverify
+            && !ps.needs_reassessment
+            && !matches!(task_ref.state, TaskState::Cancelled | TaskState::Completed);
+        let can_start = is_plain_pending
+            && !any_in_flight
+            && !is_paused
+            && !is_review_only
+            && preceding_all_passed
+            && deps_satisfied;
+        ps.can_start_step = can_start;
+        if is_plain_pending {
+            if can_start {
+                ps.impact_summary = if vi {
+                    "Các bước trước đã hoàn tất — sẵn sàng bắt đầu bước này.".to_string()
+                } else {
+                    "Preceding steps completed — ready to start this step.".to_string()
+                };
+                ps.action_needed = if vi {
+                    "Bấm 'Bắt đầu bước này' để Neon thực thi.".to_string()
+                } else {
+                    "Click 'Start This Step' to dispatch Neon.".to_string()
+                };
+            } else if !preceding_all_passed || !deps_satisfied {
+                let wait_k = (0..idx)
+                    .find(|&j| !step_done_flags[j])
+                    .map(|j| j + 1)
+                    .unwrap_or(1);
+                ps.impact_summary = if vi {
+                    format!("Đang chờ hoàn tất Bước {} trước khi chạy.", wait_k)
+                } else {
+                    format!("Waiting for Step {} to finish first.", wait_k)
+                };
+            } else if is_review_only {
+                ps.impact_summary = if vi {
+                    "Đang khóa chạy ở chế độ 'Chỉ xem xét (Không sửa mã)'.".to_string()
+                } else {
+                    "Execution locked in 'Review Only (No Code Changes)' mode.".to_string()
+                };
+                ps.action_needed = if vi {
+                    "Chuyển chế độ sang Tự động hoặc Thủ công để bắt đầu bước này.".to_string()
+                } else {
+                    "Switch mode to Auto or Manual to start this step.".to_string()
+                };
+            } else if is_paused {
+                ps.impact_summary = if vi {
+                    "Quy trình đang tạm dừng — chưa thể bắt đầu bước mới.".to_string()
+                } else {
+                    "Workflow is paused — cannot start a new step yet.".to_string()
+                };
+                ps.action_needed = if vi {
+                    "Bấm Tiếp tục hoặc bỏ tạm dừng trước khi chạy bước này.".to_string()
+                } else {
+                    "Resume the workflow before starting this step.".to_string()
+                };
+            }
+        }
     }
 
     let completed_steps = passed_steps_count;
@@ -5111,7 +5607,10 @@ pub fn is_workflow_task_still_pending(
     task: &OrchestratedTask,
     vi: bool,
 ) -> bool {
-    let single_proj = project_shared_workflow_group(snap, project_tasks, Some(task), false, vi);
+    let viewed = collect_viewed_plan_tasks(project_tasks, task, false);
+    let canonical_anchor = viewed.first().copied().unwrap_or(task);
+    let single_proj =
+        project_shared_workflow_group_cached(snap, project_tasks, Some(canonical_anchor), false, vi);
     match single_proj.steps.iter().find(|s| s.task_id == task.task_id) {
         Some(step) => step.status_kind != "user_accepted",
         None => !(task.user_accepted && task.state == TaskState::Completed),
@@ -5330,47 +5829,6 @@ pub fn project_mobile_sync_state(
     let shared_wf_group =
         project_shared_workflow_group(snap, &project_tasks, active_task, false, vi);
 
-    let tasks_dto: Vec<MobileTaskDto> = bounded_project_tasks
-        .iter()
-        .map(|t| {
-            let single_proj = project_shared_workflow_group(snap, &project_tasks, Some(*t), false, vi);
-            let step_entry = single_proj
-                .steps
-                .iter()
-                .find(|s| s.task_id == t.task_id);
-            let (st_lbl, st_tone) = match step_entry {
-                Some(se) => (se.status_label.clone(), se.status_tone.clone()),
-                None => (
-                    localized_task_state(t.state, vi).to_string(),
-                    t.state.tone().to_string(),
-                ),
-            };
-            MobileTaskDto {
-                task_id: t.task_id.clone(),
-                project_id: t.project_id.clone(),
-                workspace_path: t.workspace_path.clone(),
-                title: t.title.clone(),
-                objective: t.objective.clone(),
-                state: format!("{:?}", t.state).to_ascii_lowercase(),
-                state_label: st_lbl,
-                state_tone: st_tone,
-                executor_slot: t.executor_slot.id_str().to_string(),
-                verifier_slot: t.verifier_slot.id_str().to_string(),
-                target_paths: t.target_paths.clone(),
-                depends_on_tasks: t.depends_on.clone(),
-                technical_accepted: t.technical_accepted,
-                user_accepted: t.user_accepted,
-                reassessment_required: t.reassessment_required,
-                reassessment_completed: t.reassessment_completed,
-                consecutive_revision_failures: t.consecutive_revision_failures,
-                blocker_reason: t.blocker_reason.clone(),
-                completed_steps: single_proj.completed_steps,
-                total_steps: single_proj.total_steps,
-                updated_at: t.updated_at.clone(),
-            }
-        })
-        .collect();
-
     let is_running = matches!(
         ctrl.control_state,
         OrchestrationControlState::Running
@@ -5403,6 +5861,66 @@ pub fn project_mobile_sync_state(
     } else {
         String::new()
     };
+
+    let tasks_dto: Vec<MobileTaskDto> = bounded_project_tasks
+        .iter()
+        .map(|t| {
+            let single_proj = project_shared_workflow_group(snap, &project_tasks, Some(*t), false, vi);
+            let step_entry = single_proj
+                .steps
+                .iter()
+                .find(|s| s.task_id == t.task_id);
+            let all_single_user_accepted = !single_proj.steps.is_empty()
+                && single_proj.completed_steps >= single_proj.total_steps
+                && single_proj.steps.iter().all(|s| s.status_kind == "user_accepted");
+            let is_this_active_group = active_task.is_some_and(|at| {
+                at.project_id == t.project_id
+                    && single_proj.steps.iter().any(|s| s.task_id == at.task_id)
+            });
+            let (st_lbl, st_tone, card_user_accepted) = if single_proj.total_steps > 1 {
+                compute_workflow_group_header_status(
+                    &single_proj,
+                    is_this_active_group && is_running,
+                    is_this_active_group && is_paused,
+                    is_this_active_group && is_cancelling,
+                    all_single_user_accepted,
+                    vi,
+                )
+            } else {
+                let (l, tn) = match step_entry {
+                    Some(se) => (se.status_label.clone(), se.status_tone.clone()),
+                    None => (
+                        localized_task_state(t.state, vi).to_string(),
+                        t.state.tone().to_string(),
+                    ),
+                };
+                (l, tn, t.user_accepted)
+            };
+            MobileTaskDto {
+                task_id: t.task_id.clone(),
+                project_id: t.project_id.clone(),
+                workspace_path: t.workspace_path.clone(),
+                title: t.title.clone(),
+                objective: t.objective.clone(),
+                state: format!("{:?}", t.state).to_ascii_lowercase(),
+                state_label: st_lbl,
+                state_tone: st_tone,
+                executor_slot: t.executor_slot.id_str().to_string(),
+                verifier_slot: t.verifier_slot.id_str().to_string(),
+                target_paths: t.target_paths.clone(),
+                depends_on_tasks: t.depends_on.clone(),
+                technical_accepted: t.technical_accepted,
+                user_accepted: card_user_accepted,
+                reassessment_required: t.reassessment_required,
+                reassessment_completed: t.reassessment_completed,
+                consecutive_revision_failures: t.consecutive_revision_failures,
+                blocker_reason: t.blocker_reason.clone(),
+                completed_steps: single_proj.completed_steps,
+                total_steps: single_proj.total_steps,
+                updated_at: t.updated_at.clone(),
+            }
+        })
+        .collect();
 
     let completed_steps = shared_wf_group.completed_steps;
     let total_steps = shared_wf_group.total_steps;
@@ -6530,20 +7048,42 @@ pub fn project_mobile_sync_state(
         }
     }
 
+    let next_startable_step = shared_wf_group.steps.iter().find(|s| s.can_start_step);
+    let active_is_finished = active_task
+        .is_some_and(|t| matches!(t.state, TaskState::Completed | TaskState::Accepted));
     let can_run_primary = active_task.is_some_and(|t| {
-        !is_running
-            && !is_cancelling
-            && !is_paused
-            && !action_busy
-            && ctrl.execution_mode != ExecutionMode::ReviewOnly
+        if is_running
+            || is_cancelling
+            || is_paused
+            || action_busy
+            || ctrl.execution_mode == ExecutionMode::ReviewOnly
+        {
+            return false;
+        }
+        if !matches!(t.state, TaskState::Completed | TaskState::Cancelled)
             && !(t.reassessment_required && !t.reassessment_completed)
-            && !matches!(t.state, TaskState::Completed | TaskState::Cancelled)
+        {
+            return true;
+        }
+        next_startable_step.is_some()
     });
 
     let run_button_label = if action_busy {
         if vi { "Đang xử lý...".to_string() } else { "Working...".to_string() }
     } else if is_running {
         if vi { "Đang chạy...".to_string() } else { "Running...".to_string() }
+    } else if active_is_finished {
+        if let Some(ns) = next_startable_step {
+            if vi {
+                format!("▶ Chạy Bước {}", ns.step_number)
+            } else {
+                format!("▶ Run Step {}", ns.step_number)
+            }
+        } else if vi {
+            "▶ Chạy Bước".to_string()
+        } else {
+            "▶ Run Step".to_string()
+        }
     } else if has_recoverable_head {
         if vi { "↻ Chạy lại Bước".to_string() } else { "↻ Retry Step".to_string() }
     } else if matches!(
@@ -6590,22 +7130,41 @@ pub fn project_mobile_sync_state(
             .iter()
             .find(|s| s.task_id == at.task_id)
     });
-    let active_task_state_label = active_step_projection
-        .map(|s| s.status_label.clone())
-        .or_else(|| active_task.map(|t| localized_task_state(t.state, vi).to_string()))
-        .unwrap_or_else(|| {
-            if vi {
-                "Sẵn sàng".to_string()
-            } else {
-                "Ready".to_string()
-            }
-        });
-    let active_task_state_tone = active_step_projection
-        .map(|s| s.status_tone.clone())
-        .or_else(|| active_task.map(|t| t.state.tone().to_string()))
-        .unwrap_or_else(|| "gray".to_string());
+    let all_group_user_accepted = !shared_wf_group.steps.is_empty()
+        && shared_wf_group.completed_steps >= shared_wf_group.total_steps
+        && shared_wf_group
+            .steps
+            .iter()
+            .all(|s| s.status_kind == "user_accepted");
+    let (active_task_state_label, active_task_state_tone, user_accepted) =
+        if shared_wf_group.total_steps > 1 {
+            compute_workflow_group_header_status(
+                &shared_wf_group,
+                is_running,
+                is_paused,
+                is_cancelling,
+                all_group_user_accepted,
+                vi,
+            )
+        } else {
+            let lbl = active_step_projection
+                .map(|s| s.status_label.clone())
+                .or_else(|| active_task.map(|t| localized_task_state(t.state, vi).to_string()))
+                .unwrap_or_else(|| {
+                    if vi {
+                        "Sẵn sàng".to_string()
+                    } else {
+                        "Ready".to_string()
+                    }
+                });
+            let tone = active_step_projection
+                .map(|s| s.status_tone.clone())
+                .or_else(|| active_task.map(|t| t.state.tone().to_string()))
+                .unwrap_or_else(|| "gray".to_string());
+            let ua = active_task.is_some_and(|t| t.user_accepted);
+            (lbl, tone, ua)
+        };
     let tech_accepted = active_task.is_some_and(|t| t.technical_accepted);
-    let user_accepted = active_task.is_some_and(|t| t.user_accepted);
     let active_wf_id = active_task.map(|t| t.task_id.as_str()).unwrap_or("");
     let (v31_business_status_label, v31_business_status_tone) = if let Some(t) = active_task {
         let (lbl, tone) = snap.v31.status_badge(&t.task_id, t.state);

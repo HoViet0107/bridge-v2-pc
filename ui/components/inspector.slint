@@ -72,6 +72,7 @@ export component InspectorPanel inherits Rectangle {
     // Streamlined Unified Step Properties (Single Source of Truth)
     in property <string> streamlined-blocker-case: "";
     in property <string> streamlined-codex-explanation: "";
+    in property <bool> streamlined-can-start-step: false;
     in property <[StepAttachmentUiItem]> streamlined-attachments;
     in property <[StepTurnHistoryUiItem]> streamlined-turn-history;
     in property <StreamlinedReplanUiModel> streamlined-replan;
@@ -156,6 +157,7 @@ export component InspectorPanel inherits Rectangle {
     callback v31-reconcile-commit();
 
     // Streamlined 1-Click Callbacks
+    callback streamlined-start-step();
     callback streamlined-explain-permission();
     callback streamlined-approve-and-continue();
     callback streamlined-pause-step();
@@ -634,6 +636,21 @@ export component InspectorPanel inherits Rectangle {
                                         }
                                     }
 
+                                    // --- PENDING STEP: 1-click start button when preceding steps finished ---
+                                    if root.streamlined-can-start-step && root.streamlined-blocker-case == "": VerticalLayout {
+                                        spacing: 6px;
+                                        LightActionButton {
+                                            wrap-text: true;
+                                            icon: root.action-busy ? "refresh" : "play";
+                                            text: root.action-busy
+                                                ? (I18n.vi ? "Đang khởi chạy bước..." : "Starting step...")
+                                                : (I18n.vi ? "Bắt đầu bước này" : "Start This Step");
+                                            primary: true;
+                                            enabled: !root.action-busy;
+                                            clicked => { root.streamlined-start-step(); }
+                                        }
+                                    }
+
                                     // --- CASE A: Permission / Sensitive Scope Blocker (3 exact buttons, zero chat typing!) ---
                                     if root.streamlined-blocker-case == "permission": VerticalLayout {
                                         spacing: 6px;
@@ -1031,7 +1048,7 @@ export component InspectorPanel inherits Rectangle {
                                             }
                                         }
 
-                                        HorizontalLayout {
+                                        VerticalLayout {
                                             spacing: 6px;
                                             if root.streamlined-commit.files-count > 0: LightActionButton {
                                                 wrap-text: true;
