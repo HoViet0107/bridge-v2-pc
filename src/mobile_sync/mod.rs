@@ -223,6 +223,23 @@ fn compute_milestone_fingerprint(snap: &RuntimeSnapshot) -> u64 {
         ans.verdict.hash(&mut h);
     }
     snap.v31.last_mode_suggestion.map(|m| m.as_str()).hash(&mut h);
+    snap.streamlined.codex_explanations.len().hash(&mut h);
+    for (k, v) in &snap.streamlined.codex_explanations {
+        k.hash(&mut h);
+        v.len().hash(&mut h);
+    }
+    snap.streamlined.forward_replans.len().hash(&mut h);
+    for (k, v) in &snap.streamlined.forward_replans {
+        k.hash(&mut h);
+        v.new_total_steps.hash(&mut h);
+    }
+    snap.streamlined.committed_hashes.len().hash(&mut h);
+    for (k, v) in &snap.streamlined.committed_hashes {
+        k.hash(&mut h);
+        v.hash(&mut h);
+    }
+    snap.streamlined.dismissed_commits.len().hash(&mut h);
+    snap.streamlined.dismissed_replans.len().hash(&mut h);
     h.finish()
 }
 
@@ -1513,6 +1530,88 @@ impl MobileSyncController {
                     "state": state_opt.as_deref(),
                 }),
             );
+            return;
+        }
+
+        // 3B. Authenticated Step Output / Media File Delivery (`GET /api/v1/step-file?task_id=<str>&idx=<usize>`)
+        if req.method.eq_ignore_ascii_case("GET") && req.path == "/api/v1/step-file" {
+            let tid = req
+                .query
+                .get("task_id")
+                .map(|s| s.trim())
+                .unwrap_or("");
+            let idx = req
+                .query
+                .get("idx")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let snap = self.runtime.snapshot();
+            let Some(task) = snap.orchestration.tasks.iter().find(|t| t.task_id == tid) else {
+                let _ = write_http_json(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &json!({"ok": false, "message": "Không tìm thấy bước yêu cầu."}),
+                );
+                return;
+            };
+            let op_reports: Vec<&str> = snap
+                .orchestration
+                .operations
+                .iter()
+                .filter(|o| o.task_id == tid)
+                .map(|o| o.evidence_summary.as_str())
+                .collect();
+            let extra_paths: Vec<String> = snap
+                .v31
+                .recovery_sessions
+                .iter()
+                .filter(|r| r.workflow_id == tid)
+                .flat_map(|r| r.artifact_paths.iter().cloned())
+                .collect();
+            let atts = crate::runtime::streamlined_wf::collect_step_attachments(
+                &task.workspace_path,
+                tid,
+                op_reports,
+                &extra_paths,
+            );
+            let Some(att) = atts.get(idx) else {
+                let _ = write_http_json(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &json!({"ok": false, "message": "Không tìm thấy tệp đính kèm của bước."}),
+                );
+                return;
+            };
+            const MAX_SERVE_BYTES: u64 = 64 * 1024 * 1024;
+            if att.size_bytes > MAX_SERVE_BYTES {
+                let _ = write_http_json(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    &json!({"ok": false, "message": "Tệp vượt quá giới hạn truyền trực tiếp 64 MB."}),
+                );
+                return;
+            }
+            match std::fs::read(&att.local_path) {
+                Ok(bytes) => {
+                    let _ = write_http_binary(
+                        &mut stream,
+                        &att.mime_type,
+                        &att.file_name,
+                        &bytes,
+                    );
+                }
+                Err(err) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &json!({"ok": false, "message": format!("Không đọc được tệp: {}", err)}),
+                    );
+                }
+            }
             return;
         }
 
@@ -3066,6 +3165,96 @@ impl MobileSyncController {
                 Ok(("Đang đối soát trạng thái Slot...".into(), None))
             }
 
+            // ---------------- 2B. STREAMLINED 1-CLICK WORKFLOW ACTIONS ----------------
+            "streamlined_explain" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let exp = rt.streamlined_explain_permission(&tid)?;
+                Ok((exp.clone(), Some(json!({"task_id": tid, "explanation": exp}))))
+            }
+            "streamlined_approve_continue" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let live = payload
+                    .get("spawn_live_turn")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!cfg!(test));
+                let msg = rt.streamlined_approve_and_continue(&tid, live)?;
+                Ok((msg, Some(json!({"task_id": tid}))))
+            }
+            "streamlined_pause" => {
+                let tid = self
+                    .resolve_target_task_id(&snap, payload)
+                    .unwrap_or_else(|_| snap.orchestration.control.active_task_id.clone());
+                let msg = rt.streamlined_pause_step(&tid)?;
+                Ok((msg, Some(json!({"task_id": tid}))))
+            }
+            "streamlined_change_approach" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let live = payload
+                    .get("spawn_live_turn")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!cfg!(test));
+                let msg = rt.streamlined_change_approach_and_retry(&tid, live)?;
+                Ok((msg, Some(json!({"task_id": tid}))))
+            }
+            "streamlined_force_pass" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let live = payload
+                    .get("spawn_live_turn")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!cfg!(test));
+                let msg = rt.streamlined_force_pass_and_advance(&tid, live)?;
+                Ok((msg, Some(json!({"task_id": tid}))))
+            }
+            "streamlined_reconnect_continue" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let live = payload
+                    .get("spawn_live_turn")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!cfg!(test));
+                let msg = rt.streamlined_reconnect_and_continue(&tid, live)?;
+                Ok((msg, Some(json!({"task_id": tid}))))
+            }
+            "streamlined_propose_replan" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let dto = rt.streamlined_propose_forward_replan(&tid)?;
+                Ok((
+                    "Codex đã tạo đề xuất sửa lộ trình cho các bước tiếp theo.".into(),
+                    Some(serde_json::to_value(&dto).unwrap_or_else(|_| json!({}))),
+                ))
+            }
+            "streamlined_apply_replan" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let live = payload
+                    .get("spawn_live_turn")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!cfg!(test));
+                let msg = rt.streamlined_apply_forward_replan(&tid, None, live)?;
+                Ok((msg, Some(json!({"task_id": tid}))))
+            }
+            "streamlined_dismiss_replan" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                rt.streamlined_dismiss_forward_replan(&tid)?;
+                Ok(("Đã giữ nguyên lộ trình hiện tại.".into(), None))
+            }
+            "streamlined_luna_commit" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let custom_msg = payload
+                    .get("commit_message")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let sha = rt.streamlined_execute_designated_commit(&tid, custom_msg)?;
+                let short: String = sha.chars().take(8).collect();
+                Ok((
+                    format!("Đã lưu code cục bộ thành công (mã commit: {}, không push).", short),
+                    Some(json!({"task_id": tid, "commit_hash": sha})),
+                ))
+            }
+            "streamlined_dismiss_commit" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                rt.streamlined_dismiss_commit_suggestion(&tid);
+                Ok(("Đã tạm ẩn gợi ý commit.".into(), None))
+            }
+
             // ---------------- 3. AGENTS & GOVERNANCE ----------------
             "connect_slot" => {
                 let slot = Self::parse_slot_arg(payload, "slot_id")?;
@@ -4524,6 +4713,32 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, String
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn write_http_binary(
+    stream: &mut TcpStream,
+    content_type: &str,
+    file_name: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let safe_name: String = file_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let disp_name = if safe_name.is_empty() {
+        "evidence.bin"
+    } else {
+        safe_name.as_str()
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Disposition: inline; filename=\"{}\"\r\nCache-Control: private, max-age=60\r\nConnection: close\r\n\r\n",
+        content_type,
+        bytes.len(),
+        disp_name
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(bytes)?;
+    stream.flush()
 }
 
 fn write_http_json<T: Serialize>(

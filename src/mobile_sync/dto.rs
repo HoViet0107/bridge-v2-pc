@@ -440,6 +440,17 @@ pub struct MobileOriginalStepDto {
     pub turns: Vec<MobileWorkflowTurnDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_expansion: Option<MobileScopeExpansionDto>,
+    /// `"permission"` | `"verification_failed"` | `"disconnected"` | `""`
+    #[serde(default)]
+    pub blocker_case: String,
+    #[serde(default)]
+    pub codex_explanation_vi: String,
+    #[serde(default)]
+    pub attachments: Vec<crate::runtime::streamlined_wf::StepAttachmentDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_replan: Option<crate::runtime::streamlined_wf::ForwardReplanSuggestionDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_suggestion: Option<crate::runtime::streamlined_wf::CommitSuggestionDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1189,6 +1200,9 @@ pub fn collect_viewed_plan_tasks<'a>(
     // preserves contiguous legacy `[1/N]..[N/N]` plan boundaries even when newer/older tasks exist in the project!
     let mut ts_runs: Vec<Vec<&'a OrchestratedTask>> = Vec::new();
     for &t in project_tasks {
+        if t.task_id != active_task.task_id && t.blocker_reason.starts_with("[SUPERSEDED_REPLAN]") {
+            continue;
+        }
         if let Some(last_run) = ts_runs.last_mut() {
             if last_run[0].created_at == t.created_at {
                 last_run.push(t);
@@ -1239,14 +1253,16 @@ pub fn collect_viewed_plan_tasks<'a>(
 
     let sort_within_group = |mut tasks: Vec<&'a OrchestratedTask>| -> Vec<&'a OrchestratedTask> {
         tasks.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then_with(|| {
-                    let ia = strip_bracket_step_prefix(&a.title).0.map(|p| p.0).unwrap_or(0);
-                    let ib = strip_bracket_step_prefix(&b.title).0.map(|p| p.0).unwrap_or(0);
-                    ia.cmp(&ib)
-                })
-                .then_with(|| a.task_id.cmp(&b.task_id))
+            let ia = strip_bracket_step_prefix(&a.title).0.map(|p| p.0).unwrap_or(0);
+            let ib = strip_bracket_step_prefix(&b.title).0.map(|p| p.0).unwrap_or(0);
+            if ia > 0 && ib > 0 && ia != ib {
+                ia.cmp(&ib)
+            } else {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| ia.cmp(&ib))
+                    .then_with(|| a.task_id.cmp(&b.task_id))
+            }
         });
         tasks
     };
@@ -1829,9 +1845,47 @@ impl DiskShaWorkerPool {
     }
 }
 
-#[cfg(test)]
 pub fn disk_sha_completed_epoch() -> u64 {
     DISK_SHA_COMPLETED_EPOCH.load(Ordering::Relaxed)
+}
+
+/// Pre-seeds `disk_sha_cache` from an already-computed `(rel_path -> sha256)` manifest so UI & MobileSync
+/// never flicker through `Đang đối chiếu tệp` right after `Chốt đạt` or verification completion!
+pub fn warm_disk_sha_cache_from_manifest(
+    workspace_path: &str,
+    manifest: &std::collections::BTreeMap<String, String>,
+) {
+    let ws = Path::new(workspace_path.trim());
+    if !ws.is_dir() || manifest.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = disk_sha_cache().lock() {
+        for (rel, sha) in manifest {
+            if sha == "__EMPTY_DIR__" {
+                continue;
+            }
+            let abs = ws.join(rel);
+            let Ok(meta) = std::fs::metadata(&abs) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            if mtime_ns > 0 {
+                if guard.len() >= DISK_SHA_CACHE_MAX_ENTRIES {
+                    guard.clear();
+                }
+                guard.insert((abs, len, mtime_ns), DiskShaCacheEntry::Digest(sha.clone()));
+            }
+        }
+    }
 }
 
 fn memoized_disk_file_sha256(abs_path: &Path) -> DiskShaLookup {
@@ -1980,10 +2034,54 @@ enum PostVerificationStatus {
 fn evaluate_post_verification_evidence(
     task: &OrchestratedTask,
     task_ops: &[&RuntimeOperation],
-    _all_tasks: &[OrchestratedTask],
-    _all_ops: &[RuntimeOperation],
+    all_tasks: &[OrchestratedTask],
+    all_ops: &[RuntimeOperation],
     timeline: &HashMap<(String, String), Vec<(String, String)>>,
 ) -> PostVerificationStatus {
+    // Collect downstream dependent tasks in the same workflow that have already run at least one write turn:
+    // If Step 2 or Step 3 legitimately builds on a file from Step 1, Step 1's completion MUST remain intact!
+    let mut downstream_ids: HashSet<&str> = HashSet::new();
+    let mut frontier: Vec<&str> = vec![task.task_id.as_str()];
+    while let Some(cur) = frontier.pop() {
+        for dt in all_tasks {
+            if dt.task_id != task.task_id
+                && !downstream_ids.contains(dt.task_id.as_str())
+                && dt.depends_on.iter().any(|d| d == cur)
+            {
+                downstream_ids.insert(dt.task_id.as_str());
+                frontier.push(dt.task_id.as_str());
+            }
+        }
+    }
+    let ws_norm_for_ds = crate::governance::normalize_workspace_path(&task.workspace_path);
+    let superseded_by_downstream = |rel: &str| -> bool {
+        if downstream_ids.is_empty() {
+            return false;
+        }
+        let rel_norm = normalize_rel_workspace_key(&ws_norm_for_ds, rel);
+        all_tasks.iter().any(|dt| {
+            if !downstream_ids.contains(dt.task_id.as_str()) {
+                return false;
+            }
+            let targets_match = dt.target_paths.iter().any(|tp| {
+                let tp_norm = normalize_rel_workspace_key(&ws_norm_for_ds, tp);
+                target_rel_matches_observed(&tp_norm, &rel_norm)
+                    || target_rel_matches_observed(&rel_norm, &tp_norm)
+            });
+            if !targets_match {
+                return false;
+            }
+            dt.user_accepted
+                || dt.technical_accepted
+                || all_ops.iter().any(|o| {
+                    o.task_id == dt.task_id
+                        && o.kind.is_write_capable()
+                        && (o.state == OperationState::Completed
+                            || o.state.is_in_flight()
+                            || !o.post_snapshot_json.is_empty())
+                })
+        })
+    };
     let verified_at = task_ops
         .iter()
         .filter(|o| {
@@ -2057,7 +2155,7 @@ fn evaluate_post_verification_evidence(
                             }
                         }
                     }
-                    if is_modified {
+                    if is_modified && !superseded_by_downstream(rel_path) {
                         changed.push(rel_path.clone());
                     } else if is_missing {
                         missing_files.push(rel_path.clone());
@@ -2619,11 +2717,6 @@ pub fn project_shared_workflow_group(
     };
 
     let mut projected_steps = Vec::with_capacity(viewed_tasks.len());
-    let mut passed_steps_count = 0usize;
-    let mut attention_steps_count = 0usize;
-    let mut reverify_steps_count = 0usize;
-    let mut pending_steps_count = 0usize;
-    let mut first_attention: Option<(usize, String)> = None;
 
     for (idx, task) in viewed_tasks.iter().enumerate() {
         let step_number = idx + 1;
@@ -3136,6 +3229,20 @@ pub fn project_shared_workflow_group(
                     false,
                     false,
                 )
+            } else if task.user_accepted
+                && task.state == TaskState::Completed
+                && !checking_disk_evidence
+                && !requires_reverify_now
+            {
+                // Explicit user acceptance / DA3 force-pass ALWAYS takes precedence over older failed turns!
+                (
+                    "user_accepted",
+                    if vi { "Đã nghiệm thu" } else { "User Accepted" },
+                    "green",
+                    true,
+                    false,
+                    false,
+                )
             } else if needs_reassessment
                 || matches!(
                     task.state,
@@ -3218,19 +3325,6 @@ pub fn project_shared_workflow_group(
                     false,
                 )
             };
-
-        if counts_as_passed {
-            passed_steps_count += 1;
-        } else if needs_attention {
-            attention_steps_count += 1;
-            if first_attention.is_none() {
-                first_attention = Some((step_number, task.task_id.clone()));
-            }
-        } else if needs_reverify {
-            reverify_steps_count += 1;
-        } else {
-            pending_steps_count += 1;
-        }
 
         // Find the most informative diagnostic turn (latest failed verification/review, or latest blocked/completed turn)
         let diagnostic_turn = turns
@@ -3551,20 +3645,43 @@ pub fn project_shared_workflow_group(
                     a.action_kind == "modify_task_target_scope" && a.task_id == task.task_id
                 })
                 .collect();
+            let step_already_settled = counts_as_passed
+                || matches!(
+                    task.state,
+                    TaskState::Completed | TaskState::Cancelled | TaskState::Accepted
+                );
             let chosen = matching
                 .iter()
-                .find(|a| a.status == crate::governance::ApprovalStatus::Pending)
-                .or_else(|| {
-                    matching
-                        .iter()
-                        .find(|a| a.status == crate::governance::ApprovalStatus::Approved)
+                .find(|a| {
+                    a.status == crate::governance::ApprovalStatus::Pending && !step_already_settled
                 })
                 .or_else(|| {
-                    matching
-                        .iter()
-                        .find(|a| a.status == crate::governance::ApprovalStatus::Rejected)
+                    matching.iter().find(|a| {
+                        if a.status != crate::governance::ApprovalStatus::Approved
+                            || step_already_settled
+                        {
+                            return false;
+                        }
+                        // Only keep Approved scope expansion active while its repair op has NOT yet been dispatched!
+                        let consumed = a
+                            .conditions
+                            .iter()
+                            .find_map(|c| {
+                                crate::orchestration::plan::ScopeExpansionMetadata::decode_from_description(
+                                    &c.description,
+                                )
+                            })
+                            .and_then(|m| m.repair_dispatched_op_id)
+                            .is_some();
+                        !consumed
+                    })
                 })
-                .or_else(|| matching.first())
+                .or_else(|| {
+                    matching.iter().find(|a| {
+                        a.status == crate::governance::ApprovalStatus::Rejected
+                            && !step_already_settled
+                    })
+                })
                 .copied();
             let any_in_flight = snap.orchestration.control.active_execution_op_id.is_some()
                 || snap
@@ -3979,6 +4096,64 @@ pub fn project_shared_workflow_group(
             };
 
         let activity_count = turns.len();
+        let has_pending_perm = scope_expansion
+            .as_ref()
+            .is_some_and(|s| s.status == "pending" || s.status == "suggested")
+            || snap.governance.approvals.iter().any(|a| {
+                a.status == crate::governance::ApprovalStatus::Pending
+                    && (a.task_id == task.task_id
+                        || (a.task_id.is_empty()
+                            && a.action_kind == "write_workspace_source"
+                            && a.target_slot_id == task.executor_slot.id_str()))
+            })
+            || snap.v31.permission_requests.iter().any(|p| {
+                p.workflow_id == task.task_id && (p.status == "pending" || p.status == "needs_info")
+            });
+        let req_slot_disconnected = task_ops
+            .iter()
+            .find(|o| !matches!(o.state, OperationState::Completed | OperationState::Cancelled))
+            .is_some_and(|o| {
+                snap.slot(o.slot_id).connection_state
+                    != crate::adapters::SlotConnectionState::Connected
+            });
+        let blocker_case = if counts_as_passed || status_kind == "running" || status_kind == "pending" {
+            String::new()
+        } else if task.state == TaskState::SuspendedQuota
+            || (req_slot_disconnected && (needs_attention || status_kind == "turn_finished"))
+        {
+            "disconnected".to_string()
+        } else if has_pending_perm {
+            "permission".to_string()
+        } else if needs_attention || needs_reverify {
+            "verification_failed".to_string()
+        } else {
+            String::new()
+        };
+        let codex_explanation_vi = snap
+            .streamlined
+            .codex_explanations
+            .get(&task.task_id)
+            .cloned()
+            .unwrap_or_default();
+        let extra_rec_paths: Vec<String> = snap
+            .v31
+            .recovery_sessions
+            .iter()
+            .filter(|r| r.workflow_id == task.task_id)
+            .flat_map(|r| r.artifact_paths.iter().cloned())
+            .collect();
+        let attachments = crate::runtime::streamlined_wf::collect_step_attachments(
+            &task.workspace_path,
+            &task.task_id,
+            turns.iter().map(|t| t.report_text.as_str()),
+            &extra_rec_paths,
+        );
+        let forward_replan = snap
+            .streamlined
+            .forward_replans
+            .get(&task.task_id)
+            .cloned();
+
         projected_steps.push(MobileOriginalStepDto {
             step_number,
             task_id: task.task_id.clone(),
@@ -4008,10 +4183,58 @@ pub fn project_shared_workflow_group(
             activity_count,
             turns,
             scope_expansion,
+            blocker_case,
+            codex_explanation_vi,
+            attachments,
+            forward_replan,
+            commit_suggestion: None,
         });
     }
 
+    // Authoritative step counters computed directly from final `projected_steps` (zero drift!)
+    let mut passed_steps_count = 0usize;
+    let mut attention_steps_count = 0usize;
+    let mut reverify_steps_count = 0usize;
+    let mut pending_steps_count = 0usize;
+    let mut first_attention: Option<(usize, String)> = None;
+    for ps in &projected_steps {
+        if ps.counts_as_passed {
+            passed_steps_count += 1;
+        } else if ps.needs_attention {
+            attention_steps_count += 1;
+            if first_attention.is_none() {
+                first_attention = Some((ps.step_number, ps.task_id.clone()));
+            }
+        } else if ps.needs_reverify {
+            reverify_steps_count += 1;
+        } else {
+            pending_steps_count += 1;
+        }
+    }
+
     let total_steps = projected_steps.len();
+    let all_steps_passed = total_steps > 0 && passed_steps_count == total_steps;
+    let group_target_paths: Vec<String> = projected_steps
+        .iter()
+        .flat_map(|s| s.target_paths.iter().cloned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    for ps in &mut projected_steps {
+        ps.commit_suggestion =
+            crate::runtime::streamlined_wf::build_commit_suggestion_for_completed_step(
+                snap,
+                &ps.task_id,
+                ps.step_number,
+                total_steps,
+                &ps.title,
+                ps.counts_as_passed,
+                all_steps_passed,
+                &group_target_paths,
+                &ps.target_paths,
+            );
+    }
+
     let completed_steps = passed_steps_count;
     let (attention_step_number, attention_task_id, attention_callout) = match first_attention {
         Some((s_num, tid)) => (

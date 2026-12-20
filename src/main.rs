@@ -4251,6 +4251,8 @@ fn has_multiple_pending_groups(
     pending_tasks.len() > pending_in_anchor_group && pending_in_anchor_group > 0
 }
 
+#[allow(dead_code)]
+#[cfg(test)]
 fn extract_fix_proposal_for_turn(step_needs_attention: bool, is_current_diagnostic_turn: bool, text: &str) -> String {
     if !step_needs_attention || !is_current_diagnostic_turn {
         return String::new();
@@ -5691,17 +5693,25 @@ fn sync_runtime_projection(
         is_orchestrator: false,
         is_read_only: false,
     });
+    let primary_slot_count = SlotId::ALL
+        .iter()
+        .filter(|&&s| !s.is_orchestrator_slot())
+        .count();
     let connected_slots = SlotId::ALL
         .iter()
-        .filter(|&&s| snap.slot(s).connection_state == SlotConnectionState::Connected)
+        .filter(|&&s| !s.is_orchestrator_slot() && snap.slot(s).connection_state == SlotConnectionState::Connected)
         .count();
     ui.set_header_slot_summary_label(SharedString::from(format!(
         "{}/{} Slot",
         connected_slots,
-        SlotId::ALL.len()
+        primary_slot_count
     )));
     for (idx, &sid) in SlotId::ALL.iter().enumerate() {
         let sview = snap.slot(sid);
+        // Hide redundant 07/08 Orchestrator channels unless historical messages actually exist on them
+        if sid.is_orchestrator_slot() && sview.messages.is_empty() && target_slot_id != sid {
+            continue;
+        }
         conv_channels.push(ConversationChannelModel {
             id: SharedString::from(sid.id_str()),
             index_badge: SharedString::from(format!("{:02}", idx + 1)),
@@ -7395,13 +7405,10 @@ fn sync_orchestration_projection(
         let root_w: f32 = 220.0;
         let root_h: f32 = 98.0;
         let step_x: f32 = 294.0;
-        let step_w: f32 = 292.0;
+        let _step_w: f32 = 292.0;
         let step_h: f32 = 68.0;
         let step_stride_y: f32 = 82.0;
         let step_top_y: f32 = 56.0;
-        let turn_x: f32 = 640.0;
-        let turn_h: f32 = 54.0;
-        let turn_stride_y: f32 = 62.0;
 
         let steps_span_h = if shared_group.steps.is_empty() {
             step_h
@@ -7491,13 +7498,11 @@ fn sync_orchestration_projection(
         ));
 
         let mut computed_selected_idx: i32 = -1;
-        let mut expanded_step_center_y: Option<f32> = None;
 
         for (s_idx, step) in shared_group.steps.iter().enumerate() {
             let sy = step_top_y + (s_idx as f32) * step_stride_y;
             let is_expanded = !expanded_step_tid.is_empty() && step.task_id == expanded_step_tid;
-            let is_step_directly_selected =
-                !explicitly_deselected && is_expanded && selected_turn_id.is_empty();
+            let is_step_directly_selected = !explicitly_deselected && is_expanded;
 
             wf_edges.push(WorkflowEdgeModel {
                 from_x: root_x + root_w,
@@ -7587,9 +7592,6 @@ fn sync_orchestration_projection(
             if is_step_directly_selected {
                 computed_selected_idx = node_idx;
             }
-            if is_expanded {
-                expanded_step_center_y = Some(sy + step_h * 0.5);
-            }
 
             wf_nodes.push(WorkflowNodeModel {
                 id: SharedString::from(format!("step:{}", step.task_id)),
@@ -7634,158 +7636,9 @@ fn sync_orchestration_projection(
             ));
         }
 
-        // Render Column 3 Activity Turn Branch Cards for the currently expanded Original Step!
-        if let (Some(exp_step), Some(anchor_cy)) = (
-            shared_group.steps.iter().find(|s| s.task_id == expanded_step_tid),
-            expanded_step_center_y,
-        ) {
-            if !exp_step.turns.is_empty() {
-                let turns_span_h =
-                    ((exp_step.turns.len() - 1) as f32) * turn_stride_y + turn_h;
-                let turn_start_y = (anchor_cy - turns_span_h * 0.5).max(46.0);
-
-                for (t_idx, turn) in exp_step.turns.iter().enumerate() {
-                    let ty = turn_start_y + (t_idx as f32) * turn_stride_y;
-                    let is_this_turn_sel =
-                        !explicitly_deselected && !selected_turn_id.is_empty() && turn.turn_id == selected_turn_id;
-
-                    wf_edges.push(WorkflowEdgeModel {
-                        from_x: step_x + step_w,
-                        from_y: anchor_cy,
-                        to_x: turn_x,
-                        to_y: ty + turn_h * 0.5,
-                    });
-
-                    let turn_card_title = format!("{} · {}", turn.time_label, turn.action_label);
-                    let turn_card_sub = if !turn.operation_id.is_empty() {
-                        format!("{} · {}", turn.slot_name, turn.operation_id)
-                    } else {
-                        turn.slot_name.clone()
-                    };
-                    let turn_result_box = if turn.summary_line.trim().is_empty() {
-                        turn.headline.clone()
-                    } else {
-                        format!("{}\n{}", turn.headline, turn.summary_line)
-                    };
-                    let turn_time_meta = if turn.started_time_label != turn.ended_time_label
-                        && !turn.started_time_label.is_empty()
-                    {
-                        if vi {
-                            format!(
-                                "{} · Bắt đầu {} · Kết quả lúc {}",
-                                turn.slot_name, turn.started_time_label, turn.ended_time_label
-                            )
-                        } else {
-                            format!(
-                                "{} · Started {} · Result at {}",
-                                turn.slot_name, turn.started_time_label, turn.ended_time_label
-                            )
-                        }
-                    } else if vi {
-                        format!("{} · Ghi nhận lúc {}", turn.slot_name, turn.time_label)
-                    } else {
-                        format!("{} · Recorded at {}", turn.slot_name, turn.time_label)
-                    };
-                    let turn_proposal = extract_fix_proposal_for_turn(
-                        exp_step.needs_attention,
-                        exp_step.has_fix_proposal && turn.turn_id == exp_step.fix_proposal_turn_id,
-                        &turn.report_text,
-                    );
-                    let turn_op_kind = match turn.kind.as_str() {
-                        "frame_task_prompt" => OperationKind::FrameTaskPrompt,
-                        "survey_or_research" => OperationKind::SurveyOrResearch,
-                        "revise_implementation" => OperationKind::ReviseImplementation,
-                        "independent_verification" => OperationKind::IndependentVerification,
-                        "technical_review" => OperationKind::TechnicalReview,
-                        _ => OperationKind::ImplementChange,
-                    };
-                    let gate_lbl = localized_required_gate(turn_op_kind, vi);
-                    let _canvas_kind = OperationState::Completed.canvas_state_kind();
-                    let (ab, at) = match turn.assembly_mode.as_str() {
-                        "delta" => (
-                            if vi { "PAM02 · Tinh gọn Delta".to_string() } else { "PAM02 · Delta Context".to_string() },
-                            "green",
-                        ),
-                        "full" => (
-                            if vi { "PAM01 · Ngữ cảnh Đầy đủ".to_string() } else { "PAM01 · Full Context".to_string() },
-                            "blue",
-                        ),
-                        _ => (String::new(), "gray"),
-                    };
-                    let turn_ev_show = turn.evidence_key.is_empty()
-                        || !snap.hidden_translation_keys.contains(&turn.evidence_key);
-                    let turn_state_kind = if is_this_turn_sel {
-                        "turn-selected"
-                    } else {
-                        "turn"
-                    };
-
-                    let node_idx = wf_nodes.len() as i32;
-                    if is_this_turn_sel {
-                        computed_selected_idx = node_idx;
-                    }
-
-                    wf_nodes.push(WorkflowNodeModel {
-                        id: SharedString::from(turn.turn_id.as_str()),
-                        task_id: SharedString::from(turn.task_id.as_str()),
-                        title: SharedString::from(turn_card_title),
-                        subtitle: SharedString::from(turn_card_sub),
-                        x: turn_x,
-                        y: ty,
-                        state_kind: SharedString::from(turn_state_kind),
-                        status_label: SharedString::from(turn.outcome_label.as_str()),
-                        status_tone: SharedString::from(turn.outcome_tone.as_str()),
-                        agent_slot: SharedString::from(format!(
-                            "{} · Lượt {}/{}",
-                            turn.slot_name,
-                            t_idx + 1,
-                            exp_step.turns.len()
-                        )),
-                        dependencies: SharedString::from(turn_time_meta),
-                        required_gate: SharedString::from(if vi {
-                            format!(
-                                "Bước gốc {} · Mã thao tác: {} · Lần thử #{} · {}",
-                                exp_step.step_number,
-                                if turn.operation_id.is_empty() { "—" } else { turn.operation_id.as_str() },
-                                turn.attempt_index,
-                                gate_lbl
-                            )
-                        } else {
-                            format!(
-                                "Original step {} · Operation: {} · Attempt #{} · {}",
-                                exp_step.step_number,
-                                if turn.operation_id.is_empty() { "—" } else { turn.operation_id.as_str() },
-                                turn.attempt_index,
-                                gate_lbl
-                            )
-                        }),
-                        step_objective: SharedString::from(turn_result_box),
-                        objective: SharedString::from(if turn.has_report {
-                            turn.report_text.as_str()
-                        } else {
-                            turn.missing_report_note.as_str()
-                        }),
-                        has_outcome: turn.has_report,
-                        routing_badge: SharedString::from(turn.routing_badge.as_str()),
-                        routing_rationale: SharedString::from(turn_proposal),
-                        evidence_key: SharedString::from(turn.evidence_key.as_str()),
-                        is_translating: turn.is_translating,
-                        show_translation: turn_ev_show,
-                        translated_vi: SharedString::from(turn.translated_report_vi.as_str()),
-                        assembly_badge: SharedString::from(ab),
-                        assembly_tone: SharedString::from(at),
-                        is_blind_review: turn.is_blind_review,
-                        dispatched_prompt: SharedString::from(turn.prompt_text.as_str()),
-                    });
-                    rendered_meta.push((
-                        turn.turn_id.clone(),
-                        turn.task_id.clone(),
-                        turn_state_kind.to_string(),
-                        ty,
-                    ));
-                }
-            }
-        }
+        let _ = &selected_turn_id;
+        // Column 3 Activity Turn Branch Cards intentionally retired from Canvas!
+        // All turns are shown cleanly newest-first inside the collapsible "Xem lịch sử các lượt trước" section of the selected Step card.
 
         if let Ok(mut tree_st) = workflow_tree_ui_state().lock() {
             tree_st.rendered_nodes_meta = rendered_meta;
@@ -7795,34 +7648,19 @@ fn sync_orchestration_projection(
         let latest_revision_cause =
             extract_task_latest_revision_or_halt_reason(task, &task_ops, vi);
 
-        // Populate `Bảng thông tin` (`InspectorPanel`) for the currently inspected Original Step or Activity Turn!
+        // Populate `Chi tiết bước` (`InspectorPanel`) strictly from the selected Original Step (single source of truth!)
         ui.set_selected_node_index(computed_selected_idx);
         let inspected_step = shared_group
             .steps
             .iter()
             .find(|s| s.task_id == expanded_step_tid);
-        let inspected_turn = inspected_step.and_then(|s| {
-            if selected_turn_id.is_empty() {
-                None
-            } else {
-                s.turns.iter().find(|t| t.turn_id == selected_turn_id)
-            }
-        });
 
-        let selected_op_ref: Option<&orchestration::RuntimeOperation> = if let Some(it) = inspected_turn {
-            if it.task_id == task.task_id && !it.operation_id.is_empty() {
-                task_ops
-                    .iter()
-                    .copied()
-                    .find(|o| o.operation_id == it.operation_id)
+        let selected_op_ref: Option<&orchestration::RuntimeOperation> =
+            if expanded_step_tid == task.task_id {
+                find_recoverable_head_operation(&task_ops).map(|(_, op)| op)
             } else {
                 None
-            }
-        } else if expanded_step_tid == task.task_id {
-            find_recoverable_head_operation(&task_ops).map(|(_, op)| op)
-        } else {
-            None
-        };
+            };
 
         if computed_selected_idx >= 0
             && (computed_selected_idx as usize) < wf_nodes.len()
@@ -7832,27 +7670,111 @@ fn sync_orchestration_projection(
             let sp = inspected_step.unwrap();
             ui.set_has_selected_node(true);
             ui.set_selected_node(node);
-
-            if let Some(turn) = inspected_turn {
-                ui.set_inspector_step_heading(SharedString::from(if vi {
-                    format!(
-                        "Bước {} · {} ({})",
-                        sp.step_number, turn.action_label, turn.time_label
-                    )
-                } else {
-                    format!(
-                        "Step {} · {} ({})",
-                        sp.step_number, turn.action_label, turn.time_label
-                    )
-                }));
-                ui.set_inspector_step_agent(SharedString::from(turn.slot_name.as_str()));
+            ui.set_inspector_step_heading(SharedString::from(if vi {
+                format!("Bước {}: {}", sp.step_number, sp.title)
             } else {
-                ui.set_inspector_step_heading(SharedString::from(if vi {
-                    format!("Bước {}: {}", sp.step_number, sp.title)
+                format!("Step {}: {}", sp.step_number, sp.title)
+            }));
+            ui.set_inspector_step_agent(SharedString::from(sp.latest_actor.as_str()));
+
+            // Populate Streamlined Single-Box Step Models
+            ui.set_streamlined_blocker_case(SharedString::from(sp.blocker_case.as_str()));
+            ui.set_streamlined_codex_explanation(SharedString::from(
+                sp.codex_explanation_vi.as_str(),
+            ));
+
+            let att_items: Vec<StepAttachmentUiItem> = sp
+                .attachments
+                .iter()
+                .map(|att| {
+                    let (has_prev, prev_img) = if att.media_kind == "image" {
+                        match slint::Image::load_from_path(std::path::Path::new(&att.local_path)) {
+                            Ok(img) => (true, img),
+                            Err(_) => (false, slint::Image::default()),
+                        }
+                    } else {
+                        (false, slint::Image::default())
+                    };
+                    StepAttachmentUiItem {
+                        attachment_id: SharedString::from(att.attachment_id.as_str()),
+                        file_name: SharedString::from(att.file_name.as_str()),
+                        media_kind: SharedString::from(att.media_kind.as_str()),
+                        size_label: SharedString::from(att.size_label.as_str()),
+                        local_path: SharedString::from(att.local_path.as_str()),
+                        has_preview: has_prev,
+                        preview_image: prev_img,
+                    }
+                })
+                .collect();
+            ui.set_streamlined_attachments(ModelRc::new(VecModel::from(att_items)));
+
+            let turn_hist: Vec<StepTurnHistoryUiItem> = sp
+                .turns
+                .iter()
+                .rev()
+                .map(|t| StepTurnHistoryUiItem {
+                    time_label: SharedString::from(t.time_label.as_str()),
+                    actor_label: SharedString::from(t.slot_name.as_str()),
+                    action_label: SharedString::from(t.action_label.as_str()),
+                    outcome_label: SharedString::from(t.outcome_label.as_str()),
+                    outcome_tone: SharedString::from(t.outcome_tone.as_str()),
+                    summary: SharedString::from(if !t.summary_line.trim().is_empty() {
+                        t.summary_line.as_str()
+                    } else {
+                        t.headline.as_str()
+                    }),
+                })
+                .collect();
+            ui.set_streamlined_turn_history(ModelRc::new(VecModel::from(turn_hist)));
+
+            if let Some(ref rp) = sp.forward_replan {
+                let locked_txt = rp
+                    .locked_completed_steps
+                    .iter()
+                    .map(|l| format!("• {}", l))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let prop_txt = rp
+                    .proposed_tail_steps
+                    .iter()
+                    .map(|p| format!("• Bước {}: {}", p.step_number, p.title))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.set_streamlined_replan(StreamlinedReplanUiModel {
+                    has_value: true,
+                    task_id: SharedString::from(rp.anchor_task_id.as_str()),
+                    from_step: rp.from_step_number as i32,
+                    old_total: rp.old_total_steps as i32,
+                    new_total: rp.new_total_steps as i32,
+                    locked_steps_text: SharedString::from(locked_txt),
+                    proposed_steps_text: SharedString::from(prop_txt),
+                    reason_vi: SharedString::from(rp.reason_vi.as_str()),
+                });
+            } else {
+                ui.set_streamlined_replan(StreamlinedReplanUiModel::default());
+            }
+
+            if let Some(ref cs) = sp.commit_suggestion {
+                let staged_note = if !cs.already_staged_files.is_empty() {
+                    format!(
+                        "{} tệp đã có sẵn trong Git staged (Luna sẽ commit trực tiếp, không git add lại).",
+                        cs.already_staged_files.len()
+                    )
                 } else {
-                    format!("Step {}: {}", sp.step_number, sp.title)
-                }));
-                ui.set_inspector_step_agent(SharedString::from(sp.latest_actor.as_str()));
+                    String::new()
+                };
+                ui.set_streamlined_commit(StreamlinedCommitUiModel {
+                    has_value: true,
+                    task_id: SharedString::from(cs.task_id.as_str()),
+                    scope_label: SharedString::from(cs.scope_label.as_str()),
+                    commit_message: SharedString::from(cs.commit_message.as_str()),
+                    files_summary: SharedString::from(cs.designated_files.join(", ")),
+                    staged_note: SharedString::from(staged_note),
+                    luna_available: cs.luna_available,
+                    committed_hash: SharedString::from(cs.committed_hash.as_str()),
+                });
+            } else {
+                ui.set_streamlined_commit(StreamlinedCommitUiModel::default());
             }
 
             ui.set_inspector_step_targets(SharedString::from(if sp.target_paths.is_empty() {
@@ -8016,6 +7938,12 @@ fn sync_orchestration_projection(
             ui.set_scope_current_items(ModelRc::new(VecModel::from(Vec::<ScopePathItemModel>::new())));
             ui.set_scope_after_items(ModelRc::new(VecModel::from(Vec::<ScopePathItemModel>::new())));
             ui.set_scope_can_request_manual(false);
+            ui.set_streamlined_blocker_case(SharedString::new());
+            ui.set_streamlined_codex_explanation(SharedString::new());
+            ui.set_streamlined_attachments(ModelRc::new(VecModel::from(Vec::<StepAttachmentUiItem>::new())));
+            ui.set_streamlined_turn_history(ModelRc::new(VecModel::from(Vec::<StepTurnHistoryUiItem>::new())));
+            ui.set_streamlined_replan(StreamlinedReplanUiModel::default());
+            ui.set_streamlined_commit(StreamlinedCommitUiModel::default());
         }
         ui.set_workflow_nodes(ModelRc::new(VecModel::from(wf_nodes)));
         ui.set_workflow_edges(ModelRc::new(VecModel::from(wf_edges)));
@@ -8493,6 +8421,12 @@ fn sync_orchestration_projection(
         ui.set_workflow_nodes(ModelRc::new(VecModel::from(Vec::<WorkflowNodeModel>::new())));
         ui.set_workflow_edges(ModelRc::new(VecModel::from(Vec::<WorkflowEdgeModel>::new())));
         ui.set_has_selected_node(false);
+        ui.set_streamlined_blocker_case(SharedString::new());
+        ui.set_streamlined_codex_explanation(SharedString::new());
+        ui.set_streamlined_attachments(ModelRc::new(VecModel::from(Vec::<StepAttachmentUiItem>::new())));
+        ui.set_streamlined_turn_history(ModelRc::new(VecModel::from(Vec::<StepTurnHistoryUiItem>::new())));
+        ui.set_streamlined_replan(StreamlinedReplanUiModel::default());
+        ui.set_streamlined_commit(StreamlinedCommitUiModel::default());
         ui.set_selected_node(empty_workflow_node());
         ui.set_inspector_step_heading(SharedString::from(if vi {
             "Bước đang chọn"
@@ -12106,6 +12040,173 @@ fn main() -> Result<(), slint::PlatformError> {
                 sync_v31_projection(&ui, &rt.snapshot());
             }
         });
+    }
+
+    // Streamlined 1-Click Workflow Callbacks
+    {
+        let resolve_selected_step_tid = |rt: &RuntimeManager, ui: &MainWindow| -> String {
+            let sel = ui.get_selected_node();
+            if !sel.task_id.is_empty() && sel.state_kind.as_str() != "root" {
+                sel.task_id.to_string()
+            } else {
+                rt.snapshot().orchestration.control.active_task_id
+            }
+        };
+
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_explain_permission(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                if let Err(err) = rt.streamlined_explain_permission(&tid) {
+                    show_action_toast(&ui, "error", "Không thể giải thích", &err);
+                }
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_approve_and_continue(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                match rt.streamlined_approve_and_continue(&tid, true) {
+                    Ok(msg) => show_action_toast(&ui, "success", "Đã cấp quyền & chạy tiếp", &msg),
+                    Err(err) => show_action_toast(&ui, "error", "Chưa thể chạy tiếp", &err),
+                }
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_pause_step(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                match rt.streamlined_pause_step(&tid) {
+                    Ok(msg) => show_action_toast(&ui, "info", "Đã tạm dừng", &msg),
+                    Err(err) => show_action_toast(&ui, "error", "Lỗi tạm dừng", &err),
+                }
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_change_approach(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                match rt.streamlined_change_approach_and_retry(&tid, true) {
+                    Ok(msg) => show_action_toast(&ui, "info", "Đã đổi hướng sửa & chạy lại", &msg),
+                    Err(err) => show_action_toast(&ui, "error", "Chưa thể chạy lại", &err),
+                }
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_force_pass(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                match rt.streamlined_force_pass_and_advance(&tid, true) {
+                    Ok(msg) => show_action_toast(&ui, "success", "Đã chốt đạt bước", &msg),
+                    Err(err) => show_action_toast(&ui, "error", "Chưa thể chốt đạt", &err),
+                }
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_reconnect_continue(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                match rt.streamlined_reconnect_and_continue(&tid, true) {
+                    Ok(msg) => show_action_toast(&ui, "success", "Đã kết nối lại & chạy tiếp", &msg),
+                    Err(err) => show_action_toast(&ui, "error", "Chưa kết nối được", &err),
+                }
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_propose_replan(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                if let Err(err) = rt.streamlined_propose_forward_replan(&tid) {
+                    show_action_toast(&ui, "error", "Không thể tạo lộ trình mới", &err);
+                }
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_apply_replan(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                match rt.streamlined_apply_forward_replan(&tid, None, true) {
+                    Ok(msg) => show_action_toast(&ui, "success", "Đã áp dụng lộ trình mới", &msg),
+                    Err(err) => show_action_toast(&ui, "error", "Lỗi áp dụng lộ trình", &err),
+                }
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_dismiss_replan(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                let _ = rt.streamlined_dismiss_forward_replan(&tid);
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_luna_commit(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                match rt.streamlined_execute_designated_commit(&tid, None) {
+                    Ok(sha) => {
+                        let short: String = sha.chars().take(8).collect();
+                        show_action_toast(
+                            &ui,
+                            "success",
+                            "Luna đã lưu code cục bộ",
+                            &format!("Mã commit: {} (chỉ commit đúng tệp chỉ định, không push)", short),
+                        );
+                    }
+                    Err(err) => show_action_toast(&ui, "error", "Commit thất bại", &err),
+                }
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_dismiss_commit(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                rt.streamlined_dismiss_commit_suggestion(&tid);
+            });
+        }
+        {
+            ui.on_streamlined_open_attachment(move |local_path, reveal_folder| {
+                let p_str = local_path.to_string().replace('/', "\\");
+                if p_str.trim().is_empty() {
+                    return;
+                }
+                if reveal_folder {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(format!("/select,{}", p_str))
+                        .spawn();
+                } else {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        let _ = std::process::Command::new("cmd")
+                            .args(["/C", "start", "", &p_str])
+                            .creation_flags(0x0800_0000)
+                            .spawn();
+                    }
+                }
+            });
+        }
     }
     // Artifacts & Settings Callbacks
     {

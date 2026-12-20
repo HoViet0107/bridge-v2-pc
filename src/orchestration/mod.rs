@@ -526,6 +526,8 @@ impl OperationState {
         }
     }
 
+    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn canvas_state_kind(self) -> &'static str {
         match self {
             OperationState::Completed => "done",
@@ -3107,7 +3109,7 @@ impl OrchestrationEngine {
                 }
             }
             OperationKind::IndependentVerification => {
-                "- BLIND-FIRST READ-ONLY VERIFICATION (`CAP-P15` / `CAP-R37`): Executor prose self-assessment is intentionally withheld. Inspect the actual files on disk within Target Scope, verify against Objective & Candidate SHA-256 Manifest, and run non-destructive checks (do NOT edit source files).\n- End your response with an explicit final line: `VERDICT: PASS` or `VERDICT: FAIL — <concise reason>`."
+                "- BLIND-FIRST READ-ONLY VERIFICATION (`CAP-P15` / `CAP-R37`): Executor prose self-assessment is intentionally withheld. Inspect the actual files on disk within Target Scope, verify against Objective & Candidate SHA-256 Manifest, and run non-destructive checks (do NOT edit source files).\n- REAL RUNTIME & MEDIA EVIDENCE (`npm run dev` / app runner): When verifying UI, audio/TTS, video, export, or runtime features, launch or probe the real project dev/test runner (e.g. `npm run dev` / automated runner, strictly without modifying source files), capture real output evidence (screenshots `.png`/`.jpg`, audio `.wav`/`.mp3`, video `.mp4`, or output logs/files) into `.bridge/evidence/<TASK_ID>/` and list the exact relative file paths in your report so Bridge delivers those files directly to the user on PC and iPhone.\n- End your response with an explicit final line: `VERDICT: PASS` or `VERDICT: FAIL — <concise reason>`."
             }
             OperationKind::TechnicalReview => {
                 "- Mandatory Codex DA2 final technical review (read-only). Cross-check machine-observed diff + Candidate SHA-256 Manifest, Independent Verifier findings, and Executor summary against Target Scope.\n- End your response with an explicit final line: `VERDICT: APPROVE` or `VERDICT: REVISE — <concise findings>`."

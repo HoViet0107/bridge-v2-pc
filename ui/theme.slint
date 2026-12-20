@@ -584,3 +584,44 @@ export struct BusinessBannerModel {
     cta-kind: string,
     queue-count: int,
 }
+
+export struct StepAttachmentUiItem {
+    attachment-id: string,
+    file-name: string,
+    media-kind: string,
+    size-label: string,
+    local-path: string,
+    has-preview: bool,
+    preview-image: image,
+}
+
+export struct StepTurnHistoryUiItem {
+    time-label: string,
+    actor-label: string,
+    action-label: string,
+    outcome-label: string,
+    outcome-tone: string,
+    summary: string,
+}
+
+export struct StreamlinedReplanUiModel {
+    has-value: bool,
+    task-id: string,
+    from-step: int,
+    old-total: int,
+    new-total: int,
+    locked-steps-text: string,
+    proposed-steps-text: string,
+    reason-vi: string,
+}
+
+export struct StreamlinedCommitUiModel {
+    has-value: bool,
+    task-id: string,
+    scope-label: string,
+    commit-message: string,
+    files-summary: string,
+    staged-note: string,
+    luna-available: bool,
+    committed-hash: string,
+}

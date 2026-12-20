@@ -40,6 +40,10 @@ import {
     WorkflowPopoverItemModel,
     PcNotificationModel,
     BusinessBannerModel,
+    StepAttachmentUiItem,
+    StepTurnHistoryUiItem,
+    StreamlinedReplanUiModel,
+    StreamlinedCommitUiModel,
 } from "theme.slint";
 import { AppHeader } from "components/header.slint";
 import { NavSidebar } from "components/sidebar.slint";
@@ -334,6 +338,26 @@ export component MainWindow inherits Window {
     in-out property <string> orch-vcp-commit-summary: "";
     in-out property <string> write-holder-slot-id: "";
     in-out property <[PendingActionModel]> inspector-pending-actions;
+
+    // Streamlined Unified Step Properties & Callbacks
+    in-out property <string> streamlined-blocker-case: "";
+    in-out property <string> streamlined-codex-explanation: "";
+    in-out property <[StepAttachmentUiItem]> streamlined-attachments;
+    in-out property <[StepTurnHistoryUiItem]> streamlined-turn-history;
+    in-out property <StreamlinedReplanUiModel> streamlined-replan;
+    in-out property <StreamlinedCommitUiModel> streamlined-commit;
+    callback streamlined-explain-permission();
+    callback streamlined-approve-and-continue();
+    callback streamlined-pause-step();
+    callback streamlined-change-approach();
+    callback streamlined-force-pass();
+    callback streamlined-reconnect-continue();
+    callback streamlined-propose-replan();
+    callback streamlined-apply-replan();
+    callback streamlined-dismiss-replan();
+    callback streamlined-luna-commit();
+    callback streamlined-dismiss-commit();
+    callback streamlined-open-attachment(string, bool);
 
     // Orchestration Control & Status
     in-out property <string> orch-control-label: "READY";
@@ -1322,6 +1346,24 @@ export component MainWindow inherits Window {
                     root.run-repair-after-scope(root.scope-expansion.task-id, root.scope-expansion.approval-id);
                 }
                 open-manual-scope-modal => { root.open-manual-scope-modal(); }
+                streamlined-blocker-case: root.streamlined-blocker-case;
+                streamlined-codex-explanation: root.streamlined-codex-explanation;
+                streamlined-attachments: root.streamlined-attachments;
+                streamlined-turn-history: root.streamlined-turn-history;
+                streamlined-replan: root.streamlined-replan;
+                streamlined-commit: root.streamlined-commit;
+                streamlined-explain-permission => { root.streamlined-explain-permission(); }
+                streamlined-approve-and-continue => { root.streamlined-approve-and-continue(); }
+                streamlined-pause-step => { root.streamlined-pause-step(); }
+                streamlined-change-approach => { root.streamlined-change-approach(); }
+                streamlined-force-pass => { root.streamlined-force-pass(); }
+                streamlined-reconnect-continue => { root.streamlined-reconnect-continue(); }
+                streamlined-propose-replan => { root.streamlined-propose-replan(); }
+                streamlined-apply-replan => { root.streamlined-apply-replan(); }
+                streamlined-dismiss-replan => { root.streamlined-dismiss-replan(); }
+                streamlined-luna-commit => { root.streamlined-luna-commit(); }
+                streamlined-dismiss-commit => { root.streamlined-dismiss-commit(); }
+                streamlined-open-attachment(p, rev) => { root.streamlined-open-attachment(p, rev); }
             }
         }
 

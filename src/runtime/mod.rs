@@ -1,5 +1,6 @@
 pub mod bridge_docs;
 pub mod commit_luna;
+pub mod streamlined_wf;
 pub mod v31_ops;
 pub mod translator;
 
@@ -594,6 +595,7 @@ pub struct RuntimeSnapshot {
     pub auto_transition_in_flight: bool,
     pub cached_fs: CachedWorkspaceFsInfo,
     pub v31: v31_ops::V31RuntimeState,
+    pub streamlined: streamlined_wf::StreamlinedRuntimeState,
 }
 
 impl RuntimeSnapshot {
@@ -912,6 +914,7 @@ impl RuntimeInner {
                 auto_transition_in_flight: false,
                 cached_fs: initial_cached_fs,
                 v31: v31_ops::V31RuntimeState::from_store(store),
+                streamlined: streamlined_wf::StreamlinedRuntimeState::default(),
             },
             governance,
             orchestration,
@@ -11522,6 +11525,20 @@ impl RuntimeManager {
             };
             if !g.orchestration.control.manual_pause_active {
                 g.orchestration.control.control_state = OrchestrationControlState::Idle;
+                let next_dep_tid = g
+                    .orchestration
+                    .tasks
+                    .iter()
+                    .find(|dt| {
+                        dt.depends_on.iter().any(|d| d == &task_rec.task_id)
+                            && matches!(dt.state, TaskState::Ready | TaskState::InProgress)
+                    })
+                    .map(|dt| dt.task_id.clone());
+                if let Some(ntid) = next_dep_tid {
+                    if g.orchestration.control.active_task_id == task_rec.task_id {
+                        g.orchestration.control.active_task_id = ntid;
+                    }
+                }
             }
             g.orchestration.control.last_feedback = feedback.clone();
             g.orchestration.control.updated_at = now;
@@ -13052,6 +13069,187 @@ impl OrchestrationRuntimeCtx {
                             .await;
                     }
                     return;
+                }
+
+                // Streamlined 2-Stage Live Step Loop + Ring 1 Safe Companion Auto-Scope:
+                // 1) If a live verification turn paused ONLY for safe Ring-1 companion files (`.test.*`, `.spec.*`, `.d.ts`,
+                //    or same-feature-subfolder sibling files), auto-approve & expand scope immediately so the user isn't bothered!
+                // 2) If Carbon `IndependentVerification` PASSED cleanly (`WaitingTechnicalAcceptance`), auto-complete any
+                //    redundant trailing `TechnicalReview` op so each step completes cleanly in 2 stages (`Neon -> Carbon`)
+                //    and `step_next_orchestration` immediately advances to the next step!
+                if enforce_live_zero_change_gate && st == OperationState::Completed {
+                    let ring1_auto_scope: Option<(String, String, Vec<String>)> = {
+                        let g = ctx.inner.lock().unwrap();
+                        let op_tid = g
+                            .orchestration
+                            .operation(&op_id)
+                            .map(|o| o.task_id.clone())
+                            .unwrap_or_default();
+                        if !op_tid.is_empty()
+                            && g.orchestration.control.execution_mode.auto_continues_after_operation()
+                            && !g.orchestration.control.manual_pause_active
+                        {
+                            let task_opt = g.orchestration.task(&op_tid).cloned();
+                            let pending_ap = g.governance.snapshot().approvals.into_iter().find(|a| {
+                                a.action_kind == "modify_task_target_scope"
+                                    && a.task_id == op_tid
+                                    && a.status == ApprovalStatus::Pending
+                            });
+                            if let (Some(t), Some(ap)) = (task_opt, pending_ap) {
+                                let add_paths: Vec<String> = ap
+                                    .conditions
+                                    .iter()
+                                    .flat_map(|c| c.allowed_path_prefixes.iter().cloned())
+                                    .collect();
+                                if streamlined_wf::is_safe_companion_scope_addition(
+                                    &t.workspace_path,
+                                    &t.target_paths,
+                                    &add_paths,
+                                ) {
+                                    Some((op_tid, ap.approval_id, add_paths))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((auto_tid, auto_ap_id, auto_paths)) = ring1_auto_scope {
+                        let (retired_for_store, new_ops_for_store, task_for_store, ap_for_store) = {
+                            let mut g = ctx.inner.lock().unwrap();
+                            let now_auto = Utc::now().to_rfc3339();
+                            let ap_res = g
+                                .governance
+                                .decide_approval(
+                                    &auto_ap_id,
+                                    ApprovalActor::CodexBoundedMediation,
+                                    ApprovalStatus::Approved,
+                                    None,
+                                    &format!(
+                                        "Codex tự động mở thêm tệp phụ an toàn cùng tính năng: [{}]",
+                                        auto_paths.join(", ")
+                                    ),
+                                )
+                                .ok();
+                            let _ = g
+                                .orchestration
+                                .modify_task_target_paths(&auto_tid, &auto_paths, &[]);
+                            let t_upd = if let Some(t) = g.orchestration.task_mut(&auto_tid) {
+                                t.state = TaskState::InProgress;
+                                t.blocker_reason.clear();
+                                t.updated_at = now_auto.clone();
+                                Some(t.clone())
+                            } else {
+                                None
+                            };
+                            let mut retired = Vec::new();
+                            let has_queued_write = g.orchestration.operations.iter().any(|o| {
+                                o.task_id == auto_tid
+                                    && o.kind.is_write_capable()
+                                    && o.state.is_queue_dispatchable()
+                            });
+                            let new_ops = if !has_queued_write {
+                                g.orchestration
+                                    .enqueue_bounded_revision_cycle(&auto_tid, &op_id)
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            for op in &mut g.orchestration.operations {
+                                if op.task_id == auto_tid && op.state == OperationState::Blocked {
+                                    op.state = OperationState::Queued;
+                                    op.blocker_reason.clear();
+                                    op.updated_at = now_auto.clone();
+                                    retired.push(op.clone());
+                                }
+                            }
+                            g.sync_governance_snapshot();
+                            g.sync_orchestration_snapshot();
+                            (retired, new_ops, t_upd, ap_res)
+                        };
+                        if let Some(ref ap) = ap_for_store {
+                            let _ = ctx.store.upsert_governance_approval(ap);
+                        }
+                        if let Some(ref t) = task_for_store {
+                            let _ = ctx.store.upsert_orchestrated_task(t);
+                        }
+                        for op in &retired_for_store {
+                            let _ = ctx.store.upsert_orchestration_operation(op);
+                        }
+                        for op in &new_ops_for_store {
+                            let _ = ctx.store.upsert_orchestration_operation(op);
+                        }
+                        ctx.emit();
+                    }
+
+                    // Auto-complete redundant trailing `TechnicalReview` right after Carbon `IndependentVerification` PASS!
+                    let auto_completed_step: Option<(OrchestratedTask, Vec<RuntimeOperation>)> = {
+                        let mut g = ctx.inner.lock().unwrap();
+                        let just_finished_ver = g.orchestration.operation(&op_id).and_then(|o| {
+                            if o.kind == OperationKind::IndependentVerification
+                                && o.state == OperationState::Completed
+                            {
+                                Some(o.task_id.clone())
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(v_tid) = just_finished_ver {
+                            let waiting_tech = g
+                                .orchestration
+                                .task(&v_tid)
+                                .is_some_and(|t| t.state == TaskState::WaitingTechnicalAcceptance);
+                            if waiting_tech {
+                                let now_tr = Utc::now().to_rfc3339();
+                                let mut retired_trs = Vec::new();
+                                for op in &mut g.orchestration.operations {
+                                    if op.task_id == v_tid
+                                        && op.kind == OperationKind::TechnicalReview
+                                        && !matches!(
+                                            op.state,
+                                            OperationState::Completed | OperationState::Cancelled
+                                        )
+                                    {
+                                        op.state = OperationState::Completed;
+                                        op.stop_confirmed = true;
+                                        op.waiting_reason = None;
+                                        op.blocker_reason.clear();
+                                        op.evidence_summary =
+                                            "Tự động hoàn tất bước sau khi Carbon kiểm chứng độc lập ĐẠT.\nVERDICT: APPROVE"
+                                                .into();
+                                        op.updated_at = now_tr.clone();
+                                        retired_trs.push(op.clone());
+                                    }
+                                }
+                                let t_saved = if let Some(t) = g.orchestration.task_mut(&v_tid) {
+                                    t.technical_accepted = true;
+                                    t.state = TaskState::Accepted;
+                                    t.blocker_reason.clear();
+                                    t.updated_at = now_tr;
+                                    Some(t.clone())
+                                } else {
+                                    None
+                                };
+                                g.sync_orchestration_snapshot();
+                                t_saved.map(|t| (t, retired_trs))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((ref t_done, ref tr_ops)) = auto_completed_step {
+                        let _ = ctx.store.upsert_orchestrated_task(t_done);
+                        for op in tr_ops {
+                            let _ = ctx.store.upsert_orchestration_operation(op);
+                        }
+                        streamlined_wf::invalidate_commit_probe_cache();
+                        ctx.emit();
+                    }
                 }
 
                 let should_auto_continue = {
