@@ -3149,7 +3149,7 @@ impl RuntimeManager {
             };
             if id.trim().is_empty() {
                 return Err(format!(
-                    "No existing session bound to {} to verify on reconnect; select or create a session first.",
+                    "Chưa có phiên nào gắn với {}. Hãy bấm '+ Tạo phiên mới...' hoặc 'Chọn phiên khác...' để tạo/gắn phiên lần đầu.",
                     slot_id.display_name()
                 ));
             }
@@ -3160,6 +3160,17 @@ impl RuntimeManager {
         // Atomic transition directly inside `spawn_slot_connect(..., is_reconnect = true)` —
         // eliminates the Phase 2 self-deadlock where `reconnect` pre-set `Reconnecting` and `connect` returned early!
         self.spawn_slot_connect(slot_id, workspace, Some(target_id), true, None)
+    }
+
+    /// Surfaces an explicit UI/connect error directly on the slot card so no failure is ever silently swallowed.
+    pub fn record_slot_error(&self, slot_id: SlotId, message: String) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            let s = g.snapshot.slot_mut(slot_id);
+            s.error = Some(message.clone());
+            g.push_event("SLOT-ERR", slot_id.display_name(), message, "Error");
+        }
+        self.emit();
     }
 
     /// Single atomic connection launcher guaranteeing every attempt reaches a terminal state.

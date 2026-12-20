@@ -786,9 +786,20 @@ export component AgentsPage inherits VerticalLayout {
                                     }
                                     HorizontalLayout {
                                         spacing: 8px;
-                                        LightActionButton {
-                                            text: I18n.vi ? "Khôi phục phiên (Resume)" : "Resume Session";
+                                        if root.selected-agent.session-id == "": LightActionButton {
+                                            text: root.selected-agent.is-connecting
+                                                ? (I18n.vi ? "Đang tạo & kết nối..." : "Creating & Connecting...")
+                                                : (I18n.vi ? "+ Tạo & kết nối phiên Orchestrator" : "+ Create & Connect Orchestrator");
                                             primary: true;
+                                            enabled: !root.selected-agent.is-busy && !root.selected-agent.is-connecting && !root.action-busy;
+                                            clicked => { root.create-new-session(root.selected-agent-index); }
+                                        }
+                                        if root.selected-agent.session-id != "": LightActionButton {
+                                            text: root.selected-agent.is-connecting
+                                                ? (I18n.vi ? "Đang khôi phục..." : "Resuming...")
+                                                : (I18n.vi ? "Khôi phục phiên (Resume)" : "Resume Session");
+                                            primary: true;
+                                            enabled: !root.selected-agent.is-busy && !root.selected-agent.is-connecting && !root.action-busy;
                                             clicked => { root.reconnect-slot(root.selected-agent-index); }
                                         }
                                         LightActionButton {

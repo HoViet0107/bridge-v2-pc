@@ -10115,12 +10115,17 @@ fn main() -> Result<(), slint::PlatformError> {
             let snap = rt.snapshot();
             let slot = snap.slot(slot_id);
             let prov_str = slot.provider.as_str();
-            let has_favs = snap.favorites.iter().any(|f| f.provider == prov_str);
+            let has_usable_favs = snap.favorites.iter().any(|f| {
+                f.provider == prov_str
+                    && !snap
+                        .assigned_slot_for(slot.provider, &f.session_id)
+                        .is_some_and(|owner| owner != slot_id)
+            });
             {
                 let mut p = pk.lock().unwrap();
                 p.open = true;
                 p.slot_id = slot_id;
-                p.tab = if has_favs { 0 } else { 1 };
+                p.tab = if has_usable_favs { 0 } else { 1 };
                 p.search_query.clear();
                 p.selected_session_id = slot.selected_session_id.clone();
             }
@@ -10360,7 +10365,10 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let rt = Arc::clone(&runtime);
         ui.on_connect_slot(move |idx| {
-            let _ = rt.connect_slot(SlotId::from_index(idx), current_workspace(&rt));
+            let sid = SlotId::from_index(idx);
+            if let Err(err) = rt.connect_slot(sid, current_workspace(&rt)) {
+                rt.record_slot_error(sid, err);
+            }
         });
     }
 
@@ -10374,7 +10382,10 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let rt = Arc::clone(&runtime);
         ui.on_reconnect_slot(move |idx| {
-            let _ = rt.reconnect_slot(SlotId::from_index(idx), current_workspace(&rt));
+            let sid = SlotId::from_index(idx);
+            if let Err(err) = rt.reconnect_slot(sid, current_workspace(&rt)) {
+                rt.record_slot_error(sid, err);
+            }
         });
     }
 
