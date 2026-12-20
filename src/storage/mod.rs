@@ -1094,11 +1094,64 @@ impl StateStore {
                 status TEXT NOT NULL DEFAULT 'pending',
                 grant_id TEXT NOT NULL DEFAULT '',
                 created_at_ms INTEGER NOT NULL,
-                decided_at_ms INTEGER
+                decided_at_ms INTEGER,
+                meta_json TEXT NOT NULL DEFAULT '{}'
+            );
+
+            CREATE TABLE IF NOT EXISTS v31_codex_proposals (
+                proposal_id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                step_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                payload_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS v31_quality_reports (
+                report_id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL DEFAULT '',
+                step_id TEXT NOT NULL DEFAULT '',
+                scope TEXT NOT NULL,
+                verdict TEXT NOT NULL,
+                needs_reverify INTEGER NOT NULL DEFAULT 0,
+                payload_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS v31_recovery_sessions (
+                recovery_session_id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                step_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'running',
+                payload_json TEXT NOT NULL,
+                started_at_ms INTEGER NOT NULL,
+                finished_at_ms INTEGER
             );
             ",
         )
         .map_err(|e| format!("Failed initializing Bridge V2 SQLite schema: {}", e))?;
+
+        // Additive non-destructive column check for `v31_permission_requests.meta_json`
+        // (keeps `CURRENT_SCHEMA_VERSION = 10` so rollback to RC3 remains 100% safe!).
+        let has_perm_meta: bool = {
+            let mut stmt = tx
+                .prepare("PRAGMA table_info(v31_permission_requests)")
+                .map_err(|e| format!("Failed inspecting v31_permission_requests columns: {}", e))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| format!("Failed reading v31_permission_requests columns: {}", e))?
+                .filter_map(Result::ok)
+                .collect();
+            cols.iter().any(|c| c == "meta_json")
+        };
+        if !has_perm_meta {
+            tx.execute(
+                "ALTER TABLE v31_permission_requests ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'",
+                [],
+            )
+            .map_err(|e| format!("Failed migrating v31_permission_requests.meta_json: {}", e))?;
+        }
 
         // Ensure v4 column `assigned_role` exists on migrated v1/v2/v3 databases without touching existing rows.
         let has_assigned_role: bool = {
@@ -6246,12 +6299,13 @@ impl StateStore {
     ) -> Result<(), String> {
         let conn = self.connect()?;
         let scope_json = serde_json::to_string(&req.file_scope).unwrap_or_else(|_| "[]".into());
+        let meta_json = serde_json::to_string(&req.meta_for_storage()).unwrap_or_else(|_| "{}".into());
         conn.execute(
             "INSERT INTO v31_permission_requests
              (request_id, workflow_id, stage_id, step_id, orchestrator_slot_id, orchestrator_agent,
               required_op, file_scope_json, command_spec, gui_required, ttl_minutes, reason, status,
-              grant_id, created_at_ms, decided_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+              grant_id, created_at_ms, decided_at_ms, meta_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(request_id) DO UPDATE SET
                status = excluded.status,
                ttl_minutes = excluded.ttl_minutes,
@@ -6259,7 +6313,8 @@ impl StateStore {
                reason = excluded.reason,
                command_spec = excluded.command_spec,
                file_scope_json = excluded.file_scope_json,
-               decided_at_ms = excluded.decided_at_ms",
+               decided_at_ms = excluded.decided_at_ms,
+               meta_json = excluded.meta_json",
             params![
                 req.request_id,
                 req.workflow_id,
@@ -6277,6 +6332,7 @@ impl StateStore {
                 req.grant_id,
                 req.created_at_ms,
                 req.decided_at_ms,
+                meta_json,
             ],
         )
         .map_err(|e| format!("Failed upserting v31_permission_requests: {}", e))?;
@@ -6291,7 +6347,7 @@ impl StateStore {
             .prepare(
                 "SELECT request_id, workflow_id, stage_id, step_id, orchestrator_slot_id, orchestrator_agent,
                         required_op, file_scope_json, command_spec, gui_required, ttl_minutes, reason, status,
-                        grant_id, created_at_ms, decided_at_ms
+                        grant_id, created_at_ms, decided_at_ms, COALESCE(meta_json, '{}')
                  FROM v31_permission_requests ORDER BY created_at_ms DESC",
             )
             .map_err(|e| format!("Failed querying v31_permission_requests: {}", e))?;
@@ -6299,6 +6355,9 @@ impl StateStore {
             .query_map([], |r| {
                 let scope_s: String = r.get(7)?;
                 let gui_i: i64 = r.get(9)?;
+                let meta_s: String = r.get(16)?;
+                let meta: crate::runtime::v31_ops::V31PermissionRequestMeta =
+                    serde_json::from_str(&meta_s).unwrap_or_default();
                 Ok(crate::runtime::v31_ops::V31PermissionRequest {
                     request_id: r.get(0)?,
                     workflow_id: r.get(1)?,
@@ -6316,10 +6375,152 @@ impl StateStore {
                     grant_id: r.get(13)?,
                     created_at_ms: r.get(14)?,
                     decided_at_ms: r.get(15)?,
+                    work_description: meta.work_description,
+                    machine_name: meta.machine_name,
+                    workspace_root: meta.workspace_root,
+                    file_reasons: meta.file_reasons,
+                    approved_files: meta.approved_files,
+                    scope_limits: meta.scope_limits,
+                    impact_if_denied: meta.impact_if_denied,
+                    more_info_note: meta.more_info_note,
+                    dedup_key: meta.dedup_key,
                 })
             })
             .map_err(|e| format!("Failed mapping v31_permission_requests: {}", e))?;
         Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn v31_upsert_codex_proposal(
+        &self,
+        prop: &crate::orchestration::v31_hardening::CodexProposalRecord,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        let payload_json = serde_json::to_string(prop).unwrap_or_else(|_| "{}".into());
+        conn.execute(
+            "INSERT INTO v31_codex_proposals
+             (proposal_id, workflow_id, step_id, status, payload_json, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(proposal_id) DO UPDATE SET
+               status = excluded.status,
+               payload_json = excluded.payload_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                prop.proposal_id,
+                prop.workflow_id,
+                prop.step_id,
+                prop.status,
+                payload_json,
+                prop.created_at_ms,
+                prop.updated_at_ms,
+            ],
+        )
+        .map_err(|e| format!("Failed upserting v31_codex_proposals: {}", e))?;
+        Ok(())
+    }
+
+    pub fn v31_list_all_codex_proposals(
+        &self,
+    ) -> Result<Vec<crate::orchestration::v31_hardening::CodexProposalRecord>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM v31_codex_proposals ORDER BY updated_at_ms DESC")
+            .map_err(|e| format!("Failed querying v31_codex_proposals: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed mapping v31_codex_proposals: {}", e))?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter_map(|s| serde_json::from_str(&s).ok())
+            .collect())
+    }
+
+    pub fn v31_upsert_quality_report(
+        &self,
+        rep: &crate::orchestration::v31_hardening::QualityReportRecord,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        let payload_json = serde_json::to_string(rep).unwrap_or_else(|_| "{}".into());
+        conn.execute(
+            "INSERT INTO v31_quality_reports
+             (report_id, workflow_id, step_id, scope, verdict, needs_reverify, payload_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(report_id) DO UPDATE SET
+               verdict = excluded.verdict,
+               needs_reverify = excluded.needs_reverify,
+               payload_json = excluded.payload_json",
+            params![
+                rep.report_id,
+                rep.workflow_id,
+                rep.step_id,
+                rep.scope.as_key(),
+                rep.verdict.as_key(),
+                if rep.needs_reverify { 1i64 } else { 0i64 },
+                payload_json,
+                rep.created_at_ms,
+            ],
+        )
+        .map_err(|e| format!("Failed upserting v31_quality_reports: {}", e))?;
+        Ok(())
+    }
+
+    pub fn v31_list_all_quality_reports(
+        &self,
+    ) -> Result<Vec<crate::orchestration::v31_hardening::QualityReportRecord>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM v31_quality_reports ORDER BY created_at_ms DESC")
+            .map_err(|e| format!("Failed querying v31_quality_reports: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed mapping v31_quality_reports: {}", e))?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter_map(|s| serde_json::from_str(&s).ok())
+            .collect())
+    }
+
+    pub fn v31_upsert_recovery_session(
+        &self,
+        rs: &crate::runtime::v31_ops::V31RecoverySession,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        let payload_json = serde_json::to_string(rs).unwrap_or_else(|_| "{}".into());
+        conn.execute(
+            "INSERT INTO v31_recovery_sessions
+             (recovery_session_id, workflow_id, step_id, status, payload_json, started_at_ms, finished_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(recovery_session_id) DO UPDATE SET
+               status = excluded.status,
+               payload_json = excluded.payload_json,
+               finished_at_ms = excluded.finished_at_ms",
+            params![
+                rs.recovery_session_id,
+                rs.workflow_id,
+                rs.step_id,
+                rs.status,
+                payload_json,
+                rs.started_at_ms,
+                rs.finished_at_ms,
+            ],
+        )
+        .map_err(|e| format!("Failed upserting v31_recovery_sessions: {}", e))?;
+        Ok(())
+    }
+
+    pub fn v31_list_all_recovery_sessions(
+        &self,
+    ) -> Result<Vec<crate::runtime::v31_ops::V31RecoverySession>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM v31_recovery_sessions ORDER BY started_at_ms DESC")
+            .map_err(|e| format!("Failed querying v31_recovery_sessions: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed mapping v31_recovery_sessions: {}", e))?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter_map(|s| serde_json::from_str(&s).ok())
+            .collect())
     }
 
     pub fn v31_find_latest_commit_hash(&self, candidate_id: &str) -> Result<Option<String>, String> {

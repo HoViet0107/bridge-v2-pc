@@ -512,6 +512,108 @@ pub struct MobileWorkflowsDto {
     pub v31_commit_candidate: Option<V31CommitCandidateDto>,
     #[serde(default)]
     pub v31_flowcard_answer: Option<V31FlowcardAnswerDto>,
+    #[serde(default)]
+    pub v31_flowcard_projection: Option<V31FlowcardProjectionDto>,
+    #[serde(default)]
+    pub v31_codex_proposals: Vec<V31CodexProposalDto>,
+    #[serde(default)]
+    pub v31_quality_reports: Vec<V31QualityReportDto>,
+    #[serde(default)]
+    pub v31_luna_runtime_available: bool,
+    #[serde(default)]
+    pub v31_workflow_commit_eligible: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V31FlowcardProjectionDto {
+    pub workflow_id: String,
+    pub stage_id: String,
+    pub stage_title: String,
+    pub step_id: String,
+    pub step_title: String,
+    pub turn_count: u32,
+    pub state_key: String,
+    pub state_label: String,
+    pub state_tone: String,
+    pub primary_action_key: String,
+    pub primary_action_label: String,
+    pub doing_summary: String,
+    pub achieved_summary: String,
+    pub missing_summary: String,
+    pub problem_summary: String,
+    pub impact_summary: String,
+    pub codex_proposal_summary: String,
+    pub next_user_action: String,
+    pub technical_details: String,
+    pub workflow_commit_eligible: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V31ProductOptionDto {
+    pub option_id: String,
+    pub title: String,
+    pub description: String,
+    pub impact: String,
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V31CodexProposalDto {
+    pub proposal_id: String,
+    pub workflow_id: String,
+    pub stage_id: String,
+    pub step_id: String,
+    pub category_key: String,
+    pub category_label: String,
+    pub is_hypothesis: bool,
+    pub root_cause_or_hypothesis: String,
+    pub recommended_option: String,
+    pub rationale: String,
+    pub recommended_agent: String,
+    pub required_permissions: Vec<String>,
+    pub proposed_files: Vec<String>,
+    pub impact: String,
+    pub expected_outcome: String,
+    pub resume_condition: String,
+    pub product_options: Vec<V31ProductOptionDto>,
+    pub selected_option_id: String,
+    pub status: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V31QualityFindingDto {
+    pub finding_id: String,
+    pub category_key: String,
+    pub category_label: String,
+    pub severity: String,
+    pub title: String,
+    pub evidence: String,
+    pub file_path: String,
+    pub impact: String,
+    pub proposed_fix: String,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V31QualityReportDto {
+    pub report_id: String,
+    pub workflow_id: String,
+    pub stage_id: String,
+    pub step_id: String,
+    pub scope_key: String,
+    pub scope_label: String,
+    pub scope_target: String,
+    pub category_labels: Vec<String>,
+    pub verdict_key: String,
+    pub verdict_label: String,
+    pub verdict_tone: String,
+    pub summary: String,
+    pub findings: Vec<V31QualityFindingDto>,
+    pub needs_reverify: bool,
+    pub proposed_plan_summary: String,
+    pub source_digests_count: usize,
+    pub created_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -546,6 +648,22 @@ pub struct V31PermissionRequestDto {
     pub grant_id: String,
     pub created_at_ms: i64,
     pub decided_at_ms: Option<i64>,
+    #[serde(default)]
+    pub work_description: String,
+    #[serde(default)]
+    pub machine_name: String,
+    #[serde(default)]
+    pub workspace_root: String,
+    #[serde(default)]
+    pub file_reasons: BTreeMap<String, String>,
+    #[serde(default)]
+    pub approved_files: Vec<String>,
+    #[serde(default)]
+    pub scope_limits: String,
+    #[serde(default)]
+    pub impact_if_denied: String,
+    #[serde(default)]
+    pub more_info_note: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -4669,7 +4787,7 @@ fn project_slot_dto(
         needs_ownership_reconcile,
         history_has_more: view.history_has_more,
         history_loading: view.history_loading,
-        is_orchestrator: sid.is_orchestrator_slot(),
+        is_orchestrator: view.is_orchestrator || sid.is_orchestrator_slot(),
         is_read_only: sid.is_read_only_channel(),
         supports_session_recovery: view.supports_session_recovery,
         runtime_capabilities_label: view.runtime_capabilities_label.clone(),
@@ -6386,6 +6504,14 @@ pub fn project_mobile_sync_state(
             grant_id: p.grant_id.clone(),
             created_at_ms: p.created_at_ms,
             decided_at_ms: p.decided_at_ms,
+            work_description: p.work_description.clone(),
+            machine_name: p.machine_name.clone(),
+            workspace_root: p.workspace_root.clone(),
+            file_reasons: p.file_reasons.clone(),
+            approved_files: p.approved_files.clone(),
+            scope_limits: p.scope_limits.clone(),
+            impact_if_denied: p.impact_if_denied.clone(),
+            more_info_note: p.more_info_note.clone(),
         })
         .collect();
     let v31_recovery_sessions: Vec<V31RecoverySessionDto> = snap
@@ -6503,6 +6629,142 @@ pub fn project_mobile_sync_state(
             text: a.text.clone(),
             created_at_ms: a.created_at_ms,
         });
+    let proj_raw = if !active_wf_id.is_empty() {
+        Some(crate::runtime::v31_ops::project_flowcard_view(
+            snap,
+            active_wf_id,
+            "",
+        ))
+    } else {
+        None
+    };
+    let v31_workflow_commit_eligible = proj_raw
+        .as_ref()
+        .is_some_and(|p| p.workflow_commit_eligible);
+    let v31_flowcard_projection = proj_raw.map(|p| V31FlowcardProjectionDto {
+        workflow_id: p.workflow_id,
+        stage_id: p.stage_id,
+        stage_title: p.stage_title,
+        step_id: p.step_id,
+        step_title: p.step_title,
+        turn_count: p.turn_count,
+        state_key: p.state_key,
+        state_label: p.state_label,
+        state_tone: p.state_tone,
+        primary_action_key: p.primary_action_key,
+        primary_action_label: p.primary_action_label,
+        doing_summary: p.doing_summary,
+        achieved_summary: p.achieved_summary,
+        missing_summary: p.missing_summary,
+        problem_summary: p.problem_summary,
+        impact_summary: p.impact_summary,
+        codex_proposal_summary: p.codex_proposal_summary,
+        next_user_action: p.next_user_action,
+        technical_details: p.technical_details,
+        workflow_commit_eligible: p.workflow_commit_eligible,
+    });
+    let v31_codex_proposals: Vec<V31CodexProposalDto> = snap
+        .v31
+        .codex_proposals
+        .iter()
+        .filter(|p| active_wf_id.is_empty() || p.workflow_id == active_wf_id)
+        .take(12)
+        .map(|p| V31CodexProposalDto {
+            proposal_id: p.proposal_id.clone(),
+            workflow_id: p.workflow_id.clone(),
+            stage_id: p.stage_id.clone(),
+            step_id: p.step_id.clone(),
+            category_key: p.category.as_key().to_string(),
+            category_label: p.category.label_vi().to_string(),
+            is_hypothesis: p.is_hypothesis,
+            root_cause_or_hypothesis: p.root_cause_or_hypothesis.clone(),
+            recommended_option: p.recommended_option.clone(),
+            rationale: p.rationale.clone(),
+            recommended_agent: p.recommended_agent.clone(),
+            required_permissions: p.required_permissions.clone(),
+            proposed_files: p.proposed_files.clone(),
+            impact: p.impact.clone(),
+            expected_outcome: p.expected_outcome.clone(),
+            resume_condition: p.resume_condition.clone(),
+            product_options: p
+                .product_options
+                .iter()
+                .map(|o| V31ProductOptionDto {
+                    option_id: o.option_id.clone(),
+                    title: o.title.clone(),
+                    description: o.description.clone(),
+                    impact: o.impact.clone(),
+                    recommended: o.recommended,
+                })
+                .collect(),
+            selected_option_id: p.selected_option_id.clone(),
+            status: p.status.clone(),
+            created_at_ms: p.created_at_ms,
+        })
+        .collect();
+    let v31_quality_reports: Vec<V31QualityReportDto> = snap
+        .v31
+        .quality_reports
+        .iter()
+        .filter(|r| active_wf_id.is_empty() || r.workflow_id.is_empty() || r.workflow_id == active_wf_id)
+        .take(15)
+        .map(|r| V31QualityReportDto {
+            report_id: r.report_id.clone(),
+            workflow_id: r.workflow_id.clone(),
+            stage_id: r.stage_id.clone(),
+            step_id: r.step_id.clone(),
+            scope_key: r.scope.as_key().to_string(),
+            scope_label: r.scope.label_vi().to_string(),
+            scope_target: r.scope_target.clone(),
+            category_labels: r
+                .categories
+                .iter()
+                .map(|c| c.label_vi().to_string())
+                .collect(),
+            verdict_key: r.verdict.as_key().to_string(),
+            verdict_label: r.verdict.label_vi().to_string(),
+            verdict_tone: r.verdict.tone().to_string(),
+            summary: r.summary.clone(),
+            findings: r
+                .findings
+                .iter()
+                .map(|f| V31QualityFindingDto {
+                    finding_id: f.finding_id.clone(),
+                    category_key: f.category.as_key().to_string(),
+                    category_label: f.category.label_vi().to_string(),
+                    severity: f.severity.clone(),
+                    title: f.title.clone(),
+                    evidence: f.evidence.clone(),
+                    file_path: f.file_path.clone(),
+                    impact: f.impact.clone(),
+                    proposed_fix: f.proposed_fix.clone(),
+                    confirmed: f.confirmed,
+                })
+                .collect(),
+            needs_reverify: r.needs_reverify,
+            proposed_plan_summary: r.proposed_plan_summary.clone(),
+            source_digests_count: r.source_digests.len(),
+            created_at_ms: r.created_at_ms,
+        })
+        .collect();
+    let v31_luna_runtime_available = snap
+        .codex_env
+        .availability
+        .as_ref()
+        .is_some_and(|a| {
+            a.available
+                && a.available_models.iter().any(|m| {
+                    let id_low = m.id.to_ascii_lowercase();
+                    let name_low = m.display_name.to_ascii_lowercase();
+                    (id_low == crate::orchestration::v31_hardening::LUNA_MODEL_ID
+                        || id_low.contains("luna")
+                        || name_low.contains("luna"))
+                        && (m.supported_efforts.is_empty()
+                            || m.supported_efforts.iter().any(|e| {
+                                e.eq_ignore_ascii_case(crate::orchestration::v31_hardening::LUNA_EFFORT)
+                            }))
+                })
+        });
 
     let workflows = MobileWorkflowsDto {
         control_state: format!("{:?}", ctrl.control_state).to_ascii_lowercase(),
@@ -6559,6 +6821,11 @@ pub fn project_mobile_sync_state(
         v31_open_defects,
         v31_commit_candidate,
         v31_flowcard_answer,
+        v31_flowcard_projection,
+        v31_codex_proposals,
+        v31_quality_reports,
+        v31_luna_runtime_available,
+        v31_workflow_commit_eligible,
     };
 
     // Governance rules, approvals & ownerships

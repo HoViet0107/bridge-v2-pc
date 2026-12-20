@@ -33,6 +33,7 @@ pub enum GeneralChatMode {
     #[default]
     Exchange,
     Survey,
+    QualityCheck,
     Plan,
     AdjustPlan,
 }
@@ -42,6 +43,7 @@ impl GeneralChatMode {
         match self {
             Self::Exchange => "exchange",
             Self::Survey => "survey",
+            Self::QualityCheck => "quality_check",
             Self::Plan => "plan",
             Self::AdjustPlan => "adjust_plan",
         }
@@ -51,6 +53,7 @@ impl GeneralChatMode {
         match self {
             Self::Exchange => "Trao đổi",
             Self::Survey => "Khảo sát",
+            Self::QualityCheck => "Kiểm tra chất lượng",
             Self::Plan => "Lập kế hoạch",
             Self::AdjustPlan => "Điều chỉnh kế hoạch",
         }
@@ -59,6 +62,9 @@ impl GeneralChatMode {
     pub fn from_str_lossy(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "survey" | "khảo sát" => Self::Survey,
+            "quality_check" | "quality" | "kiểm tra chất lượng" | "kiểm tra bảo mật" => {
+                Self::QualityCheck
+            }
             "plan" | "lập kế hoạch" => Self::Plan,
             "adjust_plan" | "điều chỉnh kế hoạch" => Self::AdjustPlan,
             _ => Self::Exchange,
@@ -70,7 +76,7 @@ pub fn is_writable_chat_channel(channel_id: &str) -> bool {
     channel_id.trim().eq_ignore_ascii_case("general")
 }
 
-/// Suggests (never forces!) a mode switch when user asks for planning/survey/adjustment while in `Exchange`.
+/// Suggests (never forces!) a mode switch when user asks for planning/survey/quality/adjustment while in `Exchange`.
 pub fn suggested_mode_switch_for_text(mode: GeneralChatMode, text: &str) -> Option<GeneralChatMode> {
     if mode != GeneralChatMode::Exchange {
         return None;
@@ -81,6 +87,14 @@ pub fn suggested_mode_switch_for_text(mode: GeneralChatMode, text: &str) -> Opti
         || lower.contains("thêm bước")
     {
         return Some(GeneralChatMode::AdjustPlan);
+    }
+    if lower.contains("kiểm tra chất lượng")
+        || lower.contains("kiểm tra bảo mật")
+        || lower.contains("rà soát lỗi")
+        || lower.contains("đánh giá bảo mật")
+        || lower.contains("audit code")
+    {
+        return Some(GeneralChatMode::QualityCheck);
     }
     if lower.contains("lập kế hoạch")
         || lower.contains("tạo workflow")
@@ -344,9 +358,13 @@ fn norm_rel_path(raw: &str) -> Result<String, &'static str> {
 pub(crate) fn norm_agent_id(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "carbon" | "slot4" | "slot-4" => "carbon".to_string(),
-        "carbon orchestrator" | "carbon_orch" | "carbon-orch" => "carbon_orch".to_string(),
+        "carbon orchestrator" | "carbon_orch" | "carbon-orch" | "carbon_orchestrator" => {
+            "carbon_orch".to_string()
+        }
         "neon" | "slot3" | "slot-3" => "neon".to_string(),
-        "neon orchestrator" | "neon_orch" | "neon-orch" => "neon_orch".to_string(),
+        "neon orchestrator" | "neon_orch" | "neon-orch" | "neon_orchestrator" => {
+            "neon_orch".to_string()
+        }
         other => other.to_string(),
     }
 }
@@ -739,39 +757,577 @@ pub fn evaluate_substantive_progress(
 #[serde(rename_all = "snake_case")]
 pub enum BlockerCategory {
     None,
-    ToolGapGui,
+    CodeError,
+    SecurityBug,
     OutOfScope,
-    ProductPolicy,
     WaitingPermission,
+    ToolGapGui,
+    MissingVerificationEnv,
+    MissingEvidence,
+    ProductPolicy,
+    ToolRuntimeError,
     Disconnected,
     WriteConflict,
     NoSubstantiveProgress,
-    CodeError,
-    MissingEvidence,
     Cancelled,
+    Unknown,
 }
 
 impl BlockerCategory {
     /// Only actual failed fix/verify iterations count toward `MAX_NO_PROGRESS_ATTEMPTS = 3`.
+    /// Waiting for permissions, product decisions, tool/runtime recovery, disconnects, conflicts,
+    /// or unknown root causes NEVER count as failed code-fix attempts.
     pub fn counts_as_failed_attempt(self) -> bool {
-        matches!(self, Self::CodeError | Self::MissingEvidence)
+        matches!(
+            self,
+            Self::CodeError | Self::SecurityBug | Self::MissingEvidence
+        )
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::CodeError => "code_error",
+            Self::SecurityBug => "security_bug",
+            Self::OutOfScope => "out_of_scope",
+            Self::WaitingPermission => "waiting_permission",
+            Self::ToolGapGui => "tool_gap_gui",
+            Self::MissingVerificationEnv => "missing_verification_env",
+            Self::MissingEvidence => "missing_evidence",
+            Self::ProductPolicy => "product_policy",
+            Self::ToolRuntimeError => "tool_runtime_error",
+            Self::Disconnected => "disconnected",
+            Self::WriteConflict => "write_conflict",
+            Self::NoSubstantiveProgress => "no_substantive_progress",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
     }
 
     pub fn label_vi(self) -> &'static str {
         match self {
-            Self::None => "Không có chặn",
-            Self::ToolGapGui => "Thiếu khả năng thao tác GUI",
-            Self::OutOfScope => "Vượt phạm vi tệp",
-            Self::ProductPolicy => "Chờ quyết định sản phẩm",
-            Self::WaitingPermission => "Chờ cấp quyền",
-            Self::Disconnected => "Mất kết nối",
-            Self::WriteConflict => "Xung đột khóa ghi workspace",
-            Self::NoSubstantiveProgress => "Dừng cố định 3/3 lượt không tiến triển",
-            Self::CodeError => "Có lỗi mã nguồn",
+            Self::None => "Không có điểm chặn",
+            Self::CodeError => "Lỗi mã nguồn hoặc logic",
+            Self::SecurityBug => "Lỗi bảo mật",
+            Self::OutOfScope => "Thiếu phạm vi tệp",
+            Self::WaitingPermission => "Thiếu quyền thực thi",
+            Self::ToolGapGui => "Thiếu quyền thao tác giao diện",
+            Self::MissingVerificationEnv => "Thiếu môi trường kiểm chứng",
             Self::MissingEvidence => "Thiếu bằng chứng kiểm chứng",
+            Self::ProductPolicy => "Cần quyết định sản phẩm",
+            Self::ToolRuntimeError => "Lỗi công cụ hoặc môi trường chạy",
+            Self::Disconnected => "Mất kết nối",
+            Self::WriteConflict => "Xung đột với công việc khác",
+            Self::NoSubstantiveProgress => "Không có tiến triển sau 3 lượt liên tiếp",
             Self::Cancelled => "Đã hủy",
+            Self::Unknown => "Nguyên nhân chưa xác định",
         }
     }
+}
+
+/// Pure, non-fabricating blocker classifier used by Codex before routing any next step.
+/// Returns `(category, is_hypothesis)`. Never invents a concrete root cause when evidence is absent.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_blocker_from_signals(
+    report_text: &str,
+    disconnected: bool,
+    has_write_conflict: bool,
+    has_scope_request: bool,
+    has_pending_perm: bool,
+    has_security_defect: bool,
+    has_missing_evidence: bool,
+    has_product_question: bool,
+) -> (BlockerCategory, bool) {
+    if disconnected {
+        return (BlockerCategory::Disconnected, false);
+    }
+    if has_write_conflict {
+        return (BlockerCategory::WriteConflict, false);
+    }
+    if has_product_question {
+        return (BlockerCategory::ProductPolicy, false);
+    }
+    if has_security_defect {
+        return (BlockerCategory::SecurityBug, false);
+    }
+    if has_scope_request {
+        return (BlockerCategory::OutOfScope, false);
+    }
+    let low = report_text.to_lowercase();
+    if low.contains("quyết định sản phẩm")
+        || low.contains("product decision")
+        || low.contains("chính sách sản phẩm")
+        || low.contains("basic/voice")
+        || low.contains("chọn phương án")
+    {
+        return (BlockerCategory::ProductPolicy, false);
+    }
+    if low.contains("bảo mật")
+        || low.contains("security")
+        || low.contains("cve")
+        || low.contains("xss")
+        || low.contains("sql injection")
+        || low.contains("lộ bí mật")
+        || low.contains("token leak")
+    {
+        return (BlockerCategory::SecurityBug, false);
+    }
+    if low.contains("gui")
+        || low.contains("giao diện thật")
+        || low.contains("không thể thao tác chuột")
+        || low.contains("không thể mở ứng dụng")
+        || low.contains("electron window")
+        || low.contains("máy thật")
+    {
+        return (BlockerCategory::ToolGapGui, false);
+    }
+    if low.contains("ngoài phạm vi")
+        || low.contains("out of scope")
+        || low.contains("mở rộng phạm vi")
+        || low.contains("target_paths")
+    {
+        return (BlockerCategory::OutOfScope, false);
+    }
+    if low.contains("thiếu môi trường")
+        || low.contains("missing environment")
+        || low.contains("chưa cài")
+        || low.contains("no macos")
+        || low.contains("không có thiết bị")
+    {
+        return (BlockerCategory::MissingVerificationEnv, false);
+    }
+    if has_pending_perm
+        || low.contains("thiếu quyền")
+        || low.contains("permission denied")
+        || low.contains("chưa cấp quyền")
+    {
+        return (BlockerCategory::WaitingPermission, false);
+    }
+    if low.contains("runtime error")
+        || low.contains("crash")
+        || low.contains("exit code")
+        || low.contains("không khởi động được")
+        || low.contains("timeout")
+        || low.contains("lỗi công cụ")
+    {
+        return (BlockerCategory::ToolRuntimeError, false);
+    }
+    if has_missing_evidence
+        || low.contains("thiếu bằng chứng")
+        || low.contains("missing evidence")
+        || low.contains("chưa có ảnh")
+        || low.contains("chưa kiểm chứng")
+    {
+        return (BlockerCategory::MissingEvidence, false);
+    }
+    if low.contains("assert")
+        || low.contains("test fail")
+        || low.contains("compile error")
+        || low.contains("lỗi code")
+        || low.contains("lỗi logic")
+        || low.contains("bug")
+        || low.contains("failed")
+    {
+        return (BlockerCategory::CodeError, false);
+    }
+    (BlockerCategory::Unknown, true)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical 14-State Flowcard Model (Single Authoritative Source: PC + Mobile)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowcardDisplayState {
+    NotStarted,
+    InProgress,
+    Analyzing,
+    Completed,
+    Failed,
+    Blocked,
+    WaitingPermission,
+    WaitingScopeExpansion,
+    WaitingProductDecision,
+    MissingEvidence,
+    InvalidatedEvidence,
+    Cancelled,
+    Disconnected,
+    WaitingAcceptance,
+}
+
+impl FlowcardDisplayState {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::NotStarted => "not_started",
+            Self::InProgress => "in_progress",
+            Self::Analyzing => "analyzing",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Blocked => "blocked",
+            Self::WaitingPermission => "waiting_permission",
+            Self::WaitingScopeExpansion => "waiting_scope_expansion",
+            Self::WaitingProductDecision => "waiting_product_decision",
+            Self::MissingEvidence => "missing_evidence",
+            Self::InvalidatedEvidence => "invalidated_evidence",
+            Self::Cancelled => "cancelled",
+            Self::Disconnected => "disconnected",
+            Self::WaitingAcceptance => "waiting_acceptance",
+        }
+    }
+
+    pub fn label_vi(self) -> &'static str {
+        match self {
+            Self::NotStarted => "Chưa bắt đầu",
+            Self::InProgress => "Đang thực hiện",
+            Self::Analyzing => "Đang phân tích",
+            Self::Completed => "Hoàn thành",
+            Self::Failed => "Thất bại",
+            Self::Blocked => "Bị chặn",
+            Self::WaitingPermission => "Chờ cấp quyền",
+            Self::WaitingScopeExpansion => "Chờ mở rộng phạm vi",
+            Self::WaitingProductDecision => "Chờ quyết định sản phẩm",
+            Self::MissingEvidence => "Thiếu bằng chứng",
+            Self::InvalidatedEvidence => "Bằng chứng không còn hợp lệ",
+            Self::Cancelled => "Đã hủy",
+            Self::Disconnected => "Mất kết nối",
+            Self::WaitingAcceptance => "Chờ nghiệm thu",
+        }
+    }
+
+    pub fn tone(self) -> &'static str {
+        match self {
+            Self::Completed => "green",
+            Self::InProgress | Self::Analyzing => "blue",
+            Self::Failed | Self::Blocked | Self::Disconnected => "red",
+            Self::WaitingPermission
+            | Self::WaitingScopeExpansion
+            | Self::WaitingProductDecision
+            | Self::MissingEvidence
+            | Self::InvalidatedEvidence
+            | Self::WaitingAcceptance => "amber",
+            Self::NotStarted | Self::Cancelled => "gray",
+        }
+    }
+
+    pub fn primary_action_key(self) -> &'static str {
+        match self {
+            Self::NotStarted => "view_requirements",
+            Self::InProgress => "view_progress",
+            Self::Analyzing => "view_analysis_progress",
+            Self::Completed => "recheck_quality",
+            Self::Failed => "analyze_root_cause",
+            Self::Blocked => "view_codex_proposal",
+            Self::WaitingPermission => "review_permission",
+            Self::WaitingScopeExpansion => "review_scope_files",
+            Self::WaitingProductDecision => "choose_product_option",
+            Self::MissingEvidence => "add_verification",
+            Self::InvalidatedEvidence => "reverify_evidence",
+            Self::Cancelled => "view_cancel_reason",
+            Self::Disconnected => "recover_or_reconcile",
+            Self::WaitingAcceptance => "review_evidence_and_accept",
+        }
+    }
+
+    pub fn primary_action_label_vi(self) -> &'static str {
+        match self {
+            Self::NotStarted => "Xem yêu cầu, điều kiện bắt đầu",
+            Self::InProgress => "Xem tiến trình",
+            Self::Analyzing => "Xem tiến trình phân tích",
+            Self::Completed => "Kiểm tra lại",
+            Self::Failed => "Phân tích nguyên nhân",
+            Self::Blocked => "Xem đề xuất xử lý",
+            Self::WaitingPermission => "Xem và phê duyệt quyền",
+            Self::WaitingScopeExpansion => "Duyệt danh sách tệp",
+            Self::WaitingProductDecision => "Xem và chọn phương án",
+            Self::MissingEvidence => "Bổ sung kiểm chứng",
+            Self::InvalidatedEvidence => "Kiểm chứng lại",
+            Self::Cancelled => "Xem nguyên nhân",
+            Self::Disconnected => "Khôi phục hoặc đối soát phiên",
+            Self::WaitingAcceptance => "Xem bằng chứng và nghiệm thu",
+        }
+    }
+}
+
+/// Unified plain-Vietnamese Flowcard projection answering the 7 core user questions.
+/// Computed strictly by PC backend and projected identically to Windows Slint & Mobile SwiftUI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowcardViewProjection {
+    pub workflow_id: String,
+    pub stage_id: String,
+    pub stage_title: String,
+    pub step_id: String,
+    pub step_title: String,
+    pub turn_count: u32,
+    pub state: FlowcardDisplayState,
+    pub state_key: String,
+    pub state_label: String,
+    pub state_tone: String,
+    pub primary_action_key: String,
+    pub primary_action_label: String,
+    // 7 plain-Vietnamese user questions:
+    pub doing_summary: String,
+    pub achieved_summary: String,
+    pub missing_summary: String,
+    pub problem_summary: String,
+    pub impact_summary: String,
+    pub codex_proposal_summary: String,
+    pub next_user_action: String,
+    // Collapsible technical detail (hidden from primary view)
+    pub technical_details: String,
+    // Workflow-level commit eligibility (NEVER displayed on arbitrary Flowcards)
+    pub workflow_commit_eligible: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Section 6: Proactive Codex Diagnosis, Structured Proposal & Product Decision
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProductDecisionOption {
+    pub option_id: String,
+    pub title: String,
+    pub description: String,
+    pub impact: String,
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodexProposalRecord {
+    pub proposal_id: String,
+    pub workflow_id: String,
+    pub stage_id: String,
+    pub step_id: String,
+    pub category: BlockerCategory,
+    pub is_hypothesis: bool,
+    pub root_cause_or_hypothesis: String,
+    pub recommended_option: String,
+    pub rationale: String,
+    pub recommended_agent: String,
+    pub required_permissions: Vec<String>,
+    pub proposed_files: Vec<String>,
+    pub impact: String,
+    pub expected_outcome: String,
+    pub resume_condition: String,
+    pub product_options: Vec<ProductDecisionOption>,
+    pub selected_option_id: String,
+    pub status: String, // "pending" | "accepted" | "decided" | "dismissed" | "needs_survey"
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Section 10: Real Read-Only Quality & Security Verification System
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityCheckCategory {
+    CodeLogic,
+    Security,
+    Performance,
+    Functional,
+    Regression,
+    Architecture,
+    Maintainability,
+    CrossModuleIntegration,
+    PcMobileSync,
+}
+
+impl QualityCheckCategory {
+    pub const ALL: [Self; 9] = [
+        Self::CodeLogic,
+        Self::Security,
+        Self::Performance,
+        Self::Functional,
+        Self::Regression,
+        Self::Architecture,
+        Self::Maintainability,
+        Self::CrossModuleIntegration,
+        Self::PcMobileSync,
+    ];
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::CodeLogic => "code_logic",
+            Self::Security => "security",
+            Self::Performance => "performance",
+            Self::Functional => "functional",
+            Self::Regression => "regression",
+            Self::Architecture => "architecture",
+            Self::Maintainability => "maintainability",
+            Self::CrossModuleIntegration => "cross_module_integration",
+            Self::PcMobileSync => "pc_mobile_sync",
+        }
+    }
+
+    pub fn label_vi(self) -> &'static str {
+        match self {
+            Self::CodeLogic => "Code và logic",
+            Self::Security => "Bảo mật",
+            Self::Performance => "Hiệu năng",
+            Self::Functional => "Chức năng",
+            Self::Regression => "Hồi quy",
+            Self::Architecture => "Kiến trúc",
+            Self::Maintainability => "Khả năng bảo trì",
+            Self::CrossModuleIntegration => "Tích hợp giữa các module",
+            Self::PcMobileSync => "Đồng bộ PC và Mobile",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "code_logic" | "code" | "logic" => Some(Self::CodeLogic),
+            "security" | "bảo mật" => Some(Self::Security),
+            "performance" | "hiệu năng" => Some(Self::Performance),
+            "functional" | "chức năng" => Some(Self::Functional),
+            "regression" | "hồi quy" => Some(Self::Regression),
+            "architecture" | "kiến trúc" => Some(Self::Architecture),
+            "maintainability" | "bảo trì" => Some(Self::Maintainability),
+            "cross_module_integration" | "integration" | "tích hợp" => {
+                Some(Self::CrossModuleIntegration)
+            }
+            "pc_mobile_sync" | "sync" | "đồng bộ" => Some(Self::PcMobileSync),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityCheckScope {
+    Step,
+    Stage,
+    Workflow,
+    ModuleFeature,
+    EntireProject,
+}
+
+impl QualityCheckScope {
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Step => "step",
+            Self::Stage => "stage",
+            Self::Workflow => "workflow",
+            Self::ModuleFeature => "module_feature",
+            Self::EntireProject => "entire_project",
+        }
+    }
+
+    pub fn label_vi(self) -> &'static str {
+        match self {
+            Self::Step => "Bước",
+            Self::Stage => "Giai đoạn",
+            Self::Workflow => "Quy trình",
+            Self::ModuleFeature => "Module / Tính năng",
+            Self::EntireProject => "Toàn dự án",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "stage" | "giai đoạn" => Self::Stage,
+            "workflow" | "quy trình" => Self::Workflow,
+            "module_feature" | "module" | "tính năng" => Self::ModuleFeature,
+            "entire_project" | "project" | "toàn dự án" => Self::EntireProject,
+            _ => Self::Step,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityCheckVerdict {
+    Passed,
+    ConfirmedIssues,
+    SuspectedNeedsVerify,
+    InsufficientEvidence,
+    NotChecked,
+    NotCheckableInEnv,
+}
+
+impl QualityCheckVerdict {
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::ConfirmedIssues => "confirmed_issues",
+            Self::SuspectedNeedsVerify => "suspected_needs_verify",
+            Self::InsufficientEvidence => "insufficient_evidence",
+            Self::NotChecked => "not_checked",
+            Self::NotCheckableInEnv => "not_checkable_in_env",
+        }
+    }
+
+    pub fn label_vi(self) -> &'static str {
+        match self {
+            Self::Passed => "Đạt",
+            Self::ConfirmedIssues => "Có vấn đề xác nhận được",
+            Self::SuspectedNeedsVerify => "Có nghi vấn cần kiểm chứng",
+            Self::InsufficientEvidence => "Chưa đủ bằng chứng",
+            Self::NotChecked => "Chưa kiểm tra",
+            Self::NotCheckableInEnv => "Không thể kiểm tra trong môi trường hiện tại",
+        }
+    }
+
+    pub fn tone(self) -> &'static str {
+        match self {
+            Self::Passed => "green",
+            Self::ConfirmedIssues => "red",
+            Self::SuspectedNeedsVerify | Self::InsufficientEvidence | Self::NotCheckableInEnv => {
+                "amber"
+            }
+            Self::NotChecked => "gray",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QualityFinding {
+    pub finding_id: String,
+    pub category: QualityCheckCategory,
+    pub severity: String, // "Nghiêm trọng" | "Cao" | "Trung bình" | "Thấp"
+    pub title: String,
+    pub evidence: String,
+    pub file_path: String,
+    pub impact: String,
+    pub proposed_fix: String,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QualityReportRecord {
+    pub report_id: String,
+    pub workflow_id: String,
+    pub stage_id: String,
+    pub step_id: String,
+    pub scope: QualityCheckScope,
+    pub scope_target: String,
+    pub categories: Vec<QualityCheckCategory>,
+    pub verdict: QualityCheckVerdict,
+    pub summary: String,
+    pub findings: Vec<QualityFinding>,
+    pub source_digests: BTreeMap<String, String>,
+    pub needs_reverify: bool,
+    pub proposed_plan_summary: String,
+    pub created_at_ms: i64,
+}
+
+/// Automatically marks a persisted quality report as needing re-verification when any checked
+/// source file digest has changed on disk.
+pub fn evaluate_quality_report_validity(
+    report: &QualityReportRecord,
+    live_digests: &BTreeMap<String, String>,
+) -> bool {
+    if report.source_digests.is_empty() {
+        return false;
+    }
+    for (path, recorded) in &report.source_digests {
+        match live_digests.get(path) {
+            Some(cur) if cur == recorded => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

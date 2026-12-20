@@ -327,6 +327,86 @@ export struct V31PermissionRequestUiItem {
     status: string,
     status-label: string,
     status-tone: string,
+    // Full Section 8 10-field metadata + partial file approval support
+    work-description: string,
+    machine-name: string,
+    workspace-root: string,
+    scope-limits: string,
+    impact-if-denied: string,
+    file-reasons-text: string,
+    more-info-note: string,
+    approved-files-label: string,
+}
+
+export struct V31PermissionFileChoiceUiItem {
+    request-id: string,
+    path: string,
+    reason: string,
+    selected: bool,
+}
+
+export struct V31FlowcardProjectionUi {
+    has-value: bool,
+    stage-title: string,
+    step-title: string,
+    turn-count: int,
+    state-key: string,
+    state-label: string,
+    state-tone: string,
+    primary-action-key: string,
+    primary-action-label: string,
+    doing-summary: string,
+    achieved-summary: string,
+    missing-summary: string,
+    problem-summary: string,
+    impact-summary: string,
+    codex-proposal-summary: string,
+    next-user-action: string,
+    technical-details: string,
+    workflow-commit-eligible: bool,
+}
+
+export struct V31ProposalOptionUiItem {
+    proposal-id: string,
+    option-id: string,
+    title: string,
+    description: string,
+    impact: string,
+    recommended: bool,
+    selected: bool,
+}
+
+export struct V31ProposalUiItem {
+    has-value: bool,
+    proposal-id: string,
+    category-key: string,
+    category-label: string,
+    is-hypothesis: bool,
+    root-cause: string,
+    recommended-option: string,
+    rationale: string,
+    recommended-agent: string,
+    required-permissions-text: string,
+    impact: string,
+    expected-outcome: string,
+    resume-condition: string,
+    status: string,
+    selected-option-id: string,
+}
+
+export struct V31QualityReportUiItem {
+    report-id: string,
+    scope-label: string,
+    scope-target: string,
+    categories-label: string,
+    verdict-key: string,
+    verdict-label: string,
+    verdict-tone: string,
+    summary: string,
+    findings-count: int,
+    findings-summary: string,
+    needs-reverify: bool,
+    proposed-plan-summary: string,
 }
 
 export struct V31RecoveryUiItem {

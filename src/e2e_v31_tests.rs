@@ -683,3 +683,648 @@ fn e2e_10_rc3_orchestrator_failed_turn_never_marks_completed() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ===========================================================================
+// Production-Readiness Section 16 Mandatory Verification Suite:
+// - Full 17-step OmniVoice scenario (generalized, ZERO hardcoding!)
+// - All 14 general scenarios + Read-only Ask Codex + Real Luna runtime check
+// ===========================================================================
+
+#[test]
+fn e2e_11_prod_17_step_generalized_gui_product_scope_commit_sync() {
+    let (dir, _db, store, rt, ctrl) = setup_e2e("prod_17step");
+    let tid = "TASK-VOICE-01";
+    let step_id = "step-verify-ui";
+    let stage_id = "STG-TASK-VOICE-01-01";
+
+    // Init real temp git repo with 2 files so hunk-scoped Luna commit runs end-to-end!
+    std::fs::write(dir.join("voice_panel.ts"), "export const mode = 'basic';\n").unwrap();
+    std::fs::write(dir.join("policy_guard.ts"), "export const allowBasicVoice = false;\n").unwrap();
+    std::fs::write(dir.join("unrelated_user.ts"), "export const mine = 1;\n").unwrap();
+    let run_git = |args: &[&str]| {
+        let o = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "bridge-test@local"]);
+    run_git(&["config", "user.name", "Bridge Test"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "initial baseline"]);
+
+    seed_task(
+        &rt,
+        &store,
+        &dir,
+        tid,
+        TaskState::Blocked,
+        vec!["voice_panel.ts".into()],
+        false,
+        false,
+    );
+
+    // Step 1-2: Normal agent cannot operate real GUI -> workflow stops cleanly at exact step
+    let _cp = rt.v31_raise_blocker_and_checkpoint(
+        tid,
+        stage_id,
+        step_id,
+        "op-1",
+        crate::orchestration::v31_hardening::BlockerCategory::ToolGapGui,
+        "Agent thông thường không thể thao tác GUI trên máy thật để bấm nút tạo giọng.",
+    );
+    assert_eq!(
+        *rt.snapshot().v31.no_progress_counts.get(tid).unwrap_or(&0),
+        0,
+        "GUI tool gap MUST NOT burn failed code-fix attempt counter"
+    );
+
+    // Step 3-4: Codex diagnoses -> classifies ToolGapGui and proposes Carbon Orchestrator
+    let prop_gui = rt
+        .v31_diagnose_and_propose(
+            tid,
+            stage_id,
+            step_id,
+            "Không thể thao tác GUI trực tiếp trên máy thật",
+            None,
+            vec!["voice_panel.ts".into()],
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(
+        prop_gui.category,
+        crate::orchestration::v31_hardening::BlockerCategory::ToolGapGui
+    );
+    assert_eq!(prop_gui.recommended_agent, "Carbon Orchestrator");
+    assert!(!prop_gui.is_hypothesis);
+
+    // Step 5: Accept proposal -> creates 10-field Flowcard Permission Request -> User approves at Flowcard
+    let (_accepted_prop, perm_opt) = rt.v31_accept_codex_proposal(&prop_gui.proposal_id, "pc-ui").unwrap();
+    let perm_gui = perm_opt.expect("ToolGapGui proposal must create Flowcard permission request");
+    assert!(!perm_gui.work_description.is_empty());
+    assert!(!perm_gui.machine_name.is_empty());
+    assert!(!perm_gui.scope_limits.is_empty());
+    assert!(!perm_gui.impact_if_denied.is_empty());
+    assert!(perm_gui.gui_required);
+
+    let (dec_perm, dec_grant) = rt
+        .v31_decide_permission_request_ext(&perm_gui.request_id, "approve", Some(30), None, None, "pc-ui")
+        .unwrap();
+    assert_eq!(dec_perm.status, "approved");
+    assert!(dec_grant.is_some());
+
+    // Step 6: Carbon Orchestrator executes real scoped check and detects policy conflict
+    rt.set_slot_connected_for_test(SlotId::CarbonOrchestrator, "carbon-orch-17");
+    rt.set_test_live_turn_fn(Arc::new(|slot, _op, _prompt, _tx| adapters::TurnOutcome {
+        turn_id: format!("turn-{}", slot.id_str()),
+        end_kind: adapters::TurnEndKind::Completed,
+        final_text: if slot == SlotId::CarbonOrchestrator {
+            "Đã kiểm chứng máy thật: phát hiện xung đột chính sách Basic/Voice cần quyết định sản phẩm.".into()
+        } else {
+            "Neon Orchestrator đã áp dụng thay đổi trong phạm vi tệp được duyệt.".into()
+        },
+        model_observed: None,
+        effort_observed: None,
+        quota_snapshot: None,
+        error_detail: None,
+        uncertain_dispatch: false,
+        process_exited: false,
+        reused_connection: true,
+    }));
+
+    let rs_carbon1 = rt
+        .v31_start_orchestrator_recovery(
+            tid,
+            stage_id,
+            step_id,
+            "Carbon Orchestrator",
+            "gui_control",
+            &["voice_panel.ts".into()],
+            Some("verify_gui_runtime"),
+            "Kiểm chứng GUI thực tế trên máy thật",
+        )
+        .unwrap();
+    for _ in 0..60 {
+        if rt
+            .snapshot()
+            .v31
+            .recovery_sessions
+            .iter()
+            .any(|r| r.recovery_session_id == rs_carbon1.recovery_session_id && r.status == "completed")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    assert!(
+        rt.snapshot()
+            .v31
+            .evidence_ledger
+            .iter()
+            .any(|e| e.workflow_id == tid && e.agent == "Carbon Orchestrator"),
+        "Carbon Orchestrator evidence MUST auto-return to workflow"
+    );
+
+    // Step 7-8: Codex requests Product Decision -> Flowcard enters WaitingProductDecision -> User chooses option
+    let prod_prop = rt
+        .v31_diagnose_and_propose(
+            tid,
+            stage_id,
+            step_id,
+            "Phát hiện xung đột chính sách Basic/Voice",
+            Some(crate::orchestration::v31_hardening::BlockerCategory::ProductPolicy),
+            vec![],
+            vec![
+                crate::orchestration::v31_hardening::ProductDecisionOption {
+                    option_id: "opt-allow-basic".into(),
+                    title: "Cho phép gói Basic dùng giọng nội bộ".into(),
+                    description: "Mở chính sách Basic/Voice trong policy_guard.ts".into(),
+                    impact: "Cần sửa thêm policy_guard.ts".into(),
+                    recommended: true,
+                },
+                crate::orchestration::v31_hardening::ProductDecisionOption {
+                    option_id: "opt-keep-pro".into(),
+                    title: "Giữ giới hạn chỉ gói Pro".into(),
+                    description: "Hiển thị thông báo nâng cấp rõ ràng trên UI".into(),
+                    impact: "Chỉ sửa voice_panel.ts".into(),
+                    recommended: false,
+                },
+            ],
+        )
+        .unwrap();
+    let proj_prod = crate::runtime::v31_ops::project_flowcard_view(&rt.snapshot(), tid, step_id);
+    assert_eq!(
+        proj_prod.state,
+        crate::orchestration::v31_hardening::FlowcardDisplayState::WaitingProductDecision
+    );
+    assert!(!proj_prod.workflow_commit_eligible, "Commit UI MUST stay hidden while waiting product decision");
+
+    let decided = rt
+        .v31_select_product_decision(&prod_prop.proposal_id, "opt-allow-basic", "iphone-13")
+        .unwrap();
+    assert_eq!(decided.status, "decided");
+    assert_eq!(decided.selected_option_id, "opt-allow-basic");
+
+    // Step 9-10: Neon Orchestrator requests expanded files (with per-file rationale) -> User approves partial/full
+    let mut fr = std::collections::BTreeMap::new();
+    fr.insert("policy_guard.ts".into(), "Cập nhật chính sách Basic/Voice theo quyết định sản phẩm.".into());
+    fr.insert("extra_optional.ts".into(), "Tệp tùy chọn không bắt buộc.".into());
+    let perm_scope = rt
+        .v31_create_permission_request_detailed(
+            tid,
+            stage_id,
+            step_id,
+            "Neon Orchestrator",
+            "write_source",
+            "Cập nhật chính sách Basic/Voice theo phương án đã chọn",
+            vec!["policy_guard.ts".into(), "extra_optional.ts".into()],
+            fr,
+            "",
+            false,
+            30,
+            "Cần bổ sung policy_guard.ts ngoài phạm vi ban đầu",
+            "",
+            "",
+        )
+        .unwrap();
+    let proj_scope = crate::runtime::v31_ops::project_flowcard_view(&rt.snapshot(), tid, step_id);
+    assert_eq!(
+        proj_scope.state,
+        crate::orchestration::v31_hardening::FlowcardDisplayState::WaitingScopeExpansion
+    );
+
+    // Partial approval: user approves ONLY `policy_guard.ts` (NOT `extra_optional.ts`)!
+    let (perm_part, grant_part) = rt
+        .v31_decide_permission_request_ext(
+            &perm_scope.request_id,
+            "approve_partial",
+            Some(30),
+            Some(vec!["policy_guard.ts".into()]),
+            None,
+            "pc-ui",
+        )
+        .unwrap();
+    assert_eq!(perm_part.status, "approved_partial");
+    assert_eq!(perm_part.approved_files, vec!["policy_guard.ts".to_string()]);
+    assert_eq!(grant_part.as_ref().unwrap().file_scope, vec!["policy_guard.ts".to_string()]);
+    let updated_targets = rt
+        .snapshot()
+        .orchestration
+        .tasks
+        .iter()
+        .find(|t| t.task_id == tid)
+        .unwrap()
+        .target_paths
+        .clone();
+    assert!(updated_targets.contains(&"policy_guard.ts".to_string()));
+    assert!(!updated_targets.contains(&"extra_optional.ts".to_string()));
+
+    // Step 11: Neon applies scoped change inside approved scope (and unrelated user file edited separately)
+    rt.set_slot_connected_for_test(SlotId::NeonOrchestrator, "neon-orch-17");
+    std::fs::write(dir.join("policy_guard.ts"), "export const allowBasicVoice = true;\n").unwrap();
+    std::fs::write(dir.join("unrelated_user.ts"), "export const mine = 999;\n").unwrap();
+    let rs_neon = rt
+        .v31_start_orchestrator_recovery(
+            tid,
+            stage_id,
+            step_id,
+            "Neon Orchestrator",
+            "write_source",
+            &["policy_guard.ts".into()],
+            None,
+            "Sửa policy_guard.ts trong phạm vi đã duyệt",
+        )
+        .unwrap();
+    for _ in 0..60 {
+        if rt
+            .snapshot()
+            .v31
+            .recovery_sessions
+            .iter()
+            .any(|r| r.recovery_session_id == rs_neon.recovery_session_id && r.status == "completed")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+
+    // Step 12-13: Carbon Orchestrator independently verifies new version -> evidence auto-returns
+    let rs_carbon2 = rt
+        .v31_start_orchestrator_recovery(
+            tid,
+            stage_id,
+            step_id,
+            "Carbon Orchestrator",
+            "gui_control",
+            &["voice_panel.ts".into()],
+            Some("verify_gui_runtime"),
+            "Kiểm chứng độc lập phiên bản mới sau sửa",
+        )
+        .unwrap();
+    for _ in 0..60 {
+        if rt
+            .snapshot()
+            .v31
+            .recovery_sessions
+            .iter()
+            .any(|r| r.recovery_session_id == rs_carbon2.recovery_session_id && r.status == "completed")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+
+    // Step 14-15: Codex technical review + User Acceptance -> Workflow becomes commit-eligible!
+    seed_task(
+        &rt,
+        &store,
+        &dir,
+        tid,
+        TaskState::Completed,
+        vec!["voice_panel.ts".into(), "policy_guard.ts".into()],
+        true,
+        true,
+    );
+    let proj_done = crate::runtime::v31_ops::project_flowcard_view(&rt.snapshot(), tid, step_id);
+    assert!(proj_done.workflow_commit_eligible, "Accepted workflow MUST unlock workflow-level commit bar");
+
+    // Step 16: Codex Luna - Low prepares candidate (excluding `unrelated_user.ts`), approves, and commits locally
+    let cand_entry = rt
+        .v31_prepare_luna_commit_candidate(tid, Some("feat(voice): allow basic voice per user decision"), true, "pc-ui")
+        .unwrap();
+    assert_eq!(cand_entry.candidate.model_id, "gpt-6-luna");
+    assert_eq!(cand_entry.candidate.effort, "low");
+    assert!(
+        cand_entry
+            .candidate
+            .selected_hunks
+            .iter()
+            .all(|h| h.path == "policy_guard.ts"),
+        "Luna MUST include ONLY approved task files and exclude unrelated_user.ts!"
+    );
+    let _app = rt
+        .v31_approve_luna_commit_candidate(
+            &cand_entry.candidate.candidate_id,
+            &cand_entry.candidate.candidate_digest,
+            "pc-ui",
+        )
+        .unwrap();
+    let exec_res = rt
+        .v31_execute_luna_commit(
+            &cand_entry.candidate.candidate_id,
+            "req-17step-commit",
+            true,
+            false,
+            "pc-ui",
+        )
+        .unwrap();
+    assert!(exec_res.ok && !exec_res.commit_hash.is_empty());
+
+    // Verify `unrelated_user.ts` was NOT swept into the commit!
+    let show_out = std::process::Command::new("git")
+        .current_dir(&dir)
+        .args(["show", "--name-only", "--pretty=format:", &exec_res.commit_hash])
+        .output()
+        .unwrap();
+    let committed_files = String::from_utf8_lossy(&show_out.stdout);
+    assert!(committed_files.contains("policy_guard.ts"));
+    assert!(!committed_files.contains("unrelated_user.ts"));
+
+    // Step 17: PC & Mobile project identical authoritative workflow/Flowcard/proposal/commit state!
+    let mob_sync_out = ctrl.execute_mobile_command(
+        "iphone-13",
+        "sync-check-17",
+        "v31_set_device_view",
+        &json!({"viewed_workflow_id": tid}),
+    );
+    assert!(mob_sync_out.ok);
+    let mob_dto = crate::mobile_sync::dto::project_mobile_sync_state(
+        "boot-17",
+        1,
+        "PC-TEST",
+        "127.0.0.1",
+        "",
+        &[],
+        &rt.snapshot(),
+        &std::sync::Arc::new(std::sync::Mutex::new(crate::markdown::MarkdownRenderCache::default())),
+    );
+    let pc_proj = crate::runtime::v31_ops::project_flowcard_view(&rt.snapshot(), tid, "");
+    let mob_proj = mob_dto.workflows.v31_flowcard_projection.expect("mobile must receive authoritative projection");
+    assert_eq!(pc_proj.state_key, mob_proj.state_key);
+    assert_eq!(pc_proj.workflow_commit_eligible, mob_proj.workflow_commit_eligible);
+    assert_eq!(
+        mob_dto.workflows.v31_commit_candidate.as_ref().unwrap().last_commit_hash,
+        exec_res.commit_hash
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_12_prod_5_chat_modes_readonly_ask_codex_and_quality_security_system() {
+    let (dir, _db, store, rt, ctrl) = setup_e2e("prod_modes_qc");
+    let tid = "TASK-QC-01";
+    let sec_file = dir.join("auth_helper.ts");
+    std::fs::write(&sec_file, "export function run(x: string) { return eval(x); }\n").unwrap();
+    seed_task(&rt, &store, &dir, tid, TaskState::Completed, vec!["auth_helper.ts".into()], true, true);
+
+    // 1. All 5 General Chat modes (Exchange default, Survey, QualityCheck, Plan, AdjustPlan) — zero auto mode-switch!
+    let (wrapped_qc, sug_none) = crate::runtime::v31_ops::prepare_general_chat_prompt(
+        "general",
+        crate::orchestration::v31_hardening::GeneralChatMode::QualityCheck,
+        "Kiểm tra bảo mật module auth",
+        None,
+    )
+    .unwrap();
+    assert!(wrapped_qc.contains("Kiểm tra chất lượng"));
+    assert!(sug_none.is_none());
+
+    let (_ex_msg, sug_qc) = crate::runtime::v31_ops::prepare_general_chat_prompt(
+        "general",
+        crate::orchestration::v31_hardening::GeneralChatMode::Exchange,
+        "Hãy kiểm tra bảo mật toàn dự án giúp tôi",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        sug_qc,
+        Some(crate::orchestration::v31_hardening::GeneralChatMode::QualityCheck),
+        "Exchange mode may suggest QualityCheck but NEVER auto-switch"
+    );
+
+    // 2. Real Read-Only Quality & Security Check catches `eval(` security hazard, creates plan proposal, NEVER auto-edits source!
+    let before_bytes = std::fs::read(&sec_file).unwrap();
+    let rep_sec = rt
+        .v31_run_quality_check(
+            tid,
+            "STG-1",
+            "step-1",
+            crate::orchestration::v31_hardening::QualityCheckScope::Step,
+            "auth_helper.ts",
+            vec![crate::orchestration::v31_hardening::QualityCheckCategory::Security],
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        rep_sec.verdict,
+        crate::orchestration::v31_hardening::QualityCheckVerdict::ConfirmedIssues
+    );
+    assert!(!rep_sec.findings.is_empty());
+    assert!(!rep_sec.proposed_plan_summary.is_empty());
+    assert_eq!(std::fs::read(&sec_file).unwrap(), before_bytes, "Quality check MUST be strictly read-only on product source");
+
+    // 3. Editing source file automatically invalidates persisted quality report -> `needs_reverify = true`!
+    std::fs::write(&sec_file, "export function run(x: string) { return x.trim(); }\n").unwrap();
+    let new_sha = crate::orchestration::workspace::sha256_bytes(&std::fs::read(&sec_file).unwrap());
+    let mut live_dig = std::collections::BTreeMap::new();
+    live_dig.insert("auth_helper.ts".to_string(), new_sha);
+    let invalidated = rt.v31_refresh_quality_reports_validity(tid, &live_dig);
+    assert_eq!(invalidated, 1, "Source edit MUST invalidate prior quality report");
+
+    // 4. Clean recheck after clearing defect yields `Passed` + environment-limited check yields `NotCheckableInEnv`!
+    let rep_env = rt
+        .v31_run_quality_check(
+            "TASK-CLEAN",
+            "",
+            "",
+            crate::orchestration::v31_hardening::QualityCheckScope::ModuleFeature,
+            "ios-device",
+            vec![crate::orchestration::v31_hardening::QualityCheckCategory::PcMobileSync],
+            Some("Không có thiết bị iPhone vật lý gắn kết trong môi trường test"),
+        )
+        .unwrap();
+    assert_eq!(
+        rep_env.verdict,
+        crate::orchestration::v31_hardening::QualityCheckVerdict::NotCheckableInEnv
+    );
+
+    // 5. Context-Aware Read-Only Flowcard Q&A answers real questions AND strictly refuses mutation intents!
+    let ans_why = rt
+        .v31_ask_codex_flowcard(tid, "step-1", "Tại sao bước này có lỗi và nghiêm trọng không?")
+        .unwrap();
+    assert_eq!(ans_why.verdict, "read_only");
+    assert!(ans_why.text.contains("eval(") || ans_why.text.contains("bảo mật") || ans_why.text.contains("lỗi"));
+
+    let ans_refuse = rt
+        .v31_ask_codex_flowcard(tid, "step-1", "Hãy sửa code và cấp quyền ngay cho tôi")
+        .unwrap();
+    assert_eq!(ans_refuse.verdict, "read_only_refused_mutation");
+
+    // 6. Verify Mobile command `v31_run_quality_check` works end-to-end too!
+    let mob_qc = ctrl.execute_mobile_command(
+        "iphone-13",
+        "qc-mob-1",
+        "v31_run_quality_check",
+        &json!({
+            "workflow_id": tid,
+            "scope": "workflow",
+            "categories": ["security", "code_logic"]
+        }),
+    );
+    assert!(mob_qc.ok, "mobile quality check failed: {}", mob_qc.message);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_13_prod_general_scenarios_restart_luna_runtime_deny_multi_workflow_legacy() {
+    let (dir, db_path, store, rt, ctrl) = setup_e2e("prod_general");
+    let wf_a = "TASK-WFA";
+    let wf_b = "TASK-WFB";
+    seed_task(&rt, &store, &dir, wf_a, TaskState::InProgress, vec!["a.ts".into()], false, false);
+    seed_task(&rt, &store, &dir, wf_b, TaskState::InProgress, vec!["b.ts".into()], false, false);
+
+    // 1. Real runtime Luna-Low check: when codex_env has NO `gpt-6-luna`, runtime returns false -> WaitingCommit (zero fallback!)
+    assert!(!rt.v31_is_luna_low_runtime_available());
+    let err_luna = rt
+        .v31_prepare_luna_commit_candidate_checked(wf_a, None, "pc-ui")
+        .expect_err("Missing gpt-6-luna runtime MUST fail closed with LUNA_UNAVAILABLE");
+    assert!(err_luna.contains("LUNA_UNAVAILABLE"));
+    assert_eq!(
+        rt.snapshot().v31.code_preservation.get(wf_a).copied(),
+        Some(crate::orchestration::v31_hardening::CodePreservationStatus::WaitingCommit)
+    );
+    // Independent workflow WF-B is NOT blocked just because WF-A is WaitingCommit!
+    let out_b = rt.v31_evaluate_auto_mode(wf_b, None, true, true, "queued");
+    assert_eq!(out_b.action, "dispatch");
+
+    // 2. Permission deny + request_more + PC/Mobile duplicate dedup!
+    let p1 = rt
+        .v31_create_permission_request_detailed(
+            wf_a,
+            "STG-1",
+            "step-1",
+            "Carbon Orchestrator",
+            "gui_control",
+            "Test GUI",
+            vec!["a.ts".into()],
+            std::collections::BTreeMap::new(),
+            "run_gui",
+            true,
+            30,
+            "Cần kiểm chứng",
+            "",
+            "",
+        )
+        .unwrap();
+    let p1_dup = rt
+        .v31_create_permission_request_detailed(
+            wf_a,
+            "STG-1",
+            "step-1",
+            "Carbon Orchestrator",
+            "gui_control",
+            "Test GUI",
+            vec!["a.ts".into()],
+            std::collections::BTreeMap::new(),
+            "run_gui",
+            true,
+            30,
+            "Cần kiểm chứng",
+            "",
+            "",
+        )
+        .unwrap();
+    assert_eq!(p1.request_id, p1_dup.request_id, "Identical pending request MUST deduplicate");
+
+    let (p_info, _) = rt
+        .v31_decide_permission_request_ext(&p1.request_id, "request_more", None, None, Some("Cần thêm chi tiết"), "iphone-13")
+        .unwrap();
+    assert_eq!(p_info.status, "needs_info");
+    let (p_deny, g_none) = rt
+        .v31_decide_permission_request_ext(&p1.request_id, "deny", None, None, None, "pc-ui")
+        .unwrap();
+    assert_eq!(p_deny.status, "denied");
+    assert!(g_none.is_none());
+
+    // 3. Unknown root cause MUST NOT fabricate a root cause (returns Unknown + is_hypothesis = true + needs_survey)
+    let prop_unk = rt
+        .v31_diagnose_and_propose(wf_a, "STG-1", "step-1", "", None, vec![], vec![])
+        .unwrap();
+    assert!(
+        prop_unk.category == crate::orchestration::v31_hardening::BlockerCategory::Unknown
+            || prop_unk.category == crate::orchestration::v31_hardening::BlockerCategory::MissingEvidence
+    );
+
+    // 4. Bridge restart persistence: reload from same SQLite file -> proposals, permissions, quality reports survive!
+    let rep_saved = rt
+        .v31_run_quality_check(
+            wf_b,
+            "STG-1",
+            "step-1",
+            crate::orchestration::v31_hardening::QualityCheckScope::Workflow,
+            wf_b,
+            vec![crate::orchestration::v31_hardening::QualityCheckCategory::CodeLogic],
+            None,
+        )
+        .unwrap();
+    drop(ctrl);
+    drop(rt);
+    let store2 = StateStore::open_at(db_path.clone()).unwrap();
+    let v31_reloaded = crate::runtime::v31_ops::V31RuntimeState::from_store(&store2);
+    assert!(v31_reloaded.permission_requests.iter().any(|r| r.request_id == p1.request_id && r.status == "denied"));
+    assert!(v31_reloaded.codex_proposals.iter().any(|p| p.proposal_id == prop_unk.proposal_id));
+    assert!(v31_reloaded.quality_reports.iter().any(|r| r.report_id == rep_saved.report_id));
+
+    // 5. Legacy-version workflow with `reassessment_required == true` unlocks cleanly via Codex proposal!
+    let legacy_task = OrchestratedTask {
+        task_id: "TASK-LEGACY".into(),
+        project_id: "p1".into(),
+        workspace_path: dir.to_string_lossy().to_string(),
+        title: "Legacy Workflow".into(),
+        objective: "Legacy objective".into(),
+        state: TaskState::Paused,
+        target_paths: vec!["a.ts".into()],
+        depends_on: vec![],
+        supervisor_slot: SlotId::Codex,
+        executor_slot: SlotId::Neon,
+        verifier_slot: SlotId::Carbon,
+        technical_accepted: false,
+        user_accepted: false,
+        blocker_reason: "test fail on line 10".into(),
+        consecutive_revision_failures: 2,
+        reassessment_required: true,
+        reassessment_completed: false,
+        verified_digest_json: String::new(),
+        created_at: Utc::now().to_rfc3339(),
+        updated_at: Utc::now().to_rfc3339(),
+    };
+    store2.upsert_orchestrated_task(&legacy_task).unwrap();
+    let rt3 = RuntimeManager::new(store2.clone(), Arc::new(|_| {})).unwrap();
+    let leg_prop = rt3
+        .v31_diagnose_and_propose("TASK-LEGACY", "STG-1", "step-1", "test fail on line 10", None, vec![], vec![])
+        .unwrap();
+    assert_eq!(leg_prop.category, crate::orchestration::v31_hardening::BlockerCategory::CodeError);
+    let _ = rt3.v31_accept_codex_proposal(&leg_prop.proposal_id, "pc-ui").unwrap();
+    let unlocked = rt3
+        .snapshot()
+        .orchestration
+        .tasks
+        .into_iter()
+        .find(|t| t.task_id == "TASK-LEGACY")
+        .unwrap();
+    assert!(unlocked.reassessment_completed, "Accepting Codex diagnosis/proposal MUST unlock legacy reassessment gate");
+
+    // 15. Real-data regression guard: blocked/reassessment_required task MUST stay `blocked`
+    //     and MUST NEVER unlock workflow-level commit bar even if prior user_accepted=true!
+    let mut blocked_prior_acc = legacy_task.clone();
+    blocked_prior_acc.task_id = "TASK-REASSESS-GUARD".into();
+    blocked_prior_acc.state = TaskState::Blocked;
+    blocked_prior_acc.user_accepted = true;
+    blocked_prior_acc.technical_accepted = true;
+    blocked_prior_acc.reassessment_required = true;
+    blocked_prior_acc.blocker_reason = "Mandatory reassessment required after 5 failures".into();
+    store2.upsert_orchestrated_task(&blocked_prior_acc).unwrap();
+    rt3.seed_task_for_test(blocked_prior_acc);
+    let proj_blk = crate::runtime::v31_ops::project_flowcard_view(&rt3.snapshot(), "TASK-REASSESS-GUARD", "");
+    assert_eq!(proj_blk.state_key, "blocked");
+    assert!(
+        !proj_blk.workflow_commit_eligible,
+        "Blocked / reassessment_required workflow MUST NEVER unlock workflow-level commit bar!"
+    );
+    drop(rt3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

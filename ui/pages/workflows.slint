@@ -1,6 +1,6 @@
-import { I18n, Theme, DropdownOptionModel, WorkflowNodeModel, WorkflowEdgeModel } from "../theme.slint";
+import { I18n, Theme, DropdownOptionModel, WorkflowNodeModel, WorkflowEdgeModel, V31HunkUiItem } from "../theme.slint";
 import { VectorIcon } from "../components/icons.slint";
-import { PillBadge, SelectDropdown } from "../components/common.slint";
+import { PillBadge, SelectDropdown, LightActionButton } from "../components/common.slint";
 
 /// Original UI Workflows page (`02 - workflows.png` + `UIF-R001` / `UIL-R004`):
 /// - Header strip matching `02 - workflows.png`: workflow icon + Active Workflow/Task selector + `"Workflow created by chat with Codex"` subtitle + status pill + progress bar (`X / Y steps`) + `Mode ▾` + `Run Step` / `Start Auto` button
@@ -47,12 +47,30 @@ export component WorkflowsPage inherits VerticalLayout {
     in-out property <length> pan-x: 0px;
     in-out property <length> pan-y: 0px;
 
+    // Workflow-level Codex Luna – Low Commit & Centralized Quality Check (Sections 10 & 13)
+    in property <bool> v31-workflow-commit-eligible: false;
+    in property <bool> v31-luna-runtime-available: false;
+    in property <string> v31-code-preservation-label: "Chưa commit";
+    in property <bool> v31-has-commit-candidate: false;
+    in property <string> v31-commit-candidate-id: "";
+    in property <string> v31-commit-candidate-status: "";
+    in property <string> v31-commit-model-label: "gpt-6-luna · low";
+    in property <string> v31-commit-hash: "";
+    in property <string> v31-commit-warning: "";
+    in property <[V31HunkUiItem]> v31-commit-hunks;
+
     callback select-task(int, string);
     callback select-mode(int, string);
     callback run-primary();
     callback plan-with-codex();
     callback select-node(int);
     callback reset-canvas-view();
+    callback run-central-quality-check();
+    callback v31-prepare-commit();
+    callback v31-toggle-hunk(string);
+    callback v31-approve-commit();
+    callback v31-execute-commit();
+    callback v31-reconcile-commit();
 
     // Contextual banner actions
     callback banner-approve-write();
@@ -211,6 +229,37 @@ export component WorkflowsPage inherits VerticalLayout {
                         selected-index: root.selected-mode-index;
                         selected-label: root.selected-mode-label;
                         selected(idx, id) => { root.select-mode(idx, id); }
+                    }
+
+                    // Centralized Read-Only Quality & Security Check trigger (Section 10)
+                    Rectangle {
+                        height: 29px;
+                        border-radius: 7px;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
+                        background: qc-hdr-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 9px;
+                            spacing: 5px;
+                            VectorIcon {
+                                kind: "shield";
+                                icon-size: 11px;
+                                stroke-color: Theme.accent-blue;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Text {
+                                text: I18n.vi ? "Kiểm tra chất lượng" : "Quality Check";
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        qc-hdr-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.run-central-quality-check(); }
+                        }
                     }
 
                     if root.has-active-task: Rectangle {
@@ -601,8 +650,8 @@ export component WorkflowsPage inherits VerticalLayout {
                         padding-right: 11px;
                         Text {
                             text: I18n.vi
-                                ? ("Ghi nhận tái đánh giá (" + root.reassessment-budget-label + ")")
-                                : ("Record Reassessment (" + root.reassessment-budget-label + ")");
+                                ? "Codex phân tích & đề xuất xử lý"
+                                : "Codex Diagnose & Propose";
                             font-size: 11.5px;
                             font-weight: 600;
                             color: #ffffff;
@@ -702,6 +751,121 @@ export component WorkflowsPage inherits VerticalLayout {
                     }
                     vcp-ta := TouchArea { enabled: !root.action-busy; mouse-cursor: !root.action-busy ? pointer : default; clicked => { root.banner-vcp-commit(); } }
                 }
+            }
+        }
+    }
+
+    // 2B. Workflow-Level Codex Luna – Low Commit Bar (ONLY visible when workflow is verified/accepted or has commit state — NEVER on every Flowcard!)
+    if root.has-active-task && root.v31-workflow-commit-eligible: Rectangle {
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.accent-blue-border;
+        background: Theme.accent-blue-soft;
+
+        VerticalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 6px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    VectorIcon {
+                        kind: "shield";
+                        icon-size: 14px;
+                        stroke-color: Theme.accent-blue;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    Text {
+                        text: I18n.vi
+                            ? ("Bảo toàn mã cấp quy trình · " + root.v31-commit-model-label + " · " + root.v31-code-preservation-label)
+                            : ("Workflow Commit · " + root.v31-commit-model-label + " · " + root.v31-code-preservation-label);
+                        font-size: 11.5px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    PillBadge {
+                        text: root.v31-luna-runtime-available
+                            ? (I18n.vi ? "Luna sẵn sàng" : "Luna Ready")
+                            : (I18n.vi ? "Luna tạm ngừng (không fallback)" : "Luna Offline (No Fallback)");
+                        tone: root.v31-luna-runtime-available ? "green" : "amber";
+                    }
+                    if !root.v31-has-commit-candidate: LightActionButton {
+                        text: I18n.vi ? "Phân tích diff & Tạo gói Commit" : "Prepare Commit Candidate";
+                        primary: root.v31-luna-runtime-available;
+                        clicked => { root.v31-prepare-commit(); }
+                    }
+                    if root.v31-has-commit-candidate && root.v31-commit-candidate-status == "review_ready": LightActionButton {
+                        text: I18n.vi ? "Phê duyệt gói Commit" : "Approve Candidate";
+                        primary: true;
+                        clicked => { root.v31-approve-commit(); }
+                    }
+                    if root.v31-has-commit-candidate && root.v31-commit-candidate-status == "approved": LightActionButton {
+                        text: I18n.vi ? "Thực thi Commit cục bộ" : "Execute Local Commit";
+                        primary: true;
+                        clicked => { root.v31-execute-commit(); }
+                    }
+                    if root.v31-has-commit-candidate && root.v31-commit-candidate-status == "lost_ack": LightActionButton {
+                        text: I18n.vi ? "Đối soát kết quả Commit" : "Reconcile Commit ACK";
+                        clicked => { root.v31-reconcile-commit(); }
+                    }
+                }
+            }
+
+            if root.v31-commit-warning != "": Text {
+                text: root.v31-commit-warning;
+                font-size: 10.5px;
+                font-weight: 600;
+                color: #92400e;
+                wrap: word-wrap;
+            }
+
+            if root.v31-has-commit-candidate && root.v31-commit-hunks.length > 0: HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                for hk in root.v31-commit-hunks: Rectangle {
+                    height: 24px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: hk.owned-by-task ? Theme.accent-blue-border : Theme.border-subtle;
+                    background: hk.selected ? Theme.bg-surface : Theme.bg-subtle;
+                    HorizontalLayout {
+                        padding-left: 7px;
+                        padding-right: 7px;
+                        spacing: 4px;
+                        Text {
+                            text: (hk.selected ? "✓ " : "○ ") + hk.hunk-id + " · " + hk.path + (hk.owned-by-task ? "" : " (ngoài task)");
+                            font-size: 10px;
+                            font-weight: 600;
+                            color: hk.owned-by-task ? Theme.text-primary : Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+                    }
+                    if hk.owned-by-task: TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.v31-toggle-hunk(hk.hunk-id); }
+                    }
+                }
+            }
+
+            if root.v31-commit-hash != "": Text {
+                text: (I18n.vi ? "Đã commit cục bộ thành công (không tự push/pull) · Mã commit: " : "Local commit recorded: ") + root.v31-commit-hash;
+                font-size: 11px;
+                font-weight: 700;
+                color: #166534;
             }
         }
     }

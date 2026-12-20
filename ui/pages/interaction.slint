@@ -1156,8 +1156,8 @@ export component InteractionPage inherits Rectangle {
                     Text {
                         text: root.is-group-chat
                             ? (I18n.vi
-                                ? "Kênh Chung hiển thị toàn bộ phản hồi của 6 Agent (Codex, Hydrogen, Neon, Carbon, Flexible, Agent 6) theo đúng thứ tự thời gian ai nói trước hiện trước. Khi bạn nhắn tin tại đây, tin nhắn sẽ gửi trực tiếp tới Codex với 4 chế độ rõ ràng (Trao đổi, Khảo sát, Lập kế hoạch, Điều chỉnh kế hoạch)."
-                                : "Group Chat displays every response across all 6 Agents (Codex, Hydrogen, Neon, Carbon, Flexible, Agent 6) in strict chronological order. Messages typed here send directly to Codex with 4 explicit modes (Exchange, Survey, Plan, Adjust Plan).")
+                                ? "Kênh Chung hiển thị toàn bộ phản hồi của các Agent (bao gồm Neon Orchestrator và Carbon Orchestrator) theo đúng thứ tự thời gian. Khi bạn nhắn tin tại đây, tin nhắn sẽ gửi trực tiếp tới Codex với 5 chế độ rõ ràng (Trao đổi, Khảo sát, Kiểm tra chất lượng, Lập kế hoạch, Điều chỉnh kế hoạch)."
+                                : "Group Chat displays every response across all Agents (including Neon Orchestrator and Carbon Orchestrator) in strict chronological order. Messages typed here send directly to Codex with 5 explicit modes (Exchange, Survey, Quality Check, Plan, Adjust Plan).")
                             : root.target-connected
                                 ? (root.is-codex-recipient
                                     ? (I18n.vi
@@ -2163,7 +2163,7 @@ export component InteractionPage inherits Rectangle {
                         }
                     }
 
-                    // 2. Khảo sát
+                    // 2. Khảo sát (codebase, tính năng & công nghệ ngoài dự án — chỉ đọc)
                     Rectangle {
                         height: 25px;
                         border-radius: 12.5px;
@@ -2193,7 +2193,44 @@ export component InteractionPage inherits Rectangle {
                         }
                     }
 
-                    // 3. Lập kế hoạch
+                    // 3. Kiểm tra chất lượng (chỉ đọc chất lượng & bảo mật)
+                    Rectangle {
+                        height: 25px;
+                        border-radius: 12.5px;
+                        border-width: 1px;
+                        border-color: root.chat-mode == "quality_check" ? Theme.accent-blue : Theme.border-strong;
+                        background: root.chat-mode == "quality_check"
+                            ? (mode-qc-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue)
+                            : (mode-qc-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle);
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 4px;
+                            VectorIcon {
+                                kind: "shield";
+                                icon-size: 11px;
+                                stroke-color: root.chat-mode == "quality_check" ? #ffffff : Theme.accent-blue;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Text {
+                                text: I18n.vi ? "Kiểm tra chất lượng" : "Quality Check";
+                                font-size: 11px;
+                                font-weight: 700;
+                                color: root.chat-mode == "quality_check" ? #ffffff : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        mode-qc-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.chat-mode = "quality_check";
+                                root.ask-plan-mode = false;
+                            }
+                        }
+                    }
+
+                    // 4. Lập kế hoạch
                     Rectangle {
                         height: 25px;
                         border-radius: 12.5px;
@@ -2281,6 +2318,7 @@ export component InteractionPage inherits Rectangle {
                             text: I18n.vi
                                 ? ("Gợi ý chuyển sang chế độ '" + (
                                     root.mode-suggestion == "survey" ? "Khảo sát" :
+                                    root.mode-suggestion == "quality_check" ? "Kiểm tra chất lượng" :
                                     root.mode-suggestion == "plan" ? "Lập kế hoạch" :
                                     root.mode-suggestion == "adjust_plan" ? "Điều chỉnh kế hoạch" : "Trao đổi"
                                 ) + "' (không tự chuyển).")

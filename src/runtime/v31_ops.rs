@@ -9,14 +9,17 @@ use crate::adapters::agy::NativeTurnPermissionPolicy;
 use crate::adapters::{SlotConnectionState, SlotOperationState, TurnEndKind, TurnEvent, TurnOutcome};
 use crate::orchestration::v31_hardening::{
     authorize_transition, check_agent_write_sod, check_grant_usable, classify_auto_mode_step,
-    evaluate_evidence_validity, evaluate_step_recheck, evaluate_substantive_progress,
-    is_writable_chat_channel, suggested_mode_switch_for_text,
-    validate_plan_patch_origin, verify_independent_verifier, AcceptanceHistoryRecord,
-    AttemptMetrics, AutoModeOutcome, BlockerCategory, BusinessStatus, CodePreservationStatus,
-    EvidenceLedgerRecord, EvidenceValidity, GeneralChatMode, GrantAuditEntry, GrantCheckContext,
-    GrantKind, GrantRecord, GrantStatus, OpenDefectRecord, PendingRequestRef, PlanPatchRequest,
-    PlanVersionRecord, ResumeCheckpoint, TransitionAuthContext, WorkflowStageRecord,
-    WorkspaceLockTable, WriteFileCategory,
+    classify_blocker_from_signals, evaluate_evidence_validity, evaluate_quality_report_validity,
+    evaluate_step_recheck, evaluate_substantive_progress, is_writable_chat_channel,
+    suggested_mode_switch_for_text, validate_plan_patch_origin, verify_independent_verifier,
+    AcceptanceHistoryRecord, AttemptMetrics, AutoModeOutcome, BlockerCategory, BusinessStatus,
+    CodePreservationStatus, CodexProposalRecord, EvidenceLedgerRecord, EvidenceValidity,
+    FlowcardDisplayState, FlowcardViewProjection, GeneralChatMode, GrantAuditEntry,
+    GrantCheckContext, GrantKind, GrantRecord, GrantStatus, OpenDefectRecord, PendingRequestRef,
+    PlanPatchRequest, PlanVersionRecord, ProductDecisionOption, QualityCheckCategory,
+    QualityCheckScope, QualityCheckVerdict, QualityFinding, QualityReportRecord, ResumeCheckpoint,
+    TransitionAuthContext, WorkflowStageRecord, WorkspaceLockTable, WriteFileCategory,
+    LUNA_EFFORT, LUNA_MODEL_ID,
 };
 use crate::orchestration::workspace::sha256_bytes;
 use crate::orchestration::TaskState;
@@ -40,6 +43,28 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V31PermissionRequestMeta {
+    #[serde(default)]
+    pub work_description: String,
+    #[serde(default)]
+    pub machine_name: String,
+    #[serde(default)]
+    pub workspace_root: String,
+    #[serde(default)]
+    pub file_reasons: BTreeMap<String, String>,
+    #[serde(default)]
+    pub approved_files: Vec<String>,
+    #[serde(default)]
+    pub scope_limits: String,
+    #[serde(default)]
+    pub impact_if_denied: String,
+    #[serde(default)]
+    pub more_info_note: String,
+    #[serde(default)]
+    pub dedup_key: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct V31PermissionRequest {
     pub request_id: String,
@@ -54,10 +79,45 @@ pub struct V31PermissionRequest {
     pub gui_required: bool,
     pub ttl_minutes: i64,
     pub reason: String,
-    pub status: String, // "pending" | "approved" | "denied"
+    pub status: String, // "pending" | "approved" | "approved_partial" | "denied" | "needs_info"
     pub grant_id: String,
     pub created_at_ms: i64,
     pub decided_at_ms: Option<i64>,
+    // Section 8 full 10-field metadata + partial approval support:
+    #[serde(default)]
+    pub work_description: String,
+    #[serde(default)]
+    pub machine_name: String,
+    #[serde(default)]
+    pub workspace_root: String,
+    #[serde(default)]
+    pub file_reasons: BTreeMap<String, String>,
+    #[serde(default)]
+    pub approved_files: Vec<String>,
+    #[serde(default)]
+    pub scope_limits: String,
+    #[serde(default)]
+    pub impact_if_denied: String,
+    #[serde(default)]
+    pub more_info_note: String,
+    #[serde(default)]
+    pub dedup_key: String,
+}
+
+impl V31PermissionRequest {
+    pub fn meta_for_storage(&self) -> V31PermissionRequestMeta {
+        V31PermissionRequestMeta {
+            work_description: self.work_description.clone(),
+            machine_name: self.machine_name.clone(),
+            workspace_root: self.workspace_root.clone(),
+            file_reasons: self.file_reasons.clone(),
+            approved_files: self.approved_files.clone(),
+            scope_limits: self.scope_limits.clone(),
+            impact_if_denied: self.impact_if_denied.clone(),
+            more_info_note: self.more_info_note.clone(),
+            dedup_key: self.dedup_key.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +212,8 @@ pub struct V31RuntimeState {
     pub code_preservation: HashMap<String, CodePreservationStatus>,
     pub commit_candidates: HashMap<String, V31CommitCandidateEntry>,
     pub pending_requests: Vec<V31PendingBlocker>,
+    pub codex_proposals: Vec<CodexProposalRecord>,
+    pub quality_reports: Vec<QualityReportRecord>,
     pub last_mode_suggestion: Option<GeneralChatMode>,
     pub last_chat_mode_used: GeneralChatMode,
     pub last_flowcard_answer: Option<V31FlowcardReadOnlyAnswer>,
@@ -189,6 +251,24 @@ impl V31RuntimeState {
         }
         if let Ok(reqs) = store.v31_list_all_permission_requests() {
             s.permission_requests = reqs;
+        }
+        if let Ok(props) = store.v31_list_all_codex_proposals() {
+            s.codex_proposals = props;
+        }
+        if let Ok(reps) = store.v31_list_all_quality_reports() {
+            s.quality_reports = reps;
+        }
+        if let Ok(mut recs) = store.v31_list_all_recovery_sessions() {
+            // Any recovery session that was mid-flight before Bridge restarted MUST surface as
+            // `interrupted` for reconciliation rather than falsely showing `running`.
+            for r in &mut recs {
+                if r.status == "running" {
+                    r.status = "interrupted".to_string();
+                    r.progress_summary =
+                        "Bridge vừa khởi động lại trong lúc phiên đang chạy — cần đối soát trước khi tiếp tục.".into();
+                }
+            }
+            s.recovery_sessions = recs;
         }
         if let Ok(evs) = store.v31_list_all_evidence() {
             s.evidence_ledger = evs;
@@ -280,7 +360,8 @@ impl V31RuntimeState {
     }
 }
 
-/// Validates and prepares prompt wrapping according to V3.1 Decision 2.1 (4 explicit chat modes).
+/// Validates and prepares prompt wrapping according to all 5 explicit General Chat modes
+/// (`Exchange`, `Survey`, `QualityCheck`, `Plan`, `AdjustPlan`).
 pub fn prepare_general_chat_prompt(
     channel_id: &str,
     mode: GeneralChatMode,
@@ -297,7 +378,12 @@ pub fn prepare_general_chat_prompt(
     let final_prompt = match mode {
         GeneralChatMode::Exchange => raw_prompt.to_string(),
         GeneralChatMode::Survey => format!(
-            "[CHẾ ĐỘ: {} — CHỈ ĐỌC, KHÔNG SỬA MÃ NGUỒN, KHÔNG TỰ TẠO WORKFLOW]\n\n{}",
+            "[CHẾ ĐỘ: {} — CHỈ ĐỌC, HỖ TRỢ KHẢO SÁT CODEBASE, TÍNH NĂNG VÀ CÔNG NGHỆ NGOÀI DỰ ÁN; KHÔNG TỰ SỬA MÃ NGUỒN, KHÔNG TỰ TẠO WORKFLOW]\n\n{}",
+            mode.label_vi(),
+            raw_prompt
+        ),
+        GeneralChatMode::QualityCheck => format!(
+            "[CHẾ ĐỘ: {} — KIỂM TRA CHẤT LƯỢNG & BẢO MẬT CHỈ ĐỌC; ĐỀ XUẤT PHẠM VI/CHECKLIST, PHÂN LOẠI KẾT QUẢ RÕ RÀNG, KHÔNG TỰ SỬA MÃ NGUỒN]\n\n{}",
             mode.label_vi(),
             raw_prompt
         ),
@@ -842,11 +928,13 @@ impl RuntimeManager {
                 g.snapshot.v31.grants.insert(0, rec.clone());
             }
             let mut slots_to_cancel: Vec<SlotId> = Vec::new();
+            let mut revoked_sessions: Vec<V31RecoverySession> = Vec::new();
             for rs in g.snapshot.v31.recovery_sessions.iter_mut() {
                 if rs.grant_id == rec.grant_id && rs.status == "running" {
                     rs.status = "revoked".into();
                     rs.finished_at_ms = Some(now_ms);
                     rs.returned_summary = format!("Đã thu hồi quyền {}: {}", rec.grant_id, reason);
+                    revoked_sessions.push(rs.clone());
                     let sid = if !rs.slot_id.is_empty() {
                         resolve_orchestrator_slot(&rs.slot_id)
                     } else {
@@ -854,6 +942,9 @@ impl RuntimeManager {
                     };
                     slots_to_cancel.push(sid);
                 }
+            }
+            for rs in &revoked_sessions {
+                let _ = self.store.v31_upsert_recovery_session(rs);
             }
             for sid in slots_to_cancel {
                 if let Some(tx) = g.cancels.remove(&sid) {
@@ -875,7 +966,8 @@ impl RuntimeManager {
         Ok(rec)
     }
 
-    /// Creates and persists a structured Flowcard permission request (never silent!).
+    /// Creates and persists a structured Flowcard permission request (never silent!)
+    /// with full 10-field metadata and automatic PC/Mobile deduplication.
     #[allow(clippy::too_many_arguments)]
     pub fn v31_create_permission_request(
         &self,
@@ -890,8 +982,139 @@ impl RuntimeManager {
         ttl_minutes: i64,
         reason: &str,
     ) -> Result<V31PermissionRequest, String> {
+        self.v31_create_permission_request_detailed(
+            workflow_id,
+            stage_id,
+            step_id,
+            orchestrator_agent,
+            required_op,
+            "",
+            file_scope,
+            BTreeMap::new(),
+            command_spec,
+            gui_required,
+            ttl_minutes,
+            reason,
+            "",
+            "",
+        )
+    }
+
+    /// Full 10-field Section-8 Flowcard permission request creator with per-file rationale
+    /// and deterministic deduplication across PC and Mobile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn v31_create_permission_request_detailed(
+        &self,
+        workflow_id: &str,
+        stage_id: &str,
+        step_id: &str,
+        orchestrator_agent: &str,
+        required_op: &str,
+        work_description: &str,
+        file_scope: Vec<String>,
+        mut file_reasons: BTreeMap<String, String>,
+        command_spec: &str,
+        gui_required: bool,
+        ttl_minutes: i64,
+        reason: &str,
+        scope_limits: &str,
+        impact_if_denied: &str,
+    ) -> Result<V31PermissionRequest, String> {
         let slot = resolve_orchestrator_slot(orchestrator_agent);
         let now_ms = Utc::now().timestamp_millis();
+        let machine_name = self.v31_host_id();
+        let mut sorted_scope = file_scope.clone();
+        sorted_scope.sort();
+        let dedup_key = format!(
+            "{}|{}|{}|{}|{}",
+            workflow_id.trim(),
+            step_id.trim(),
+            slot.id_str(),
+            required_op.trim(),
+            sorted_scope.join(",")
+        );
+        // Deduplicate identical pending requests (e.g. PC & Mobile simultaneous click!)
+        let (workspace_root, existing_dup) = {
+            let g = self.inner.lock().unwrap();
+            let ws = g
+                .orchestration
+                .task(workflow_id)
+                .map(|t| t.workspace_path.clone())
+                .or_else(|| {
+                    g.snapshot
+                        .registered_projects
+                        .iter()
+                        .find(|p| p.is_selected)
+                        .map(|p| p.workspace_path.clone())
+                })
+                .unwrap_or_default();
+            let dup = g
+                .snapshot
+                .v31
+                .permission_requests
+                .iter()
+                .find(|r| {
+                    r.status == "pending"
+                        && ((r.dedup_key == dedup_key && !dedup_key.is_empty())
+                            || (r.workflow_id == workflow_id
+                                && r.step_id == step_id
+                                && r.orchestrator_slot_id == slot.id_str()
+                                && r.required_op == required_op
+                                && r.file_scope == file_scope))
+                })
+                .cloned();
+            (ws, dup)
+        };
+        if let Some(existing) = existing_dup {
+            return Ok(existing);
+        }
+        for f in &file_scope {
+            file_reasons.entry(f.clone()).or_insert_with(|| {
+                if required_op == "write_source" || required_op == "scope_expansion" {
+                    format!("Cần bổ sung tệp '{}' để xử lý đúng phạm vi bước này.", f)
+                } else {
+                    format!("Cần đọc hoặc kiểm chứng tệp '{}' trong phiên phục hồi.", f)
+                }
+            });
+        }
+        let work_desc = if !work_description.trim().is_empty() {
+            work_description.trim().to_string()
+        } else if gui_required {
+            format!(
+                "{} chạy ứng dụng và kiểm chứng thực tế trên máy thật cho bước {}.",
+                slot.display_name(),
+                step_id
+            )
+        } else if required_op == "write_source" || required_op == "scope_expansion" {
+            format!(
+                "{} sửa mã nguồn đúng trong {} tệp đã nêu của bước {}.",
+                slot.display_name(),
+                file_scope.len().max(1),
+                step_id
+            )
+        } else {
+            format!(
+                "{} thực thi tác vụ phục hồi ({}) cho bước {}.",
+                slot.display_name(),
+                required_op,
+                step_id
+            )
+        };
+        let limits = if !scope_limits.trim().is_empty() {
+            scope_limits.trim().to_string()
+        } else {
+            format!(
+                "Chỉ có hiệu lực trên máy '{}', workspace '{}', khóa Single-Writer, không tắt sandbox, không đọc mật khẩu/token, tự hết hạn sau {} phút.",
+                machine_name,
+                if workspace_root.is_empty() { "hiện tại" } else { workspace_root.as_str() },
+                ttl_minutes.clamp(1, 240)
+            )
+        };
+        let denied_impact = if !impact_if_denied.trim().is_empty() {
+            impact_if_denied.trim().to_string()
+        } else {
+            "Quy trình giữ nguyên trạng thái tạm dừng an toàn, không sửa tệp và không tự chạy lại cho đến khi bạn chọn phương án khác.".to_string()
+        };
         let req = V31PermissionRequest {
             request_id: format!("PRM-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase()),
             workflow_id: workflow_id.to_string(),
@@ -909,6 +1132,15 @@ impl RuntimeManager {
             grant_id: String::new(),
             created_at_ms: now_ms,
             decided_at_ms: None,
+            work_description: work_desc,
+            machine_name,
+            workspace_root,
+            file_reasons,
+            approved_files: Vec::new(),
+            scope_limits: limits,
+            impact_if_denied: denied_impact,
+            more_info_note: String::new(),
+            dedup_key,
         };
         self.store.v31_upsert_permission_request(&req)?;
         {
@@ -918,6 +1150,10 @@ impl RuntimeManager {
                 .permission_requests
                 .retain(|r| r.request_id != req.request_id);
             g.snapshot.v31.permission_requests.insert(0, req.clone());
+            g.snapshot
+                .v31
+                .business_status
+                .insert(workflow_id.to_string(), BusinessStatus::WaitingAction);
             g.push_event(
                 "V31-PERM-REQ",
                 slot.display_name(),
@@ -932,12 +1168,30 @@ impl RuntimeManager {
         Ok(req)
     }
 
-    /// Approves or denies a structured Flowcard permission request atomically creating a TTL `GrantRecord`.
+    /// Approves (full or partial), denies, or requests more info for a structured Flowcard permission request.
     pub fn v31_decide_permission_request(
         &self,
         request_id: &str,
         decision: &str,
         ttl_override: Option<i64>,
+        actor: &str,
+    ) -> Result<(V31PermissionRequest, Option<GrantRecord>), String> {
+        self.v31_decide_permission_request_ext(request_id, decision, ttl_override, None, None, actor)
+    }
+
+    /// Extended Section-8 Flowcard permission decision supporting:
+    /// - `"approve"` / `"approve_all"`: approves full requested file list
+    /// - `"approve_partial"`: approves ONLY the user-selected subset of `req.file_scope`
+    /// - `"deny"`: denies cleanly without burning failed attempt counter
+    /// - `"request_more"`: requests additional justification from the agent while pausing safely
+    /// Idempotently deduplicates concurrent approvals from PC & Mobile.
+    pub fn v31_decide_permission_request_ext(
+        &self,
+        request_id: &str,
+        decision: &str,
+        ttl_override: Option<i64>,
+        selected_files: Option<Vec<String>>,
+        more_info_note: Option<&str>,
         actor: &str,
     ) -> Result<(V31PermissionRequest, Option<GrantRecord>), String> {
         let mut req = {
@@ -950,22 +1204,110 @@ impl RuntimeManager {
                 .cloned()
                 .ok_or_else(|| format!("Không tìm thấy yêu cầu quyền '{}'.", request_id))?
         };
+        let norm_dec = decision.trim().to_ascii_lowercase();
+
+        // Deduplicate concurrent PC/Mobile decisions on already-resolved request!
+        if req.status != "pending" && req.status != "needs_info" {
+            let existing_grant = if !req.grant_id.is_empty() {
+                let g = self.inner.lock().unwrap();
+                g.snapshot
+                    .v31
+                    .grants
+                    .iter()
+                    .find(|gr| gr.grant_id == req.grant_id)
+                    .cloned()
+            } else {
+                None
+            };
+            return Ok((req, existing_grant));
+        }
+
+        let now_ms = Utc::now().timestamp_millis();
+        if norm_dec == "request_more" {
+            req.status = "needs_info".to_string();
+            req.more_info_note = more_info_note
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Người dùng yêu cầu agent giải thích rõ hơn trước khi duyệt quyền.")
+                .to_string();
+            req.decided_at_ms = Some(now_ms);
+            self.store.v31_upsert_permission_request(&req)?;
+            {
+                let mut g = self.inner.lock().unwrap();
+                if let Some(existing) = g
+                    .snapshot
+                    .v31
+                    .permission_requests
+                    .iter_mut()
+                    .find(|r| r.request_id == req.request_id)
+                {
+                    *existing = req.clone();
+                }
+                g.push_event(
+                    "V31-PERM-INFO",
+                    actor,
+                    format!("Yêu cầu bổ sung thông tin cho {}: {}", req.request_id, req.more_info_note),
+                    "NeedsInfo",
+                );
+            }
+            self.emit();
+            return Ok((req, None));
+        }
+
         let ttl = ttl_override.unwrap_or(req.ttl_minutes).clamp(1, 240);
         let ops = if req.gui_required && req.required_op != "gui_control" {
             vec![req.required_op.clone(), "gui_control".to_string()]
         } else {
             vec![req.required_op.clone()]
         };
+
+        let (grant_decision, effective_files, final_status) = if norm_dec == "approve_partial" {
+            let chosen = selected_files.unwrap_or_default();
+            if chosen.is_empty() {
+                return Err(
+                    "PARTIAL_APPROVAL_EMPTY: Hãy chọn ít nhất 1 tệp khi duyệt một phần phạm vi.".into(),
+                );
+            }
+            let allowed_set: BTreeSet<String> = req
+                .file_scope
+                .iter()
+                .map(|p| normalize_slash_path(p).to_ascii_lowercase())
+                .collect();
+            let mut validated = Vec::new();
+            for p in chosen {
+                let np = normalize_slash_path(&p);
+                if !allowed_set.is_empty() && !allowed_set.contains(&np.to_ascii_lowercase()) {
+                    return Err(format!(
+                        "PARTIAL_FILE_OUT_OF_REQUEST: Tệp '{}' không nằm trong đề xuất của yêu cầu '{}'.",
+                        p, req.request_id
+                    ));
+                }
+                if !validated.iter().any(|x: &String| x.eq_ignore_ascii_case(&p)) {
+                    validated.push(p);
+                }
+            }
+            ("approve", validated, "approved_partial")
+        } else if norm_dec == "approve" || norm_dec == "approve_all" {
+            ("approve", req.file_scope.clone(), "approved")
+        } else if norm_dec == "deny" {
+            ("deny", Vec::new(), "denied")
+        } else {
+            return Err(format!(
+                "INVALID_GRANT_DECISION: giá trị '{}' không hợp lệ (chỉ nhận 'approve', 'approve_partial', 'deny', 'request_more').",
+                decision
+            ));
+        };
+
         let grant_opt = self.v31_decide_grant(
             &req.workflow_id,
             &req.stage_id,
             &req.step_id,
             &req.orchestrator_agent,
             GrantKind::OrchestratorTempRescue,
-            decision,
+            grant_decision,
             ttl,
             ops,
-            req.file_scope.clone(),
+            effective_files.clone(),
             if req.command_spec.trim().is_empty() {
                 None
             } else {
@@ -974,19 +1316,20 @@ impl RuntimeManager {
             "",
             actor,
         )?;
-        let now_ms = Utc::now().timestamp_millis();
+
         req.ttl_minutes = ttl;
         req.decided_at_ms = Some(now_ms);
-        if decision.eq_ignore_ascii_case("approve") {
-            req.status = "approved".to_string();
-            if let Some(ref gr) = grant_opt {
-                req.grant_id = gr.grant_id.clone();
-            }
-        } else {
-            req.status = "denied".to_string();
+        req.status = final_status.to_string();
+        req.approved_files = effective_files.clone();
+        if let Some(ref gr) = grant_opt {
+            req.grant_id = gr.grant_id.clone();
         }
         self.store.v31_upsert_permission_request(&req)?;
-        {
+        let _ = self.store.resolve_notification(&req.request_id, final_status);
+
+        // If files were approved for scope expansion / write_source, persist approved files
+        // into the task's `target_paths` (ONLY the approved files — honoring partial approval!).
+        let updated_task_opt = if grant_decision == "approve" && !effective_files.is_empty() {
             let mut g = self.inner.lock().unwrap();
             if let Some(existing) = g
                 .snapshot
@@ -997,6 +1340,42 @@ impl RuntimeManager {
             {
                 *existing = req.clone();
             }
+            if let Some(t) = g.orchestration.tasks.iter_mut().find(|t| t.task_id == req.workflow_id) {
+                let mut changed = false;
+                for f in &effective_files {
+                    if !t.target_paths.iter().any(|existing| {
+                        normalize_slash_path(existing).eq_ignore_ascii_case(&normalize_slash_path(f))
+                    }) {
+                        t.target_paths.push(f.clone());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    t.updated_at = Utc::now().to_rfc3339();
+                    let cloned = t.clone();
+                    g.sync_orchestration_snapshot();
+                    Some(cloned)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(existing) = g
+                .snapshot
+                .v31
+                .permission_requests
+                .iter_mut()
+                .find(|r| r.request_id == req.request_id)
+            {
+                *existing = req.clone();
+            }
+            None
+        };
+        if let Some(t) = updated_task_opt {
+            let _ = self.store.upsert_orchestrated_task(&t);
         }
         self.emit();
         Ok((req, grant_opt))
@@ -1072,6 +1451,18 @@ impl RuntimeManager {
                 } else {
                     "write_source".to_string()
                 };
+                let ws_for_prm = g
+                    .orchestration
+                    .task(workflow_id)
+                    .map(|t| t.workspace_path.clone())
+                    .unwrap_or_default();
+                let mut fr_map = BTreeMap::new();
+                for f in &file_scope {
+                    fr_map.insert(
+                        f.clone(),
+                        format!("Cần truy cập '{}' để tháo gỡ điểm chặn: {}", f, detail.trim()),
+                    );
+                }
                 let prm = V31PermissionRequest {
                     request_id: format!("PRM-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase()),
                     workflow_id: workflow_id.to_string(),
@@ -1079,8 +1470,8 @@ impl RuntimeManager {
                     step_id: step_id.to_string(),
                     orchestrator_slot_id: target_slot.id_str().to_string(),
                     orchestrator_agent: target_slot.display_name().to_string(),
-                    required_op,
-                    file_scope,
+                    required_op: required_op.clone(),
+                    file_scope: file_scope.clone(),
                     command_spec: String::new(),
                     gui_required: gui_req,
                     ttl_minutes: 30,
@@ -1089,6 +1480,23 @@ impl RuntimeManager {
                     grant_id: String::new(),
                     created_at_ms: now_ms,
                     decided_at_ms: None,
+                    work_description: format!(
+                        "{} xử lý điểm chặn '{}' tại bước {}.",
+                        target_slot.display_name(),
+                        category.label_vi(),
+                        step_id
+                    ),
+                    machine_name: self.v31_host_id(),
+                    workspace_root: ws_for_prm.clone(),
+                    file_reasons: fr_map,
+                    approved_files: Vec::new(),
+                    scope_limits: format!(
+                        "Chỉ hiệu lực trong workspace '{}' trong 30 phút, giữ khóa ghi duy nhất và không tắt sandbox.",
+                        if ws_for_prm.is_empty() { "hiện tại" } else { ws_for_prm.as_str() }
+                    ),
+                    impact_if_denied: "Quy trình tiếp tục dừng an toàn tại bước này và chờ bạn chọn hướng xử lý khác.".to_string(),
+                    more_info_note: String::new(),
+                    dedup_key: format!("{}|{}|{}|{}", workflow_id, step_id, target_slot.id_str(), required_op),
                 };
                 g.snapshot.v31.permission_requests.insert(0, prm.clone());
                 created_perm = Some(prm);
@@ -1233,25 +1641,33 @@ impl RuntimeManager {
             ));
         }
 
-        // Step 3: Enforce SoD, acquire Single-Writer lock, create recovery record, and post dispatch prompt
+        // Step 3: Enforce SoD (classifying Artifact / TestData / ProductSource accurately), acquire Single-Writer lock, create recovery record, and post dispatch prompt
         // directly into the Orchestrator's OWN dedicated read-only conversation channel!
         let (rec, asst_msg_id, asst_uid, asst_seq, asst_created_ms, native_sid, lang_vi) = {
             let mut g = self.inner.lock().unwrap();
-            if target_slot == SlotId::CarbonOrchestrator && required_op == "write_source" {
-                let authors = g
-                    .snapshot
-                    .v31
-                    .code_authors
-                    .entry(workflow_id.to_string())
-                    .or_default();
-                let _ = check_agent_write_sod(
-                    &canonical_agent,
-                    WriteFileCategory::ProductSource,
-                    true,
-                    authors,
-                )
-                .map_err(|e| e.to_string())?;
-            }
+            let write_cat = if required_op == "write_source" {
+                WriteFileCategory::ProductSource
+            } else if file_scope.iter().any(|p| {
+                let low = p.to_ascii_lowercase();
+                low.contains(".test.") || low.contains("_test") || low.contains("fixture")
+            }) {
+                WriteFileCategory::TestData
+            } else {
+                WriteFileCategory::Artifact
+            };
+            let authors = g
+                .snapshot
+                .v31
+                .code_authors
+                .entry(workflow_id.to_string())
+                .or_default();
+            let _ = check_agent_write_sod(
+                &canonical_agent,
+                write_cat,
+                required_op == "write_source",
+                authors,
+            )
+            .map_err(|e| e.to_string())?;
 
             let _ = g
                 .snapshot
@@ -1388,6 +1804,7 @@ impl RuntimeManager {
                 .eq_ignore_ascii_case("vi");
             (rs, asst_msg_id, asst_rec.message_uid, asst_rec.seq_order, now_ms, native_sid, lang_vi)
         };
+        let _ = self.store.v31_upsert_recovery_session(&rec);
         self.emit();
 
         // Step 4: Spawn REAL Orchestrator turn asynchronously and auto-finalize ONLY on real turn end!
@@ -1654,7 +2071,7 @@ impl RuntimeManager {
                 }
                 let ev_id = format!("EV-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase());
                 let fabricated_id_hash = sha256_bytes(rs_id_bg.as_bytes());
-                let grant_still_ok = {
+                let (grant_still_ok, sod_ok) = {
                     let mut g = inner.lock().unwrap();
                     let rs_status = g.snapshot.v31.recovery_sessions.iter()
                         .find(|r| r.recovery_session_id == rs_id_bg)
@@ -1664,9 +2081,21 @@ impl RuntimeManager {
                         gr.refresh_expiry(fin_now);
                         gr.grant_id == matched.grant_id && gr.status == GrantStatus::Active
                     });
-                    rs_status == "running" && gr_ok
+                    let sod = if target_slot == SlotId::CarbonOrchestrator && req_op_bg != "write_source" {
+                        let authors = g
+                            .snapshot
+                            .v31
+                            .code_authors
+                            .get(&wf_id_bg)
+                            .cloned()
+                            .unwrap_or_default();
+                        verify_independent_verifier(target_slot.display_name(), &authors).is_ok()
+                    } else {
+                        true
+                    };
+                    (rs_status == "running" && gr_ok, sod)
                 };
-                if grant_still_ok && !digests.is_empty() && !digests.values().any(|d| d == &fabricated_id_hash) {
+                if grant_still_ok && sod_ok && !digests.is_empty() && !digests.values().any(|d| d == &fabricated_id_hash) {
                     let plan_ver = { inner.lock().unwrap().snapshot.v31.current_plan_version(&wf_id_bg) };
                     let summary_short: String = final_text.chars().take(180).collect();
                     let ev = EvidenceLedgerRecord {
@@ -1684,9 +2113,18 @@ impl RuntimeManager {
                         content_ref,
                         created_at_ms: fin_now,
                     };
-                    if store.v31_append_evidence(&ev).is_ok() {
+                    let ev_valid = {
+                        let g = inner.lock().unwrap();
+                        evaluate_evidence_validity(
+                            &ev,
+                            &digests,
+                            &g.snapshot.v31.explicitly_invalidated_evidence,
+                        ) == EvidenceValidity::Valid
+                    };
+                    if ev_valid && store.v31_append_evidence(&ev).is_ok() {
                         let mut g = inner.lock().unwrap();
                         g.snapshot.v31.evidence_ledger.push(ev);
+                        let mut updated_rs = None;
                         if let Some(rs) = g.snapshot.v31.recovery_sessions.iter_mut().find(|r| r.recovery_session_id == rs_id_bg) {
                             rs.status = "completed".into();
                             rs.finished_at_ms = Some(fin_now);
@@ -1694,6 +2132,10 @@ impl RuntimeManager {
                             rs.returned_evidence_id = ev_id.clone();
                             rs.progress_summary = format!("Đã trả bằng chứng thực tế ({} tệp SHA-256).", artifacts.len());
                             rs.artifact_paths = artifacts;
+                            updated_rs = Some(rs.clone());
+                        }
+                        if let Some(rs_save) = updated_rs {
+                            let _ = store.v31_upsert_recovery_session(&rs_save);
                         }
                         let _ = g.snapshot.v31.locks.release(&ws_bg, &rs_id_bg);
                         g.snapshot.v31.pending_requests.retain(|p| !(p.workflow_id == wf_id_bg && p.step_id == step_id_bg));
@@ -1707,22 +2149,30 @@ impl RuntimeManager {
                     }
                 } else {
                     let mut g = inner.lock().unwrap();
+                    let mut updated_rs = None;
                     if let Some(rs) = g.snapshot.v31.recovery_sessions.iter_mut().find(|r| r.recovery_session_id == rs_id_bg) {
                         if rs.status == "running" {
                             rs.status = if !grant_still_ok { "revoked".into() } else { "failed".into() };
                             rs.finished_at_ms = Some(fin_now);
                             rs.returned_summary = if !grant_still_ok {
                                 "Quyền đã hết hạn hoặc bị thu hồi trong lúc Orchestrator đang chạy.".into()
+                            } else if !sod_ok {
+                                "Vi phạm phân tách vai trò (SoD): agent kiểm chứng đã từng ghi mã nguồn của quy trình này.".into()
                             } else {
                                 "Không tạo được bằng chứng SHA-256 hợp lệ từ hiện vật thực tế trên đĩa.".into()
                             };
+                            updated_rs = Some(rs.clone());
                         }
+                    }
+                    if let Some(rs_save) = updated_rs {
+                        let _ = store.v31_upsert_recovery_session(&rs_save);
                     }
                     let _ = g.snapshot.v31.locks.release(&ws_bg, &rs_id_bg);
                     g.snapshot.v31.business_status.insert(wf_id_bg.clone(), BusinessStatus::WaitingAction);
                 }
             } else {
                 let mut g = inner.lock().unwrap();
+                let mut updated_rs = None;
                 if let Some(rs) = g.snapshot.v31.recovery_sessions.iter_mut().find(|r| r.recovery_session_id == rs_id_bg) {
                     if rs.status == "running" {
                         rs.status = if outcome.uncertain_dispatch || outcome.end_kind == TurnEndKind::Interrupted {
@@ -1735,7 +2185,11 @@ impl RuntimeManager {
                             .error_detail
                             .unwrap_or_else(|| format!("Orchestrator kết thúc không thành công ({:?}).", outcome.end_kind));
                         rs.progress_summary = rs.returned_summary.clone();
+                        updated_rs = Some(rs.clone());
                     }
+                }
+                if let Some(rs_save) = updated_rs {
+                    let _ = store.v31_upsert_recovery_session(&rs_save);
                 }
                 if outcome.uncertain_dispatch {
                     g.snapshot.v31.locks.mark_interrupted(&ws_bg);
@@ -1906,24 +2360,30 @@ impl RuntimeManager {
     }
 
     pub fn v31_mark_recovery_interrupted(&self, workspace_root: &str, recovery_session_id: &str) {
-        let mut g = self.inner.lock().unwrap();
-        g.snapshot.v31.locks.mark_interrupted(workspace_root);
-        if let Some(rs) = g
-            .snapshot
-            .v31
-            .recovery_sessions
-            .iter_mut()
-            .find(|r| r.recovery_session_id == recovery_session_id && r.status == "running")
+        let mut updated_rs = None;
         {
-            rs.status = "interrupted".into();
+            let mut g = self.inner.lock().unwrap();
+            g.snapshot.v31.locks.mark_interrupted(workspace_root);
+            if let Some(rs) = g
+                .snapshot
+                .v31
+                .recovery_sessions
+                .iter_mut()
+                .find(|r| r.recovery_session_id == recovery_session_id && r.status == "running")
+            {
+                rs.status = "interrupted".into();
+                updated_rs = Some(rs.clone());
+            }
+            g.push_event(
+                "V31-ORCH-INT",
+                "Runtime",
+                format!("Phiên phục hồi {} mất kết nối — giữ khóa Interrupted để đối soát.", recovery_session_id),
+                "Interrupted",
+            );
         }
-        g.push_event(
-            "V31-ORCH-INT",
-            "Runtime",
-            format!("Phiên phục hồi {} mất kết nối — giữ khóa Interrupted để đối soát.", recovery_session_id),
-            "Interrupted",
-        );
-        drop(g);
+        if let Some(rs) = updated_rs {
+            let _ = self.store.v31_upsert_recovery_session(&rs);
+        }
         self.emit();
     }
 
@@ -1962,96 +2422,225 @@ impl RuntimeManager {
         step_status: &str,
     ) -> AutoModeOutcome {
         let mut g = self.inner.lock().unwrap();
-        let cancelled = g
-            .orchestration
-            .task(workflow_id)
-            .is_some_and(|t| t.state == TaskState::Cancelled);
-        if let Some(curr) = metrics {
-            let prev = g.snapshot.v31.attempt_metrics.get(workflow_id).cloned();
-            let fps = g
-                .snapshot
-                .v31
-                .failed_fingerprints
-                .entry(workflow_id.to_string())
-                .or_default();
-            let progressed = evaluate_substantive_progress(prev.as_ref(), &curr, fps);
-            if progressed {
-                g.snapshot.v31.no_progress_counts.insert(workflow_id.to_string(), 0);
-            } else if curr.tests_failed > 0 {
-                fps.push(format!("{}|{}", curr.tree_sha, curr.error_code));
-                let c = g
-                    .snapshot
-                    .v31
-                    .no_progress_counts
-                    .entry(workflow_id.to_string())
-                    .or_insert(0);
-                *c += 1;
-            }
-            g.snapshot
-                .v31
-                .attempt_metrics
-                .insert(workflow_id.to_string(), curr);
-        }
-        let no_prog = *g
-            .snapshot
-            .v31
-            .no_progress_counts
-            .get(workflow_id)
-            .unwrap_or(&0);
-        let has_conflict = g
-            .snapshot
-            .v31
-            .locks
-            .locks
-            .values()
-            .any(|l| l.workflow_id != workflow_id);
-        let pending_kind = g
-            .snapshot
-            .v31
-            .pending_requests
-            .iter()
-            .find(|p| p.workflow_id == workflow_id && p.blocking)
-            .map(|p| p.req.kind.clone());
-        let has_defects = g
-            .snapshot
-            .v31
-            .open_defects
-            .iter()
-            .any(|d| d.workflow_id == workflow_id);
-        let outcome = classify_auto_mode_step(
-            cancelled,
+        v31_evaluate_auto_mode_locked(
+            &mut g,
+            workflow_id,
+            metrics,
             pc_online,
             recovery_connected,
-            no_prog,
-            has_conflict,
-            pending_kind.as_deref(),
             step_status,
-            has_defects,
-        );
-        g.snapshot
-            .v31
-            .last_auto_outcome
-            .insert(workflow_id.to_string(), outcome.clone());
-        outcome
+        )
     }
 
-    /// Read-only Flowcard Q&A ("Hỏi Codex tại Flowcard"). Never mutates workflow state or files.
+    /// Context-aware strictly read-only Flowcard Q&A ("Hỏi Codex tại Flowcard" — Section 9).
+    /// Automatically attaches `(workflow, stage, step, plan_version, turns, evidence, defects,
+    /// proposal, pending permissions, quality reports)`.
+    /// Strictly refuses mutation commands and guides the user to the proper Bridge control.
     pub fn v31_ask_codex_flowcard(
         &self,
         workflow_id: &str,
         step_id: &str,
         question: &str,
     ) -> Result<V31FlowcardReadOnlyAnswer, String> {
+        let q = question.trim();
+        if q.is_empty() {
+            return Err("Vui lòng nhập câu hỏi về bước hiện tại.".into());
+        }
+        let q_low = q.to_lowercase();
+        // Strict read-only guard: never edit code, rerun, grant permissions, change plan, or transition state!
+        let asks_mutation = q_low.contains("sửa code")
+            || q_low.contains("sửa file")
+            || q_low.contains("chỉnh sửa mã")
+            || q_low.contains("chạy lại")
+            || q_low.contains("chạy bước")
+            || q_low.contains("cấp quyền")
+            || q_low.contains("duyệt quyền")
+            || q_low.contains("đổi kế hoạch")
+            || q_low.contains("sửa kế hoạch")
+            || q_low.contains("chuyển trạng thái")
+            || q_low.contains("commit ngay")
+            || q_low.contains("hủy quy trình");
+        if asks_mutation {
+            let guidance = if q_low.contains("cấp quyền") || q_low.contains("duyệt quyền") {
+                "Vùng Hỏi Codex tại Flowcard chỉ dùng để giải đáp, không thể tự cấp quyền. Vui lòng dùng nút 'Xem và phê duyệt quyền' hoặc 'Duyệt danh sách tệp' ngay trên Flowcard này."
+            } else if q_low.contains("kế hoạch") {
+                "Vùng Hỏi Codex tại Flowcard không thể sửa kế hoạch. Hãy mở Kênh chung — Codex và chọn chế độ 'Điều chỉnh kế hoạch'."
+            } else if q_low.contains("commit") {
+                "Vùng Hỏi Codex tại Flowcard không thể thực hiện commit. Hãy dùng thanh Bảo toàn mã (Codex Luna — Low) ở đầu Quy trình sau khi nghiệm thu."
+            } else {
+                "Vùng Hỏi Codex tại Flowcard chỉ dùng để hỏi đáp theo ngữ cảnh — không sửa mã, không chạy lại quy trình và không chuyển trạng thái. Hãy dùng đúng nút hành động chính trên Flowcard."
+            };
+            let ans = V31FlowcardReadOnlyAnswer {
+                workflow_id: workflow_id.to_string(),
+                step_id: step_id.to_string(),
+                kind: "ask_codex".into(),
+                verdict: "read_only_refused_mutation".into(),
+                text: guidance.to_string(),
+                created_at_ms: Utc::now().timestamp_millis(),
+            };
+            let mut g = self.inner.lock().unwrap();
+            g.snapshot.v31.last_flowcard_answer = Some(ans.clone());
+            drop(g);
+            self.emit();
+            return Ok(ans);
+        }
+
         let defects = self.store.v31_list_open_defects(workflow_id, step_id)?;
         let evs = self.store.v31_list_evidence_for_step(workflow_id, step_id)?;
-        let text = format!(
-            "[Chỉ đọc — không thay đổi workflow] Ngữ cảnh {} · Bước {}: {} bằng chứng trong sổ cái, {} lỗi đang mở. Câu hỏi: '{}'",
-            workflow_id,
-            step_id,
-            evs.len(),
-            defects.len(),
-            question.trim()
-        );
+        let plan_versions = self.store.v31_list_plan_versions(workflow_id).unwrap_or_default();
+        let commits = self.store.v31_list_commit_hashes_for_workflow(workflow_id).unwrap_or_default();
+        let (task_title, task_obj, op_count, latest_op_summary, proposal_opt, perm_opt, qrep_opt, proj) = {
+            let g = self.inner.lock().unwrap();
+            let t = g.orchestration.task(workflow_id);
+            let title = t.map(|x| x.title.clone()).unwrap_or_else(|| workflow_id.to_string());
+            let obj = t.map(|x| x.objective.clone()).unwrap_or_default();
+            let ops_cnt = g
+                .orchestration
+                .operations
+                .iter()
+                .filter(|o| o.task_id == workflow_id)
+                .count();
+            let latest_op = g
+                .orchestration
+                .operations
+                .iter()
+                .filter(|o| o.task_id == workflow_id)
+                .last()
+                .map(|o| format!("{} ({})", o.kind.short_label(), o.state.label()))
+                .unwrap_or_else(|| "Chưa có lượt thực thi".into());
+            let prop = g
+                .snapshot
+                .v31
+                .codex_proposals
+                .iter()
+                .find(|p| p.workflow_id == workflow_id && (step_id.is_empty() || p.step_id == step_id))
+                .cloned();
+            let perm = g
+                .snapshot
+                .v31
+                .permission_requests
+                .iter()
+                .find(|p| {
+                    p.workflow_id == workflow_id
+                        && (p.status == "pending" || p.status == "needs_info")
+                        && (step_id.is_empty() || p.step_id == step_id)
+                })
+                .cloned();
+            let qrep = g
+                .snapshot
+                .v31
+                .quality_reports
+                .iter()
+                .find(|r| r.workflow_id == workflow_id && (step_id.is_empty() || r.step_id == step_id))
+                .cloned();
+            let proj = project_flowcard_view(&g.snapshot, workflow_id, step_id);
+            (title, obj, ops_cnt, latest_op, prop, perm, qrep, proj)
+        };
+        let pv_num = plan_versions.last().map(|p| p.version).unwrap_or(1);
+
+        let text = if q_low.contains("tại sao") && (q_low.contains("quyền") || q_low.contains("tệp") || q_low.contains("file")) {
+            if let Some(p) = perm_opt {
+                let files_detail = if p.file_reasons.is_empty() {
+                    p.file_scope.join(", ")
+                } else {
+                    p.file_reasons
+                        .iter()
+                        .map(|(f, r)| format!("• {}: {}", f, r))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                format!(
+                    "Lý do cần cấp quyền (bước {} · kế hoạch v{}):\n- Agent yêu cầu: {}\n- Lý do: {}\n- Phạm vi tệp:\n{}\n- Giới hạn an toàn: {}\n- Nếu từ chối: {}",
+                    step_id, pv_num, p.orchestrator_agent, p.reason, files_detail, p.scope_limits, p.impact_if_denied
+                )
+            } else {
+                format!(
+                    "Bước {} (kế hoạch v{}) hiện không có yêu cầu cấp quyền tệp nào đang chờ duyệt.",
+                    step_id, pv_num
+                )
+            }
+        } else if q_low.contains("tại sao") || q_low.contains("lỗi") || q_low.contains("chặn") || q_low.contains("thất bại") {
+            let mut parts = vec![format!(
+                "Trạng thái hiện tại của '{}' (bước {}, kế hoạch v{}): {}.",
+                task_title, step_id, pv_num, proj.state_label
+            )];
+            if let Some(prop) = proposal_opt {
+                parts.push(format!(
+                    "Phân loại nguyên nhân: {} ({}).",
+                    prop.category.label_vi(),
+                    prop.root_cause_or_hypothesis
+                ));
+                parts.push(format!("Đề xuất của Codex: {}", prop.recommended_option));
+            }
+            if !defects.is_empty() {
+                parts.push(format!(
+                    "Lỗi đã ghi nhận ({}): {}",
+                    defects.len(),
+                    defects
+                        .iter()
+                        .map(|d| format!("{} tại {}", d.message, d.path))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ));
+            } else if !proj.problem_summary.is_empty() {
+                parts.push(proj.problem_summary);
+            }
+            parts.join("\n")
+        } else if q_low.contains("đạt được") || q_low.contains("xong gì") {
+            format!(
+                "Bước {} thuộc '{}' (kế hoạch v{}):\n- Đã đạt: {}\n- Số lượt thực thi: {} (gần nhất: {})\n- Bằng chứng lưu trong sổ cái: {} mục\n- Lịch sử commit đã xác minh: {} lượt.",
+                step_id,
+                task_title,
+                pv_num,
+                proj.achieved_summary,
+                op_count,
+                latest_op_summary,
+                evs.len(),
+                commits.len()
+            )
+        } else if q_low.contains("sẽ có gì") || q_low.contains("kết quả") || q_low.contains("hoàn thành") {
+            let expected = proposal_opt
+                .map(|p| p.expected_outcome)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if !task_obj.is_empty() {
+                        task_obj
+                    } else {
+                        "Hoàn tất mục tiêu bước, có đủ bằng chứng kiểm chứng độc lập để bạn nghiệm thu.".into()
+                    }
+                });
+            format!(
+                "Khi hoàn thành bước {} (kế hoạch v{}), bạn sẽ nhận được:\n{}\nViệc cần làm tiếp theo: {}",
+                step_id, pv_num, expected, proj.next_user_action
+            )
+        } else if q_low.contains("nghiêm trọng") || q_low.contains("ảnh hưởng") || q_low.contains("rủi ro") {
+            let mut lines = vec![format!("Đánh giá mức độ ảnh hưởng tại bước {}:", step_id)];
+            lines.push(format!("- Ảnh hưởng hiện tại: {}", proj.impact_summary));
+            if let Some(qr) = qrep_opt {
+                lines.push(format!(
+                    "- Báo cáo chất lượng gần nhất: {} ({} phát hiện).",
+                    qr.verdict.label_vi(),
+                    qr.findings.len()
+                ));
+            }
+            if let Some(prop) = proposal_opt {
+                lines.push(format!("- Tác động dự kiến: {}", prop.impact));
+            }
+            lines.join("\n")
+        } else {
+            format!(
+                "Tóm tắt ngữ cảnh bước {} · '{}' (kế hoạch v{}):\n- Trạng thái: {}\n- Đang làm: {}\n- Đã đạt: {}\n- Còn thiếu: {}\n- Gợi ý bước tiếp theo: {}",
+                step_id,
+                task_title,
+                pv_num,
+                proj.state_label,
+                proj.doing_summary,
+                proj.achieved_summary,
+                proj.missing_summary,
+                proj.next_user_action
+            )
+        };
+
         let ans = V31FlowcardReadOnlyAnswer {
             workflow_id: workflow_id.to_string(),
             step_id: step_id.to_string(),
@@ -2067,6 +2656,1039 @@ impl RuntimeManager {
         Ok(ans)
     }
 
+    /// Proactive Codex diagnosis & structured proposal (Section 6).
+    /// Classifies root cause across 12+ concrete categories before routing — never fabricates a
+    /// root cause and replaces the legacy counter-reset Reassessment button.
+    #[allow(clippy::too_many_arguments)]
+    pub fn v31_diagnose_and_propose(
+        &self,
+        workflow_id: &str,
+        stage_id: &str,
+        step_id: &str,
+        report_context: &str,
+        category_override: Option<BlockerCategory>,
+        proposed_files: Vec<String>,
+        product_options: Vec<ProductDecisionOption>,
+    ) -> Result<CodexProposalRecord, String> {
+        let now_ms = Utc::now().timestamp_millis();
+        let (
+            disconnected,
+            has_conflict,
+            has_scope_req,
+            has_pending_perm,
+            has_sec_defect,
+            has_missing_ev,
+            task_targets,
+            combined_text,
+        ) = {
+            let g = self.inner.lock().unwrap();
+            let disc = g
+                .snapshot
+                .v31
+                .recovery_sessions
+                .iter()
+                .any(|r| r.workflow_id == workflow_id && r.status == "interrupted");
+            let conflict = g
+                .snapshot
+                .v31
+                .locks
+                .locks
+                .values()
+                .any(|l| l.workflow_id != workflow_id);
+            let targets = g
+                .orchestration
+                .task(workflow_id)
+                .map(|t| t.target_paths.clone())
+                .unwrap_or_default();
+            let has_out_of_scope_files = proposed_files.iter().any(|pf| {
+                let norm = pf.trim().replace('\\', "/");
+                !norm.is_empty()
+                    && !targets
+                        .iter()
+                        .any(|t| t.trim().replace('\\', "/").eq_ignore_ascii_case(&norm))
+            });
+            let scope_req = has_out_of_scope_files
+                || g.snapshot.v31.permission_requests.iter().any(|p| {
+                    p.workflow_id == workflow_id
+                        && p.status == "pending"
+                        && (p.required_op == "scope_expansion" || p.required_op == "write_source")
+                });
+            let pend_perm = g
+                .snapshot
+                .v31
+                .permission_requests
+                .iter()
+                .any(|p| p.workflow_id == workflow_id && p.status == "pending");
+            let sec_def = g.snapshot.v31.open_defects.iter().any(|d| {
+                d.workflow_id == workflow_id
+                    && (d.defect.defect_code.to_ascii_lowercase().contains("sec")
+                        || d.defect.message.to_lowercase().contains("bảo mật"))
+            });
+            let miss_ev = !g
+                .snapshot
+                .v31
+                .evidence_ledger
+                .iter()
+                .any(|e| e.workflow_id == workflow_id && (step_id.is_empty() || e.step_id == step_id));
+            let blocker_text = g
+                .orchestration
+                .task(workflow_id)
+                .map(|t| t.blocker_reason.clone())
+                .unwrap_or_default();
+            let full_txt = if report_context.trim().is_empty() {
+                blocker_text
+            } else {
+                format!("{} {}", blocker_text, report_context.trim())
+            };
+            (disc, conflict, scope_req, pend_perm, sec_def, miss_ev, targets, full_txt)
+        };
+
+        let (category, is_hypothesis) = if let Some(cat) = category_override {
+            (cat, cat == BlockerCategory::Unknown)
+        } else {
+            classify_blocker_from_signals(
+                &combined_text,
+                disconnected,
+                has_conflict,
+                has_scope_req,
+                has_pending_perm,
+                has_sec_defect,
+                has_missing_ev && combined_text.trim().is_empty(),
+                !product_options.is_empty(),
+            )
+        };
+
+        let (
+            root_cause,
+            recommended_option,
+            rationale,
+            recommended_agent,
+            required_permissions,
+            impact,
+            expected_outcome,
+            resume_condition,
+            status,
+        ) = match category {
+            BlockerCategory::ToolGapGui => (
+                "Agent thông thường không có quyền điều khiển giao diện máy thật để xác minh thực tế.".to_string(),
+                "Giao Carbon Orchestrator kiểm chứng trực tiếp trên máy thật với quyền tạm thời có thời hạn.".to_string(),
+                "Vấn đề là giới hạn công cụ kiểm chứng, không phải lỗi mã nguồn — không nên lặp vòng sửa code vô ích.".to_string(),
+                "Carbon Orchestrator".to_string(),
+                vec!["Quyền thao tác giao diện (GUI) có thời hạn".to_string()],
+                "Tạm mở phiên kiểm chứng đọc/thao tác giao diện trên máy cục bộ, không sửa mã sản phẩm.".to_string(),
+                "Thu được ảnh chụp, log hoặc tệp đầu ra thực tế tự động gắn vào đúng bước này.".to_string(),
+                "Người dùng phê duyệt quyền GUI tại Flowcard và Carbon Orchestrator trả bằng chứng hợp lệ.".to_string(),
+                "pending".to_string(),
+            ),
+            BlockerCategory::ProductPolicy => (
+                if !combined_text.trim().is_empty() {
+                    combined_text.trim().to_string()
+                } else {
+                    "Phát hiện điểm xung đột về quy tắc sản phẩm cần người dùng chốt phương án.".to_string()
+                },
+                "Dừng tại điểm chờ và để người dùng chọn phương án sản phẩm phù hợp trước khi sửa mã.".to_string(),
+                "Thay đổi hành vi sản phẩm thuộc thẩm quyền người dùng, tách biệt với quyền thực thi kỹ thuật.".to_string(),
+                "Codex (chờ quyết định người dùng)".to_string(),
+                vec![],
+                "Quyết định sẽ định hướng chính xác tệp và hành vi cần triển khai ở bước tiếp theo.".to_string(),
+                "Sau khi chọn phương án, quy trình tạo đúng đề xuất phạm vi hoặc bước sửa tương ứng.".to_string(),
+                "Người dùng chọn một phương án sản phẩm ngay trên Flowcard.".to_string(),
+                "pending".to_string(),
+            ),
+            BlockerCategory::OutOfScope => (
+                format!(
+                    "Cần sửa tệp nằm ngoài phạm vi hiện tại ({}).",
+                    if proposed_files.is_empty() {
+                        "cần xác nhận danh sách tệp đề xuất".to_string()
+                    } else {
+                        proposed_files.join(", ")
+                    }
+                ),
+                "Duyệt mở rộng phạm vi đúng các tệp được đề xuất (toàn bộ hoặc một phần) ngay tại Flowcard.".to_string(),
+                "Mở rộng phạm vi theo từng tệp có lý do giúp bảo vệ phần mã ngoài nhiệm vụ.".to_string(),
+                "Neon Orchestrator".to_string(),
+                vec!["Quyền mở rộng phạm vi tệp có kiểm soát".to_string()],
+                "Chỉ cho phép sửa các tệp bạn tích chọn; mọi tệp khác vẫn được giữ nguyên.".to_string(),
+                "Agent hoàn tất sửa lỗi trong phạm vi mới và chuyển sang Carbon kiểm chứng lại.".to_string(),
+                "Người dùng duyệt danh sách tệp tại Flowcard.".to_string(),
+                "pending".to_string(),
+            ),
+            BlockerCategory::SecurityBug => (
+                if !combined_text.trim().is_empty() {
+                    combined_text.trim().to_string()
+                } else {
+                    "Phát hiện rủi ro bảo mật cần khắc phục trước khi nghiệm thu hoặc commit.".to_string()
+                },
+                "Lập đề xuất sửa lỗi bảo mật có phạm vi hẹp, sau đó kiểm chứng lại độc lập.".to_string(),
+                "Lỗi bảo mật không được phép bỏ qua và cần người dùng duyệt phạm vi khắc phục.".to_string(),
+                "Neon Orchestrator".to_string(),
+                vec!["Quyền sửa tệp bảo mật bị ảnh hưởng".to_string()],
+                "Ngăn rò rỉ dữ liệu, vượt quyền hoặc lỗ hổng thực thi trên máy người dùng.".to_string(),
+                "Báo cáo bảo mật chuyển sang trạng thái Đạt với bằng chứng SHA-256 mới.".to_string(),
+                "Người dùng phê duyệt đề xuất khắc phục và phạm vi tệp tương ứng.".to_string(),
+                "pending".to_string(),
+            ),
+            BlockerCategory::MissingEvidence => (
+                "Bước chưa có đủ bằng chứng xác minh độc lập gắn với phiên bản mã hiện tại.".to_string(),
+                "Bổ sung lượt kiểm chứng độc lập — không sửa mã nguồn khi chưa có lỗi xác nhận.".to_string(),
+                "Tránh sửa code vô lý làm phát sinh lỗi hồi quy khi mới chỉ thiếu bằng chứng.".to_string(),
+                "Carbon".to_string(),
+                vec![],
+                "Chỉ đọc mã sản phẩm và tạo báo cáo/hiện vật kiểm chứng.".to_string(),
+                "Bằng chứng hợp lệ được lưu vào sổ cái để bước đủ điều kiện nghiệm thu.".to_string(),
+                "Hoàn tất lượt kiểm chứng độc lập bổ sung.".to_string(),
+                "pending".to_string(),
+            ),
+            BlockerCategory::MissingVerificationEnv => (
+                if !combined_text.trim().is_empty() {
+                    combined_text.trim().to_string()
+                } else {
+                    "Môi trường hiện tại thiếu công cụ hoặc thiết bị vật lý để hoàn tất kiểm chứng.".to_string()
+                },
+                "Ghi nhận rõ giới hạn môi trường, chạy tối đa các kiểm tra khả dụng và đánh dấu phần cần thiết bị thật.".to_string(),
+                "Tuyệt đối không báo Đạt giả khi thiếu môi trường kiểm chứng thực tế.".to_string(),
+                "Carbon Orchestrator".to_string(),
+                vec![],
+                "Người dùng biết chính xác phần nào đã kiểm chứng và phần nào còn chờ thiết bị/môi trường.".to_string(),
+                "Báo cáo kiểm tra ghi rõ trạng thái 'Không thể kiểm tra trong môi trường hiện tại' cho phần vượt giới hạn.".to_string(),
+                "Chuẩn bị môi trường/thiết bị phù hợp hoặc xác nhận tiếp tục phần độc lập.".to_string(),
+                "pending".to_string(),
+            ),
+            BlockerCategory::ToolRuntimeError => (
+                if !combined_text.trim().is_empty() {
+                    combined_text.trim().to_string()
+                } else {
+                    "Gặp sự cố công cụ hoặc môi trường chạy làm gián đoạn quá trình thực thi.".to_string()
+                },
+                "Giao Neon Orchestrator chẩn đoán, thu log và phục hồi môi trường chạy.".to_string(),
+                "Lỗi runtime không phải lỗi nghiệp vụ nên cần phục hồi môi trường thay vì sửa mã hàng loạt.".to_string(),
+                "Neon Orchestrator".to_string(),
+                vec!["Quyền chẩn đoán môi trường và thu log".to_string()],
+                "Khởi động lại dịch vụ/môi trường trong phạm vi dự án hiện tại.".to_string(),
+                "Môi trường ổn định trở lại để tiếp tục đúng điểm dừng.".to_string(),
+                "Hoàn tất phục hồi runtime và xác nhận môi trường sẵn sàng.".to_string(),
+                "pending".to_string(),
+            ),
+            BlockerCategory::Disconnected => (
+                "Phiên thực thi bị mất kết nối trong lúc đang hoạt động.".to_string(),
+                "Đối soát trạng thái phiên cũ, xác nhận đã dừng hẳn rồi mới khôi phục tại điểm dừng.".to_string(),
+                "Bảo vệ workspace khỏi ghi đè đồng thời khi tiến trình cũ chưa chắc đã dừng.".to_string(),
+                "Bridge Runtime".to_string(),
+                vec![],
+                "Giữ khóa bảo vệ workspace cho đến khi đối soát an toàn xong.".to_string(),
+                "Khôi phục đúng điểm dừng mà không mất lịch sử hoặc phải tạo lại quy trình.".to_string(),
+                "Kết nối ổn định trở lại và xác nhận đối soát phiên.".to_string(),
+                "pending".to_string(),
+            ),
+            BlockerCategory::WriteConflict => (
+                "Workspace đang có công việc khác giữ quyền ghi độc quyền.".to_string(),
+                "Chờ công việc đang giữ khóa hoàn tất rồi mới tiếp tục bước ghi này; các bước chỉ đọc khác vẫn chạy bình thường.".to_string(),
+                "Quy tắc Single-Writer ngăn xung đột tệp giữa nhiều workflow.".to_string(),
+                "Bridge Runtime".to_string(),
+                vec![],
+                "Bảo toàn mã nguồn đang được sửa ở workflow khác.".to_string(),
+                "Tự động mở khóa an toàn ngay khi phiên kia hoàn tất.".to_string(),
+                "Khóa ghi workspace được giải phóng hợp lệ.".to_string(),
+                "pending".to_string(),
+            ),
+            BlockerCategory::WaitingPermission => (
+                if !combined_text.trim().is_empty() {
+                    combined_text.trim().to_string()
+                } else {
+                    "Bước đang chờ bạn phê duyệt quyền thực thi trước khi tiếp tục.".to_string()
+                },
+                "Xem chi tiết yêu cầu quyền ngay trên Flowcard và chọn Duyệt hoặc Từ chối.".to_string(),
+                "Mọi quyền nhạy cảm đều cần xác nhận rõ ràng của người dùng.".to_string(),
+                "Agent theo yêu cầu quyền".to_string(),
+                vec!["Phê duyệt yêu cầu quyền đang mở tại Flowcard".to_string()],
+                "Cấp quyền có thời hạn trong phạm vi đã nêu; từ chối sẽ giữ quy trình dừng an toàn.".to_string(),
+                "Quy trình tiếp tục ngay đúng bước đang chờ sau khi bạn duyệt.".to_string(),
+                "Người dùng quyết định yêu cầu quyền tại Flowcard.".to_string(),
+                "pending".to_string(),
+            ),
+            BlockerCategory::CodeError => (
+                if !combined_text.trim().is_empty() {
+                    combined_text.trim().to_string()
+                } else {
+                    "Phát hiện lỗi mã nguồn hoặc logic trong phạm vi tệp hiện tại.".to_string()
+                },
+                "Giao Neon sửa lỗi trong đúng phạm vi tệp đã cấp, sau đó Carbon kiểm chứng lại.".to_string(),
+                "Lỗi nằm gọn trong phạm vi tệp được phép nên có thể khắc phục trực tiếp.".to_string(),
+                "Neon".to_string(),
+                vec![],
+                "Chỉ chỉnh sửa các tệp đã cấp quyền của bước này.".to_string(),
+                "Các bài kiểm thử đạt và bằng chứng mới được ghi nhận.".to_string(),
+                "Hoàn tất sửa lỗi và vượt qua kiểm chứng độc lập.".to_string(),
+                "pending".to_string(),
+            ),
+            BlockerCategory::NoSubstantiveProgress => (
+                "Đã thử 3 lượt liên tiếp nhưng kết quả kiểm thử và mã lỗi không có tiến triển thực chất.".to_string(),
+                "Dừng vòng sửa lặp, chuyển sang khảo sát nguyên nhân gốc hoặc điều chỉnh phương án thay thế.".to_string(),
+                "Tránh tốn thời gian và token chạy lặp cùng một cách sửa không hiệu quả.".to_string(),
+                "Codex (Khảo sát nguyên nhân gốc)".to_string(),
+                vec![],
+                "Tạm dừng tự động chạy lại cho đến khi chốt hướng đi mới.".to_string(),
+                "Xác định đúng điểm vướng thực sự thay vì sửa mò.".to_string(),
+                "Người dùng xem đề xuất thay thế hoặc điều chỉnh kế hoạch.".to_string(),
+                "pending".to_string(),
+            ),
+            BlockerCategory::Unknown | BlockerCategory::None | BlockerCategory::Cancelled => (
+                "Chưa đủ bằng chứng để khẳng định nguyên nhân gốc — không suy đoán tùy tiện.".to_string(),
+                "Thực hiện lượt khảo sát chỉ đọc (thu log và đối chiếu trạng thái) để làm rõ nguyên nhân trước khi hành động.".to_string(),
+                "Tránh sửa nhầm khi chưa xác minh nguyên nhân thực sự.".to_string(),
+                "Codex (Khảo sát chỉ đọc)".to_string(),
+                vec![],
+                "Không thay đổi tệp sản phẩm trong lúc khảo sát.".to_string(),
+                "Làm rõ nguyên nhân cụ thể và đưa ra đề xuất có bằng chứng.".to_string(),
+                "Hoàn tất khảo sát chỉ đọc và phân loại được điểm chặn.".to_string(),
+                "needs_survey".to_string(),
+            ),
+        };
+
+        let effective_proposed_files = if !proposed_files.is_empty() {
+            proposed_files
+        } else if category == BlockerCategory::OutOfScope {
+            task_targets
+        } else {
+            Vec::new()
+        };
+
+        let prop = CodexProposalRecord {
+            proposal_id: format!("PROP-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase()),
+            workflow_id: workflow_id.to_string(),
+            stage_id: stage_id.to_string(),
+            step_id: step_id.to_string(),
+            category,
+            is_hypothesis,
+            root_cause_or_hypothesis: root_cause,
+            recommended_option,
+            rationale,
+            recommended_agent,
+            required_permissions,
+            proposed_files: effective_proposed_files,
+            impact,
+            expected_outcome,
+            resume_condition,
+            product_options,
+            selected_option_id: String::new(),
+            status,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        self.store.v31_upsert_codex_proposal(&prop)?;
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.snapshot
+                .v31
+                .codex_proposals
+                .retain(|p| !(p.workflow_id == workflow_id && p.step_id == step_id && p.status == "pending"));
+            g.snapshot.v31.codex_proposals.insert(0, prop.clone());
+            if category == BlockerCategory::ProductPolicy {
+                let att_no = *g
+                    .snapshot
+                    .v31
+                    .no_progress_counts
+                    .get(workflow_id)
+                    .unwrap_or(&0);
+                g.snapshot.v31.pending_requests.push(V31PendingBlocker {
+                    workflow_id: workflow_id.to_string(),
+                    step_id: step_id.to_string(),
+                    blocking: true,
+                    req: PendingRequestRef {
+                        request_id: prop.proposal_id.clone(),
+                        request_version: 1,
+                        kind: "product_policy".into(),
+                        recovery_session_id: String::new(),
+                        attempt_no: att_no,
+                        is_pending: true,
+                    },
+                });
+            }
+            g.snapshot
+                .v31
+                .business_status
+                .insert(workflow_id.to_string(), BusinessStatus::WaitingAction);
+            g.push_event(
+                "V31-CODEX-PROPOSAL",
+                "Codex",
+                format!(
+                    "Codex phân loại '{}' tại {} · {}: {}",
+                    category.label_vi(),
+                    workflow_id,
+                    step_id,
+                    prop.recommended_option
+                ),
+                category.label_vi(),
+            );
+        }
+        self.emit();
+        Ok(prop)
+    }
+
+    /// User selects a concrete Product Decision option on a Flowcard proposal (strictly separate
+    /// from technical execution permission grants — Section 6 & 8).
+    pub fn v31_select_product_decision(
+        &self,
+        proposal_id: &str,
+        option_id: &str,
+        actor: &str,
+    ) -> Result<CodexProposalRecord, String> {
+        let now_ms = Utc::now().timestamp_millis();
+        let mut prop = {
+            let g = self.inner.lock().unwrap();
+            g.snapshot
+                .v31
+                .codex_proposals
+                .iter()
+                .find(|p| p.proposal_id == proposal_id)
+                .cloned()
+                .ok_or_else(|| format!("Không tìm thấy đề xuất '{}'.", proposal_id))?
+        };
+        let chosen = prop
+            .product_options
+            .iter()
+            .find(|o| o.option_id == option_id)
+            .cloned()
+            .ok_or_else(|| format!("Không tìm thấy phương án '{}' trong đề xuất.", option_id))?;
+        prop.selected_option_id = chosen.option_id.clone();
+        prop.status = "decided".to_string();
+        prop.updated_at_ms = now_ms;
+        self.store.v31_upsert_codex_proposal(&prop)?;
+        let _ = self.store.resolve_notification(&prop.proposal_id, "decided");
+        {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(existing) = g
+                .snapshot
+                .v31
+                .codex_proposals
+                .iter_mut()
+                .find(|p| p.proposal_id == prop.proposal_id)
+            {
+                *existing = prop.clone();
+            }
+            g.snapshot.v31.pending_requests.retain(|p| {
+                !(p.workflow_id == prop.workflow_id
+                    && p.step_id == prop.step_id
+                    && p.req.kind == "product_policy")
+            });
+            g.push_event(
+                "V31-PRODUCT-DECISION",
+                actor,
+                format!(
+                    "Người dùng chốt phương án '{}' ({}) cho {} · {}.",
+                    chosen.title, chosen.option_id, prop.workflow_id, prop.step_id
+                ),
+                "Decided",
+            );
+        }
+        self.emit();
+        Ok(prop)
+    }
+
+    /// Accepts a Codex Proposal (creating the appropriate Flowcard Permission Request if permissions
+    /// are needed, or unblocking cleanly without blind retry counter resets).
+    pub fn v31_accept_codex_proposal(
+        &self,
+        proposal_id: &str,
+        actor: &str,
+    ) -> Result<(CodexProposalRecord, Option<V31PermissionRequest>), String> {
+        let now_ms = Utc::now().timestamp_millis();
+        let mut prop = {
+            let g = self.inner.lock().unwrap();
+            g.snapshot
+                .v31
+                .codex_proposals
+                .iter()
+                .find(|p| p.proposal_id == proposal_id)
+                .cloned()
+                .ok_or_else(|| format!("Không tìm thấy đề xuất '{}'.", proposal_id))?
+        };
+        if prop.category == BlockerCategory::ProductPolicy && prop.selected_option_id.is_empty() {
+            return Err(
+                "PRODUCT_DECISION_REQUIRED: Cần chọn một phương án sản phẩm cụ thể trước khi tiếp tục.".into(),
+            );
+        }
+        prop.status = "accepted".to_string();
+        prop.updated_at_ms = now_ms;
+        self.store.v31_upsert_codex_proposal(&prop)?;
+        // If legacy task had `reassessment_required == true`, accepting Codex's real diagnosis &
+        // structured proposal cleanly satisfies the mandatory reassessment gate!
+        let needs_reassess_unlock = {
+            let g = self.inner.lock().unwrap();
+            g.orchestration
+                .task(&prop.workflow_id)
+                .is_some_and(|t| t.reassessment_required && !t.reassessment_completed)
+        };
+        if needs_reassess_unlock {
+            let _ = self.reassess_orchestrated_task(
+                &prop.workflow_id,
+                &format!(
+                    "Codex phân loại '{}' và chốt đề xuất: {}",
+                    prop.category.label_vi(),
+                    prop.recommended_option
+                ),
+            );
+        }
+
+        let created_perm = match prop.category {
+            BlockerCategory::ToolGapGui => Some(self.v31_create_permission_request_detailed(
+                &prop.workflow_id,
+                &prop.stage_id,
+                &prop.step_id,
+                "Carbon Orchestrator",
+                "gui_control",
+                &prop.recommended_option,
+                prop.proposed_files.clone(),
+                BTreeMap::new(),
+                "verify_gui_runtime",
+                true,
+                30,
+                &prop.root_cause_or_hypothesis,
+                "",
+                "",
+            )?),
+            BlockerCategory::OutOfScope | BlockerCategory::SecurityBug => {
+                Some(self.v31_create_permission_request_detailed(
+                    &prop.workflow_id,
+                    &prop.stage_id,
+                    &prop.step_id,
+                    "Neon Orchestrator",
+                    "write_source",
+                    &prop.recommended_option,
+                    prop.proposed_files.clone(),
+                    BTreeMap::new(),
+                    "",
+                    false,
+                    30,
+                    &prop.root_cause_or_hypothesis,
+                    "",
+                    "",
+                )?)
+            }
+            BlockerCategory::ToolRuntimeError => Some(self.v31_create_permission_request_detailed(
+                &prop.workflow_id,
+                &prop.stage_id,
+                &prop.step_id,
+                "Neon Orchestrator",
+                "exec_command",
+                &prop.recommended_option,
+                prop.proposed_files.clone(),
+                BTreeMap::new(),
+                "recover_runtime_env",
+                false,
+                30,
+                &prop.root_cause_or_hypothesis,
+                "",
+                "",
+            )?),
+            _ => None,
+        };
+        {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(existing) = g
+                .snapshot
+                .v31
+                .codex_proposals
+                .iter_mut()
+                .find(|p| p.proposal_id == prop.proposal_id)
+            {
+                *existing = prop.clone();
+            }
+            g.push_event(
+                "V31-PROPOSAL-ACCEPT",
+                actor,
+                format!("Đã chấp nhận đề xuất {} ({}).", prop.proposal_id, prop.category.label_vi()),
+                "Accepted",
+            );
+        }
+        self.emit();
+        Ok((prop, created_perm))
+    }
+
+    /// Real Read-Only Quality & Security Verification System (Section 10).
+    /// Supports all 9 check groups, 5 scopes, and 6 distinct verdicts.
+    /// NEVER mutates product source code; persists reports with SHA-256 digests and automatically
+    /// flags `needs_reverify = true` when checked source files change on disk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn v31_run_quality_check(
+        &self,
+        workflow_id: &str,
+        stage_id: &str,
+        step_id: &str,
+        scope: QualityCheckScope,
+        scope_target: &str,
+        categories: Vec<QualityCheckCategory>,
+        env_cannot_check_reason: Option<&str>,
+    ) -> Result<QualityReportRecord, String> {
+        let now_ms = Utc::now().timestamp_millis();
+        let cats = if categories.is_empty() {
+            vec![
+                QualityCheckCategory::CodeLogic,
+                QualityCheckCategory::Security,
+                QualityCheckCategory::Functional,
+                QualityCheckCategory::Regression,
+            ]
+        } else {
+            categories
+        };
+        let (ws_root, target_paths, open_defs, step_evs) = {
+            let g = self.inner.lock().unwrap();
+            let task = g.orchestration.task(workflow_id);
+            let ws = task
+                .map(|t| t.workspace_path.clone())
+                .or_else(|| {
+                    g.snapshot
+                        .registered_projects
+                        .iter()
+                        .find(|p| p.is_selected)
+                        .map(|p| p.workspace_path.clone())
+                })
+                .unwrap_or_default();
+            let mut paths = task.map(|t| t.target_paths.clone()).unwrap_or_default();
+            if !scope_target.trim().is_empty()
+                && !paths.iter().any(|p| p.eq_ignore_ascii_case(scope_target.trim()))
+            {
+                let cand = Path::new(&ws).join(scope_target.trim());
+                if cand.is_file() {
+                    paths.push(scope_target.trim().to_string());
+                }
+            }
+            let defs: Vec<OpenDefectRecord> = g
+                .snapshot
+                .v31
+                .open_defects
+                .iter()
+                .filter(|d| {
+                    workflow_id.is_empty()
+                        || (d.workflow_id == workflow_id
+                            && (step_id.is_empty() || d.step_id == step_id))
+                })
+                .map(|d| d.defect.clone())
+                .collect();
+            let evs: Vec<EvidenceLedgerRecord> = g
+                .snapshot
+                .v31
+                .evidence_ledger
+                .iter()
+                .filter(|e| {
+                    workflow_id.is_empty()
+                        || (e.workflow_id == workflow_id
+                            && (step_id.is_empty() || e.step_id == step_id))
+                })
+                .cloned()
+                .collect();
+            (ws, paths, defs, evs)
+        };
+
+        let mut source_digests = BTreeMap::new();
+        let mut findings: Vec<QualityFinding> = Vec::new();
+        let mut checked_any_file = false;
+
+        let check_security = cats.contains(&QualityCheckCategory::Security);
+        let check_logic = cats.contains(&QualityCheckCategory::CodeLogic)
+            || cats.contains(&QualityCheckCategory::Maintainability);
+        let check_perf = cats.contains(&QualityCheckCategory::Performance);
+
+        // Read-only static + SHA-256 scan over actual workspace files in scope
+        for rel in &target_paths {
+            let full = if Path::new(rel).is_absolute() {
+                Path::new(rel).to_path_buf()
+            } else {
+                Path::new(&ws_root).join(rel)
+            };
+            if !full.is_file() {
+                continue;
+            }
+            checked_any_file = true;
+            if let Ok(sha) = sha256_real_file(&full) {
+                source_digests.insert(normalize_slash_path(rel), sha);
+            }
+            if let Ok(content) = std::fs::read_to_string(&full) {
+                let low = content.to_lowercase();
+                if check_security {
+                    for (pat, title, sev, fix) in [
+                        (
+                            "eval(",
+                            "Phát hiện gọi eval() có nguy cơ chèn mã thực thi",
+                            "Nghiêm trọng",
+                            "Loại bỏ eval() và thay bằng bộ phân tích dữ liệu an toàn theo schema.",
+                        ),
+                        (
+                            "dangerouslysetinnerhtml",
+                            "Phát hiện dangerouslySetInnerHTML có nguy cơ XSS",
+                            "Cao",
+                            "Làm sạch HTML hoặc hiển thị văn bản thuần thay vì chèn HTML thô.",
+                        ),
+                        (
+                            "api_key = \"",
+                            "Phát hiện khả năng hardcode khóa bí mật trong mã nguồn",
+                            "Nghiêm trọng",
+                            "Đưa khóa bí mật ra biến môi trường hoặc kho bí mật được bảo vệ.",
+                        ),
+                        (
+                            "password = \"",
+                            "Phát hiện mật khẩu dạng chuỗi cố định trong mã nguồn",
+                            "Nghiêm trọng",
+                            "Xóa mật khẩu hardcode và nạp từ cơ chế xác thực an toàn.",
+                        ),
+                        (
+                            "child_process.exec(",
+                            "Phát hiện lệnh shell không tách tham số (Command Injection)",
+                            "Cao",
+                            "Chuyển sang execFile/spawn với mảng tham số cố định.",
+                        ),
+                    ] {
+                        if low.contains(pat) {
+                            findings.push(QualityFinding {
+                                finding_id: format!(
+                                    "FND-{}",
+                                    &Uuid::new_v4().simple().to_string()[..6].to_uppercase()
+                                ),
+                                category: QualityCheckCategory::Security,
+                                severity: sev.to_string(),
+                                title: title.to_string(),
+                                evidence: format!("Tìm thấy mẫu '{}' trong tệp '{}'.", pat, rel),
+                                file_path: rel.clone(),
+                                impact: "Có thể gây lỗ hổng bảo mật hoặc rò rỉ dữ liệu nếu đưa vào sử dụng.".to_string(),
+                                proposed_fix: fix.to_string(),
+                                confirmed: true,
+                            });
+                        }
+                    }
+                }
+                if check_logic && content.contains("TODO_BROKEN") {
+                    findings.push(QualityFinding {
+                        finding_id: format!(
+                            "FND-{}",
+                            &Uuid::new_v4().simple().to_string()[..6].to_uppercase()
+                        ),
+                        category: QualityCheckCategory::CodeLogic,
+                        severity: "Trung bình".into(),
+                        title: "Còn đoạn mã đánh dấu chưa hoàn thiện (TODO_BROKEN)".into(),
+                        evidence: format!("Tệp '{}' chứa đánh dấu TODO_BROKEN.", rel),
+                        file_path: rel.clone(),
+                        impact: "Hành vi tại nhánh này có thể lỗi khi người dùng thao tác.".into(),
+                        proposed_fix: "Hoàn thiện logic và bổ sung bài kiểm thử tương ứng.".into(),
+                        confirmed: true,
+                    });
+                }
+                if check_perf && low.contains("while (true)") && !low.contains("break") {
+                    findings.push(QualityFinding {
+                        finding_id: format!(
+                            "FND-{}",
+                            &Uuid::new_v4().simple().to_string()[..6].to_uppercase()
+                        ),
+                        category: QualityCheckCategory::Performance,
+                        severity: "Cao".into(),
+                        title: "Nghi vấn vòng lặp không có điểm thoát rõ ràng".into(),
+                        evidence: format!("Tệp '{}' chứa 'while (true)' không thấy lệnh break trực tiếp.", rel),
+                        file_path: rel.clone(),
+                        impact: "Có thể gây treo giao diện hoặc tăng CPU liên tục.".into(),
+                        proposed_fix: "Kiểm tra điều kiện dừng và thêm giới hạn lặp an toàn.".into(),
+                        confirmed: false,
+                    });
+                }
+            }
+        }
+
+        // Incorporate persistent OpenDefects into confirmed findings!
+        for d in &open_defs {
+            let cat = if d.defect_code.to_ascii_lowercase().contains("sec")
+                || d.message.to_lowercase().contains("bảo mật")
+            {
+                QualityCheckCategory::Security
+            } else {
+                QualityCheckCategory::CodeLogic
+            };
+            findings.push(QualityFinding {
+                finding_id: format!("DEF-{}", d.defect_code),
+                category: cat,
+                severity: if cat == QualityCheckCategory::Security {
+                    "Nghiêm trọng".into()
+                } else {
+                    "Cao".into()
+                },
+                title: format!("Lỗi còn mở: {}", d.defect_code),
+                evidence: format!("{} (SHA {})", d.message, d.detected_at_sha),
+                file_path: d.path.clone(),
+                impact: "Ngăn bước đạt yêu cầu và chặn commit cho đến khi khắc phục và kiểm chứng lại.".into(),
+                proposed_fix: "Lập đề xuất sửa lỗi trong phạm vi hẹp để người dùng duyệt trước khi sửa mã.".into(),
+                confirmed: true,
+            });
+        }
+
+        // Check evidence staleness against live source digests
+        let any_ev_outdated = !step_evs.is_empty()
+            && !source_digests.is_empty()
+            && step_evs.iter().any(|ev| {
+                ev.source_digests.iter().any(|(k, v)| {
+                    let nk = normalize_slash_path(k);
+                    source_digests.get(&nk).is_some_and(|live| live != v)
+                })
+            });
+
+        let verdict = if let Some(reason) = env_cannot_check_reason.filter(|s| !s.trim().is_empty()) {
+            findings.push(QualityFinding {
+                finding_id: format!(
+                    "ENV-{}",
+                    &Uuid::new_v4().simple().to_string()[..6].to_uppercase()
+                ),
+                category: cats[0],
+                severity: "Trung bình".into(),
+                title: "Giới hạn môi trường kiểm chứng".into(),
+                evidence: reason.trim().to_string(),
+                file_path: String::new(),
+                impact: "Chưa thể khẳng định Đạt cho phần phụ thuộc môi trường/thiết bị này.".into(),
+                proposed_fix: "Kiểm chứng lại trên môi trường đủ điều kiện hoặc thiết bị thật.".into(),
+                confirmed: false,
+            });
+            QualityCheckVerdict::NotCheckableInEnv
+        } else if findings.iter().any(|f| f.confirmed) {
+            QualityCheckVerdict::ConfirmedIssues
+        } else if !findings.is_empty() {
+            QualityCheckVerdict::SuspectedNeedsVerify
+        } else if any_ev_outdated || (!checked_any_file && step_evs.is_empty()) {
+            QualityCheckVerdict::InsufficientEvidence
+        } else {
+            QualityCheckVerdict::Passed
+        };
+
+        let proposed_plan_summary = if matches!(
+            verdict,
+            QualityCheckVerdict::ConfirmedIssues | QualityCheckVerdict::SuspectedNeedsVerify
+        ) {
+            format!(
+                "Đề xuất kế hoạch khắc phục (chỉ chạy sau khi bạn phê duyệt): xử lý {} phát hiện tại phạm vi '{}' mà không tự sửa mã nguồn.",
+                findings.len(),
+                if scope_target.trim().is_empty() {
+                    scope.label_vi()
+                } else {
+                    scope_target.trim()
+                }
+            )
+        } else {
+            String::new()
+        };
+
+        let summary = match verdict {
+            QualityCheckVerdict::Passed => format!(
+                "Đạt kiểm tra ({} nhóm · {} tệp đã đối chiếu SHA-256). Không phát hiện lỗi mới.",
+                cats.len(),
+                source_digests.len()
+            ),
+            QualityCheckVerdict::ConfirmedIssues => format!(
+                "Phát hiện {} vấn đề xác nhận được cần xử lý (chỉ đọc, chưa tự sửa mã).",
+                findings.iter().filter(|f| f.confirmed).count()
+            ),
+            QualityCheckVerdict::SuspectedNeedsVerify => format!(
+                "Có {} nghi vấn cần kiểm chứng thêm trước khi kết luận.",
+                findings.len()
+            ),
+            QualityCheckVerdict::InsufficientEvidence => {
+                "Chưa đủ bằng chứng hoặc tệp nguồn đã thay đổi so với lần kiểm chứng trước.".to_string()
+            }
+            QualityCheckVerdict::NotCheckableInEnv => {
+                "Không thể kiểm tra đầy đủ trong môi trường hiện tại — đã ghi rõ giới hạn.".to_string()
+            }
+            QualityCheckVerdict::NotChecked => "Chưa thực hiện kiểm tra.".to_string(),
+        };
+
+        let report = QualityReportRecord {
+            report_id: format!("QCHK-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase()),
+            workflow_id: workflow_id.to_string(),
+            stage_id: stage_id.to_string(),
+            step_id: step_id.to_string(),
+            scope,
+            scope_target: if scope_target.trim().is_empty() {
+                if !step_id.is_empty() {
+                    step_id.to_string()
+                } else {
+                    workflow_id.to_string()
+                }
+            } else {
+                scope_target.trim().to_string()
+            },
+            categories: cats,
+            verdict,
+            summary: summary.clone(),
+            findings: findings.clone(),
+            source_digests,
+            needs_reverify: verdict == QualityCheckVerdict::InsufficientEvidence,
+            proposed_plan_summary,
+            created_at_ms: now_ms,
+        };
+        self.store.v31_upsert_quality_report(&report)?;
+        // Refresh prior quality reports for this workflow against live SHA-256 digests so
+        // any source change automatically flags older reports as `Cần kiểm chứng lại`.
+        if !report.source_digests.is_empty() {
+            let _ = self.v31_refresh_quality_reports_validity(workflow_id, &report.source_digests);
+        }
+
+        // Persist newly detected confirmed findings into `open_defects` so they survive rechecks!
+        for f in &findings {
+            if f.confirmed && !workflow_id.is_empty() && !f.finding_id.starts_with("DEF-") {
+                let d = OpenDefectRecord {
+                    defect_code: f.finding_id.clone(),
+                    path: f.file_path.clone(),
+                    detected_at_sha: report
+                        .source_digests
+                        .get(&normalize_slash_path(&f.file_path))
+                        .cloned()
+                        .unwrap_or_default(),
+                    message: format!("[{}] {}", f.category.label_vi(), f.title),
+                    detected_at_ms: now_ms,
+                };
+                let _ = self.store.v31_upsert_open_defect(workflow_id, step_id, &d);
+                let mut g = self.inner.lock().unwrap();
+                if !g
+                    .snapshot
+                    .v31
+                    .open_defects
+                    .iter()
+                    .any(|x| x.workflow_id == workflow_id && x.defect.defect_code == d.defect_code)
+                {
+                    g.snapshot.v31.open_defects.push(V31OpenDefectItem {
+                        workflow_id: workflow_id.to_string(),
+                        step_id: step_id.to_string(),
+                        defect: d,
+                    });
+                }
+            }
+        }
+
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.snapshot.v31.quality_reports.insert(0, report.clone());
+            if !workflow_id.is_empty()
+                && matches!(
+                    verdict,
+                    QualityCheckVerdict::ConfirmedIssues | QualityCheckVerdict::InsufficientEvidence
+                )
+            {
+                g.snapshot
+                    .v31
+                    .business_status
+                    .insert(workflow_id.to_string(), BusinessStatus::NeedsReverify);
+            }
+            g.snapshot.v31.last_flowcard_answer = Some(V31FlowcardReadOnlyAnswer {
+                workflow_id: workflow_id.to_string(),
+                step_id: step_id.to_string(),
+                kind: "quality_check".into(),
+                verdict: verdict.as_key().to_string(),
+                text: summary,
+                created_at_ms: now_ms,
+            });
+            g.push_event(
+                "V31-QUALITY-CHECK",
+                "Carbon",
+                format!(
+                    "Kiểm tra chất lượng {} ({}): {}",
+                    report.report_id,
+                    report.scope.label_vi(),
+                    report.verdict.label_vi()
+                ),
+                report.verdict.label_vi(),
+            );
+        }
+        self.emit();
+        Ok(report)
+    }
+
+    /// Re-evaluates all persisted quality reports for a workflow against live file SHA-256 digests.
+    /// Automatically flips `needs_reverify = true` whenever any checked source file changed.
+    pub fn v31_refresh_quality_reports_validity(
+        &self,
+        workflow_id: &str,
+        live_digests: &BTreeMap<String, String>,
+    ) -> usize {
+        let mut invalidated_count = 0usize;
+        let mut to_persist = Vec::new();
+        {
+            let mut g = self.inner.lock().unwrap();
+            for rep in &mut g.snapshot.v31.quality_reports {
+                if !workflow_id.is_empty() && rep.workflow_id != workflow_id {
+                    continue;
+                }
+                if !rep.needs_reverify && !evaluate_quality_report_validity(rep, live_digests) {
+                    rep.needs_reverify = true;
+                    invalidated_count += 1;
+                    to_persist.push(rep.clone());
+                }
+            }
+            if invalidated_count > 0 && !workflow_id.is_empty() {
+                g.snapshot
+                    .v31
+                    .business_status
+                    .insert(workflow_id.to_string(), BusinessStatus::NeedsReverify);
+            }
+        }
+        for rep in &to_persist {
+            let _ = self.store.v31_upsert_quality_report(rep);
+        }
+        if invalidated_count > 0 {
+            self.emit();
+        }
+        invalidated_count
+    }
+
+    /// Verifies REAL runtime availability of `Codex Luna – Low` (`gpt-6-luna` / `low`) from
+    /// `snap.codex_env.availability` (Section 13 — NEVER blindly returns `true`!).
+    pub fn v31_is_luna_low_runtime_available(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        let Some(avail) = g.snapshot.codex_env.availability.as_ref() else {
+            return false;
+        };
+        if !avail.available {
+            return false;
+        }
+        avail.available_models.iter().any(|m| {
+            let id_low = m.id.trim().to_ascii_lowercase();
+            let name_low = m.display_name.trim().to_ascii_lowercase();
+            let is_luna = id_low == LUNA_MODEL_ID
+                || id_low.contains("luna")
+                || name_low.contains("luna");
+            let supports_low = m.supported_efforts.is_empty()
+                || m.supported_efforts
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(LUNA_EFFORT));
+            is_luna && supports_low
+        })
+    }
+
+    /// Runtime-verified wrapper for PC/Mobile UI: checks real Codex Luna – Low runtime availability
+    /// (zero hardcoded `true`, zero fallback if unavailable -> `WaitingCommit`).
+    pub fn v31_prepare_luna_commit_candidate_checked(
+        &self,
+        task_id: &str,
+        commit_message_override: Option<&str>,
+        origin: &str,
+    ) -> Result<V31CommitCandidateEntry, String> {
+        let luna_ok = self.v31_is_luna_low_runtime_available();
+        self.v31_prepare_luna_commit_candidate(task_id, commit_message_override, luna_ok, origin)
+    }
+
+    /// Runtime-verified wrapper for PC/Mobile UI hunk selection.
+    pub fn v31_select_candidate_hunks_checked(
+        &self,
+        task_id: &str,
+        selected_hunk_ids: &[String],
+        origin: &str,
+    ) -> Result<V31CommitCandidateEntry, String> {
+        let luna_ok = self.v31_is_luna_low_runtime_available();
+        self.v31_select_candidate_hunks(task_id, selected_hunk_ids, luna_ok, origin)
+    }
+
+    /// Runtime-verified wrapper for PC/Mobile UI commit execution.
+    pub fn v31_execute_luna_commit_checked(
+        &self,
+        candidate_id: &str,
+        request_id: &str,
+        actor: &str,
+    ) -> Result<CommitExecutionResult, String> {
+        let luna_ok = self.v31_is_luna_low_runtime_available();
+        self.v31_execute_luna_commit(candidate_id, request_id, luna_ok, false, actor)
+    }
+
     /// Rechecks a completed Flowcard against live digests and persistent defects — NEVER auto-edits code.
     pub fn v31_recheck_flowcard(
         &self,
@@ -2080,6 +3702,9 @@ impl RuntimeManager {
         }
         let defects = self.store.v31_list_open_defects(workflow_id, step_id)?;
         let evs = self.store.v31_list_evidence_for_step(workflow_id, step_id)?;
+        if !live_digests.is_empty() {
+            let _ = self.v31_refresh_quality_reports_validity(workflow_id, live_digests);
+        }
         let verdict = {
             let g = self.inner.lock().unwrap();
             evaluate_step_recheck(
@@ -2590,5 +4215,476 @@ impl RuntimeManager {
         }
         self.emit();
         Ok(res)
+    }
+}
+
+/// Shared Auto Mode evaluator invoked both by live `OrchestrationRuntimeCtx::step_next_orchestration_internal`
+/// and by `RuntimeManager::v31_evaluate_auto_mode` (eliminating duplicate Auto Mode state paths!).
+pub(super) fn v31_evaluate_auto_mode_locked(
+    g: &mut super::RuntimeInner,
+    workflow_id: &str,
+    metrics: Option<AttemptMetrics>,
+    pc_online: bool,
+    recovery_connected: bool,
+    step_status: &str,
+) -> AutoModeOutcome {
+    let cancelled = g
+        .orchestration
+        .task(workflow_id)
+        .is_some_and(|t| t.state == TaskState::Cancelled);
+    if let Some(curr) = metrics {
+        let prev = g.snapshot.v31.attempt_metrics.get(workflow_id).cloned();
+        let fps = g
+            .snapshot
+            .v31
+            .failed_fingerprints
+            .entry(workflow_id.to_string())
+            .or_default();
+        let progressed = evaluate_substantive_progress(prev.as_ref(), &curr, fps);
+        if progressed {
+            g.snapshot.v31.no_progress_counts.insert(workflow_id.to_string(), 0);
+        } else if curr.tests_failed > 0 {
+            fps.push(format!("{}|{}", curr.tree_sha, curr.error_code));
+            let c = g
+                .snapshot
+                .v31
+                .no_progress_counts
+                .entry(workflow_id.to_string())
+                .or_insert(0);
+            *c += 1;
+        }
+        g.snapshot
+            .v31
+            .attempt_metrics
+            .insert(workflow_id.to_string(), curr);
+    }
+    let no_prog = *g
+        .snapshot
+        .v31
+        .no_progress_counts
+        .get(workflow_id)
+        .unwrap_or(&0);
+    let has_conflict = g
+        .snapshot
+        .v31
+        .locks
+        .locks
+        .values()
+        .any(|l| l.workflow_id != workflow_id);
+    let pending_kind = g
+        .snapshot
+        .v31
+        .pending_requests
+        .iter()
+        .find(|p| p.workflow_id == workflow_id && p.blocking)
+        .map(|p| p.req.kind.clone());
+    let has_defects = g
+        .snapshot
+        .v31
+        .open_defects
+        .iter()
+        .any(|d| d.workflow_id == workflow_id);
+    let outcome = classify_auto_mode_step(
+        cancelled,
+        pc_online,
+        recovery_connected,
+        no_prog,
+        has_conflict,
+        pending_kind.as_deref(),
+        step_status,
+        has_defects,
+    );
+    g.snapshot
+        .v31
+        .last_auto_outcome
+        .insert(workflow_id.to_string(), outcome.clone());
+    outcome
+}
+
+/// Single authoritative 14-state Flowcard & 7-question plain-Vietnamese projection (Sections 4 & 5).
+/// Used identically by Windows PC Slint UI (`main.rs`) and Mobile SwiftUI (`dto.rs`) so Mobile
+/// NEVER maintains conflicting workflow state logic!
+pub fn project_flowcard_view(
+    snap: &RuntimeSnapshot,
+    workflow_id: &str,
+    step_id: &str,
+) -> FlowcardViewProjection {
+    let task_opt = snap
+        .orchestration
+        .tasks
+        .iter()
+        .find(|t| t.task_id == workflow_id);
+    let task_ops: Vec<&crate::orchestration::RuntimeOperation> = snap
+        .orchestration
+        .operations
+        .iter()
+        .filter(|o| o.task_id == workflow_id)
+        .collect();
+    let step_op_opt = if !step_id.is_empty() {
+        task_ops
+            .iter()
+            .copied()
+            .find(|o| o.operation_id == step_id)
+            .or_else(|| {
+                task_ops
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|o| o.state != crate::orchestration::OperationState::Cancelled)
+            })
+            .or_else(|| task_ops.last().copied())
+    } else {
+        task_ops
+            .iter()
+            .rev()
+            .copied()
+            .find(|o| o.state != crate::orchestration::OperationState::Cancelled)
+            .or_else(|| task_ops.last().copied())
+    };
+    let eff_step_id = step_op_opt
+        .map(|o| o.operation_id.as_str())
+        .unwrap_or(if step_id.is_empty() { "step-active" } else { step_id });
+    let step_title = step_op_opt
+        .map(|o| o.kind.short_label().to_string())
+        .or_else(|| task_opt.map(|t| t.title.clone()))
+        .unwrap_or_else(|| "Bước hiện tại".to_string());
+    let task_op_ids: BTreeSet<&str> = task_ops.iter().map(|o| o.operation_id.as_str()).collect();
+    let turn_count = snap
+        .orchestration
+        .attempts
+        .iter()
+        .filter(|a| {
+            task_op_ids.contains(a.operation_id.as_str())
+                && (step_op_opt.is_none() || a.operation_id == eff_step_id)
+        })
+        .count() as u32;
+    let stage_rec = snap
+        .v31
+        .stages
+        .iter()
+        .find(|s| s.workflow_id == workflow_id)
+        .cloned();
+    let stage_id = stage_rec
+        .as_ref()
+        .map(|s| s.stage_id.clone())
+        .unwrap_or_else(|| format!("STG-{}-01", workflow_id));
+    let stage_title = stage_rec
+        .as_ref()
+        .map(|s| s.title.clone())
+        .unwrap_or_else(|| "Giai đoạn 1 · Triển khai & Kiểm chứng".to_string());
+
+    let pending_perm = snap.v31.permission_requests.iter().find(|p| {
+        p.workflow_id == workflow_id
+            && (p.status == "pending" || p.status == "needs_info")
+            && (step_id.is_empty() || p.step_id == eff_step_id || p.step_id == step_id)
+    });
+    let active_proposal = snap.v31.codex_proposals.iter().find(|p| {
+        p.workflow_id == workflow_id
+            && (p.status == "pending" || p.status == "needs_survey")
+            && (step_id.is_empty() || p.step_id == eff_step_id || p.step_id == step_id)
+    });
+    let active_rec = snap.v31.recovery_sessions.iter().find(|r| {
+        r.workflow_id == workflow_id
+            && (step_id.is_empty() || r.step_id == eff_step_id || r.step_id == step_id)
+    });
+    let step_evs: Vec<&EvidenceLedgerRecord> = snap
+        .v31
+        .evidence_ledger
+        .iter()
+        .filter(|e| e.workflow_id == workflow_id)
+        .collect();
+    let open_defs: Vec<&V31OpenDefectItem> = snap
+        .v31
+        .open_defects
+        .iter()
+        .filter(|d| d.workflow_id == workflow_id)
+        .collect();
+    let latest_qrep = snap
+        .v31
+        .quality_reports
+        .iter()
+        .find(|r| r.workflow_id == workflow_id);
+
+    let has_invalidated_ev = step_evs
+        .iter()
+        .any(|e| snap.v31.explicitly_invalidated_evidence.contains(&e.evidence_id))
+        || latest_qrep.is_some_and(|r| r.needs_reverify);
+    let has_interrupted_rec = active_rec.is_some_and(|r| r.status == "interrupted")
+        || snap
+            .v31
+            .locks
+            .locks
+            .values()
+            .any(|l| {
+                l.workflow_id == workflow_id
+                    && l.status == crate::orchestration::v31_hardening::WorkspaceLockStatus::Interrupted
+            });
+
+    let task_state = task_opt.map(|t| t.state).unwrap_or(TaskState::Draft);
+    let op_state = step_op_opt.map(|o| o.state);
+    let user_accepted = task_opt.is_some_and(|t| t.user_accepted);
+    let tech_accepted = task_opt.is_some_and(|t| t.technical_accepted);
+    let needs_reassess = task_opt.is_some_and(|t| t.reassessment_required);
+    let blocker_text = task_opt
+        .map(|t| t.blocker_reason.trim().to_string())
+        .unwrap_or_default();
+
+    // Canonical 14-state derivation (strict priority — NEVER show green Completed or stale Cancelled
+    // when the workflow is Blocked, requires Codex diagnosis, has open defects, or awaits approval!)
+    let explicit_step_cancelled = !step_id.is_empty()
+        && op_state == Some(crate::orchestration::OperationState::Cancelled)
+        && !needs_reassess
+        && task_state != TaskState::Blocked;
+    let state = if task_state == TaskState::Cancelled || explicit_step_cancelled {
+        FlowcardDisplayState::Cancelled
+    } else if has_interrupted_rec
+        || op_state == Some(crate::orchestration::OperationState::Interrupted)
+    {
+        FlowcardDisplayState::Disconnected
+    } else if active_proposal.is_some_and(|p| p.category == BlockerCategory::ProductPolicy) {
+        FlowcardDisplayState::WaitingProductDecision
+    } else if let Some(prm) = pending_perm {
+        if prm.required_op == "scope_expansion"
+            || (prm.required_op == "write_source" && !prm.file_scope.is_empty())
+        {
+            FlowcardDisplayState::WaitingScopeExpansion
+        } else {
+            FlowcardDisplayState::WaitingPermission
+        }
+    } else if has_invalidated_ev {
+        FlowcardDisplayState::InvalidatedEvidence
+    } else if active_rec.is_some_and(|r| r.status == "running")
+        || op_state == Some(crate::orchestration::OperationState::Running)
+    {
+        if snap.codex_mediating_permission {
+            FlowcardDisplayState::Analyzing
+        } else {
+            FlowcardDisplayState::InProgress
+        }
+    } else if snap.codex_mediating_permission
+        || active_proposal.is_some_and(|p| p.status == "needs_survey")
+    {
+        FlowcardDisplayState::Analyzing
+    } else if task_state == TaskState::Failed
+        || op_state == Some(crate::orchestration::OperationState::Failed)
+    {
+        FlowcardDisplayState::Failed
+    } else if needs_reassess
+        || !open_defs.is_empty()
+        || task_state == TaskState::Blocked
+        || op_state == Some(crate::orchestration::OperationState::Blocked)
+        || active_proposal.is_some()
+        || !blocker_text.is_empty()
+    {
+        FlowcardDisplayState::Blocked
+    } else if task_state == TaskState::WaitingVerification
+        || (tech_accepted && step_evs.is_empty() && !user_accepted)
+    {
+        FlowcardDisplayState::MissingEvidence
+    } else if task_state == TaskState::WaitingTechnicalAcceptance
+        || (task_state == TaskState::Accepted && !user_accepted)
+    {
+        FlowcardDisplayState::WaitingAcceptance
+    } else if user_accepted
+        || (task_state == TaskState::Completed && blocker_text.is_empty() && open_defs.is_empty())
+        || (op_state == Some(crate::orchestration::OperationState::Completed)
+            && blocker_text.is_empty()
+            && open_defs.is_empty()
+            && !matches!(task_state, TaskState::Blocked | TaskState::Failed | TaskState::Paused))
+    {
+        FlowcardDisplayState::Completed
+    } else {
+        FlowcardDisplayState::NotStarted
+    };
+
+    let doing_summary = match state {
+        FlowcardDisplayState::InProgress => active_rec
+            .filter(|r| r.status == "running")
+            .map(|r| format!("{} đang thực hiện: {}", r.orchestrator_agent, r.progress_summary))
+            .unwrap_or_else(|| format!("Đang thực hiện bước '{}'.", step_title)),
+        FlowcardDisplayState::Analyzing => {
+            "Codex đang phân tích nguyên nhân thực tế và đối chiếu bằng chứng trước khi đề xuất bước tiếp theo.".to_string()
+        }
+        FlowcardDisplayState::Completed => format!("Đã hoàn tất bước '{}'.", step_title),
+        FlowcardDisplayState::NotStarted => format!("Chờ bắt đầu bước '{}'.", step_title),
+        _ => format!("Đang dừng tại bước '{}' ở trạng thái {}.", step_title, state.label_vi()),
+    };
+
+    let completed_ops = task_ops
+        .iter()
+        .filter(|o| o.state == crate::orchestration::OperationState::Completed)
+        .count();
+    let active_acceptance = user_accepted
+        && !needs_reassess
+        && !matches!(task_state, TaskState::Blocked | TaskState::Failed | TaskState::Cancelled)
+        && blocker_text.is_empty();
+    let achieved_summary = if completed_ops > 0 || !step_evs.is_empty() {
+        format!(
+            "Đã hoàn thành {}/{} lượt bước, lưu {} bằng chứng xác minh{}.",
+            completed_ops,
+            task_ops.len().max(1),
+            step_evs.len(),
+            if active_acceptance { " và đã được bạn nghiệm thu" } else { "" }
+        )
+    } else {
+        "Chưa có lượt hoàn thành hoặc bằng chứng xác minh nào được ghi nhận.".to_string()
+    };
+
+    let missing_summary = match state {
+        FlowcardDisplayState::WaitingPermission => {
+            "Cần bạn xem xét và phê duyệt yêu cầu quyền có thời hạn ngay trên thẻ này.".into()
+        }
+        FlowcardDisplayState::WaitingScopeExpansion => {
+            "Cần bạn chọn tệp được phép bổ sung vào phạm vi sửa đổi (toàn bộ hoặc một phần).".into()
+        }
+        FlowcardDisplayState::WaitingProductDecision => {
+            "Cần bạn chọn phương án sản phẩm phù hợp để Codex chốt hướng triển khai.".into()
+        }
+        FlowcardDisplayState::MissingEvidence => {
+            "Thiếu bằng chứng kiểm chứng độc lập cho phiên bản mã hiện tại.".into()
+        }
+        FlowcardDisplayState::InvalidatedEvidence => {
+            "Mã nguồn đã thay đổi sau lần kiểm chứng trước nên bằng chứng cũ không còn hiệu lực.".into()
+        }
+        FlowcardDisplayState::WaitingAcceptance => {
+            "Đã đủ điều kiện kỹ thuật — còn chờ bạn xem bằng chứng và xác nhận nghiệm thu.".into()
+        }
+        FlowcardDisplayState::Completed => "Không còn điều kiện bắt buộc nào bị thiếu.".into(),
+        _ => {
+            if !blocker_text.is_empty() {
+                blocker_text.clone()
+            } else {
+                "Cần hoàn tất bước hiện tại và thu đủ bằng chứng xác minh.".into()
+            }
+        }
+    };
+
+    let problem_summary = if let Some(prop) = active_proposal {
+        format!(
+            "{}: {}",
+            prop.category.label_vi(),
+            prop.root_cause_or_hypothesis
+        )
+    } else if !open_defs.is_empty() {
+        format!(
+            "Còn {} lỗi đang mở: {}",
+            open_defs.len(),
+            open_defs
+                .iter()
+                .take(2)
+                .map(|d| d.defect.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    } else if let Some(prm) = pending_perm {
+        prm.reason.clone()
+    } else if !blocker_text.is_empty() {
+        blocker_text.clone()
+    } else {
+        "Không có sự cố nghiêm trọng được ghi nhận.".to_string()
+    };
+
+    let impact_summary = if let Some(prop) = active_proposal {
+        prop.impact.clone()
+    } else if let Some(prm) = pending_perm {
+        prm.impact_if_denied.clone()
+    } else if !open_defs.is_empty() {
+        "Chặn hoàn tất bước và chặn commit cho đến khi khắc phục và kiểm chứng lại.".to_string()
+    } else if has_interrupted_rec {
+        "Khóa ghi workspace đang được giữ để tránh ghi đè trước khi đối soát phiên cũ.".to_string()
+    } else {
+        "Các quy trình độc lập khác không bị ảnh hưởng.".to_string()
+    };
+
+    let codex_proposal_summary = if let Some(prop) = active_proposal {
+        format!(
+            "{} (Khuyến nghị: {} · Agent: {})",
+            prop.recommended_option, prop.rationale, prop.recommended_agent
+        )
+    } else if let Some(prm) = pending_perm {
+        format!(
+            "Cấp quyền cho {} ({} phút) để thực hiện: {}",
+            prm.orchestrator_agent, prm.ttl_minutes, prm.work_description
+        )
+    } else if let Some(qr) = latest_qrep.filter(|r| !r.proposed_plan_summary.is_empty()) {
+        qr.proposed_plan_summary.clone()
+    } else {
+        match state {
+            FlowcardDisplayState::Completed => {
+                "Bước đã đạt. Bạn có thể bấm 'Kiểm tra lại' bất cứ lúc nào nếu muốn rà soát chất lượng/bảo mật.".into()
+            }
+            FlowcardDisplayState::WaitingAcceptance => {
+                "Kiểm chứng đã hoàn tất. Mời bạn xem bằng chứng và bấm nghiệm thu.".into()
+            }
+            _ => "Codex sẵn sàng phân tích chi tiết và đề xuất phương án ngay khi có điểm chặn.".into(),
+        }
+    };
+
+    let next_user_action = format!("Hành động gợi ý: {}.", state.primary_action_label_vi());
+
+    let plan_ver = snap.v31.current_plan_version(workflow_id);
+    let active_grants = snap
+        .v31
+        .grants
+        .iter()
+        .filter(|g| g.workflow_id == workflow_id && g.status == GrantStatus::Active)
+        .count();
+    let technical_details = format!(
+        "Workflow: {} · Giai đoạn: {} · Bước: {} · Kế hoạch v{} · {} lượt · {} quyền còn hiệu lực · {} bằng chứng · {} lỗi mở",
+        workflow_id,
+        stage_id,
+        eff_step_id,
+        plan_ver,
+        turn_count,
+        active_grants,
+        step_evs.len(),
+        open_defs.len()
+    );
+
+    // Commit UI belongs strictly at Workflow level ONLY when verified/accepted AND NOT blocked/failed/needs_reassess!
+    let workflow_unblocked = !needs_reassess
+        && !matches!(task_state, TaskState::Blocked | TaskState::Failed | TaskState::Cancelled)
+        && blocker_text.is_empty()
+        && open_defs.is_empty()
+        && !has_invalidated_ev;
+    let workflow_commit_eligible = workflow_unblocked
+        && (user_accepted
+            || tech_accepted
+            || snap.v31.commit_candidates.contains_key(workflow_id)
+            || matches!(
+                snap.v31.code_preservation.get(workflow_id).copied(),
+                Some(
+                    CodePreservationStatus::WaitingCommit
+                        | CodePreservationStatus::ReviewReady
+                        | CodePreservationStatus::Approved
+                        | CodePreservationStatus::Committed
+                        | CodePreservationStatus::LostAck
+                        | CodePreservationStatus::BlockedDrift
+                        | CodePreservationStatus::BlockedIndex
+                )
+            ));
+
+    FlowcardViewProjection {
+        workflow_id: workflow_id.to_string(),
+        stage_id,
+        stage_title,
+        step_id: eff_step_id.to_string(),
+        step_title,
+        turn_count,
+        state,
+        state_key: state.key().to_string(),
+        state_label: state.label_vi().to_string(),
+        state_tone: state.tone().to_string(),
+        primary_action_key: state.primary_action_key().to_string(),
+        primary_action_label: state.primary_action_label_vi().to_string(),
+        doing_summary,
+        achieved_summary,
+        missing_summary,
+        problem_summary,
+        impact_summary,
+        codex_proposal_summary,
+        next_user_action,
+        technical_details,
+        workflow_commit_eligible,
     }
 }

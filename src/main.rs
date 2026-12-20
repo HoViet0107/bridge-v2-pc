@@ -4783,7 +4783,98 @@ fn localize_operation_outcome_display(
     )
 }
 
+static PERM_SELECTED_FILES: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<String, std::collections::BTreeSet<String>>>,
+> = std::sync::OnceLock::new();
+
+fn perm_selected_files_store(
+) -> &'static Mutex<std::collections::HashMap<String, std::collections::BTreeSet<String>>> {
+    PERM_SELECTED_FILES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn compute_v31_ui_fingerprint(snap: &RuntimeSnapshot, active_tid: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    active_tid.hash(&mut h);
+    snap.v31.last_mode_suggestion.map(|m| m.as_str()).hash(&mut h);
+    snap.v31.grants.len().hash(&mut h);
+    for g in snap.v31.grants.iter().take(12) {
+        g.grant_id.hash(&mut h);
+        format!("{:?}", g.status).hash(&mut h);
+        g.expires_at_ms.hash(&mut h);
+    }
+    snap.v31.permission_requests.len().hash(&mut h);
+    for p in snap.v31.permission_requests.iter().take(12) {
+        p.request_id.hash(&mut h);
+        p.status.hash(&mut h);
+        p.approved_files.len().hash(&mut h);
+    }
+    snap.v31.codex_proposals.len().hash(&mut h);
+    for p in snap.v31.codex_proposals.iter().take(8) {
+        p.proposal_id.hash(&mut h);
+        p.status.hash(&mut h);
+        p.selected_option_id.hash(&mut h);
+    }
+    snap.v31.quality_reports.len().hash(&mut h);
+    for r in snap.v31.quality_reports.iter().take(8) {
+        r.report_id.hash(&mut h);
+        r.verdict.as_key().hash(&mut h);
+        r.needs_reverify.hash(&mut h);
+    }
+    snap.v31.recovery_sessions.len().hash(&mut h);
+    for r in snap.v31.recovery_sessions.iter().take(10) {
+        r.recovery_session_id.hash(&mut h);
+        r.status.hash(&mut h);
+        r.returned_evidence_id.hash(&mut h);
+        r.progress_summary.len().hash(&mut h);
+    }
+    snap.v31.evidence_ledger.len().hash(&mut h);
+    snap.v31.open_defects.len().hash(&mut h);
+    if let Some(ent) = snap.v31.commit_candidates.get(active_tid) {
+        ent.candidate.candidate_id.hash(&mut h);
+        ent.status.hash(&mut h);
+        ent.last_commit_hash.hash(&mut h);
+        for hk in &ent.available_hunks {
+            hk.hunk_id.hash(&mut h);
+            hk.selected.hash(&mut h);
+        }
+    }
+    if let Some(ref ans) = snap.v31.last_flowcard_answer {
+        ans.created_at_ms.hash(&mut h);
+        ans.text.len().hash(&mut h);
+    }
+    if let Some(t) = snap.orchestration.tasks.iter().find(|t| t.task_id == active_tid) {
+        format!("{:?}", t.state).hash(&mut h);
+        t.technical_accepted.hash(&mut h);
+        t.user_accepted.hash(&mut h);
+        t.blocker_reason.hash(&mut h);
+    }
+    snap.codex_env
+        .availability
+        .as_ref()
+        .map(|a| (a.available, a.available_models.len()))
+        .hash(&mut h);
+    // Include current per-request file checkbox toggles so checkbox clicks refresh immediately
+    if let Ok(sel_map) = perm_selected_files_store().lock() {
+        sel_map.len().hash(&mut h);
+        for (k, v) in sel_map.iter() {
+            k.hash(&mut h);
+            for p in v {
+                p.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
 fn sync_v31_projection(ui: &MainWindow, snap: &RuntimeSnapshot) {
+    static LAST_V31_UI_FP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let active_tid = snap.orchestration.control.active_task_id.as_str();
+    let fp = compute_v31_ui_fingerprint(snap, active_tid);
+    if LAST_V31_UI_FP.swap(fp, std::sync::atomic::Ordering::Relaxed) == fp && fp != 0 {
+        return;
+    }
+
     let sug = snap
         .v31
         .last_mode_suggestion
@@ -4791,7 +4882,6 @@ fn sync_v31_projection(ui: &MainWindow, snap: &RuntimeSnapshot) {
         .unwrap_or_default();
     ui.set_interaction_mode_suggestion(SharedString::from(sug));
 
-    let active_tid = snap.orchestration.control.active_task_id.as_str();
     let task_opt = snap
         .orchestration
         .tasks
@@ -4833,6 +4923,134 @@ fn sync_v31_projection(ui: &MainWindow, snap: &RuntimeSnapshot) {
             .unwrap_or(""),
     ));
 
+    // Single authoritative 14-state Flowcard projection (identical to Mobile!)
+    if !active_tid.is_empty() {
+        let proj = crate::runtime::v31_ops::project_flowcard_view(snap, active_tid, "");
+        ui.set_v31_workflow_commit_eligible(proj.workflow_commit_eligible);
+        ui.set_v31_flowcard(V31FlowcardProjectionUi {
+            has_value: true,
+            stage_title: SharedString::from(proj.stage_title),
+            step_title: SharedString::from(proj.step_title),
+            turn_count: proj.turn_count as i32,
+            state_key: SharedString::from(proj.state_key),
+            state_label: SharedString::from(proj.state_label),
+            state_tone: SharedString::from(proj.state_tone),
+            primary_action_key: SharedString::from(proj.primary_action_key),
+            primary_action_label: SharedString::from(proj.primary_action_label),
+            doing_summary: SharedString::from(proj.doing_summary),
+            achieved_summary: SharedString::from(proj.achieved_summary),
+            missing_summary: SharedString::from(proj.missing_summary),
+            problem_summary: SharedString::from(proj.problem_summary),
+            impact_summary: SharedString::from(proj.impact_summary),
+            codex_proposal_summary: SharedString::from(proj.codex_proposal_summary),
+            next_user_action: SharedString::from(proj.next_user_action),
+            technical_details: SharedString::from(proj.technical_details),
+            workflow_commit_eligible: proj.workflow_commit_eligible,
+        });
+    } else {
+        ui.set_v31_workflow_commit_eligible(false);
+        ui.set_v31_flowcard(V31FlowcardProjectionUi::default());
+    }
+
+    // Real runtime Luna-Low availability (zero hardcoded `true`!)
+    let luna_ok = snap.codex_env.availability.as_ref().is_some_and(|a| {
+        a.available
+            && a.available_models.iter().any(|m| {
+                let id_low = m.id.to_ascii_lowercase();
+                let name_low = m.display_name.to_ascii_lowercase();
+                (id_low == orchestration::v31_hardening::LUNA_MODEL_ID
+                    || id_low.contains("luna")
+                    || name_low.contains("luna"))
+                    && (m.supported_efforts.is_empty()
+                        || m.supported_efforts
+                            .iter()
+                            .any(|e| e.eq_ignore_ascii_case(orchestration::v31_hardening::LUNA_EFFORT)))
+            })
+    });
+    ui.set_v31_luna_runtime_available(luna_ok);
+
+    // Active Codex Proposal & Product Decision options
+    if let Some(prop) = snap
+        .v31
+        .codex_proposals
+        .iter()
+        .find(|p| (active_tid.is_empty() || p.workflow_id == active_tid) && (p.status == "pending" || p.status == "needs_survey"))
+    {
+        ui.set_v31_proposal(V31ProposalUiItem {
+            has_value: true,
+            proposal_id: SharedString::from(prop.proposal_id.as_str()),
+            category_key: SharedString::from(prop.category.as_key()),
+            category_label: SharedString::from(prop.category.label_vi()),
+            is_hypothesis: prop.is_hypothesis,
+            root_cause: SharedString::from(prop.root_cause_or_hypothesis.as_str()),
+            recommended_option: SharedString::from(prop.recommended_option.as_str()),
+            rationale: SharedString::from(prop.rationale.as_str()),
+            recommended_agent: SharedString::from(prop.recommended_agent.as_str()),
+            required_permissions_text: SharedString::from(prop.required_permissions.join(", ")),
+            impact: SharedString::from(prop.impact.as_str()),
+            expected_outcome: SharedString::from(prop.expected_outcome.as_str()),
+            resume_condition: SharedString::from(prop.resume_condition.as_str()),
+            status: SharedString::from(prop.status.as_str()),
+            selected_option_id: SharedString::from(prop.selected_option_id.as_str()),
+        });
+        let opts: Vec<V31ProposalOptionUiItem> = prop
+            .product_options
+            .iter()
+            .map(|o| V31ProposalOptionUiItem {
+                proposal_id: SharedString::from(prop.proposal_id.as_str()),
+                option_id: SharedString::from(o.option_id.as_str()),
+                title: SharedString::from(o.title.as_str()),
+                description: SharedString::from(o.description.as_str()),
+                impact: SharedString::from(o.impact.as_str()),
+                recommended: o.recommended,
+                selected: prop.selected_option_id == o.option_id,
+            })
+            .collect();
+        ui.set_v31_proposal_options(ModelRc::new(VecModel::from(opts)));
+    } else {
+        ui.set_v31_proposal(V31ProposalUiItem::default());
+        ui.set_v31_proposal_options(ModelRc::new(VecModel::from(Vec::<V31ProposalOptionUiItem>::new())));
+    }
+
+    // Persisted Quality & Security Check reports
+    let qreps: Vec<V31QualityReportUiItem> = snap
+        .v31
+        .quality_reports
+        .iter()
+        .filter(|r| active_tid.is_empty() || r.workflow_id.is_empty() || r.workflow_id == active_tid)
+        .take(8)
+        .map(|r| {
+            let f_sum = r
+                .findings
+                .iter()
+                .take(3)
+                .map(|f| format!("• [{}] {}: {}", f.severity, f.title, f.evidence))
+                .collect::<Vec<_>>()
+                .join("\n");
+            V31QualityReportUiItem {
+                report_id: SharedString::from(r.report_id.as_str()),
+                scope_label: SharedString::from(r.scope.label_vi()),
+                scope_target: SharedString::from(r.scope_target.as_str()),
+                categories_label: SharedString::from(
+                    r.categories
+                        .iter()
+                        .map(|c| c.label_vi())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+                verdict_key: SharedString::from(r.verdict.as_key()),
+                verdict_label: SharedString::from(r.verdict.label_vi()),
+                verdict_tone: SharedString::from(r.verdict.tone()),
+                summary: SharedString::from(r.summary.as_str()),
+                findings_count: r.findings.len() as i32,
+                findings_summary: SharedString::from(f_sum),
+                needs_reverify: r.needs_reverify,
+                proposed_plan_summary: SharedString::from(r.proposed_plan_summary.as_str()),
+            }
+        })
+        .collect();
+    ui.set_v31_quality_reports(ModelRc::new(VecModel::from(qreps)));
+
     let now_ms = chrono::Utc::now().timestamp_millis();
     let grants: Vec<V31GrantUiItem> = snap
         .v31
@@ -4873,6 +5091,8 @@ fn sync_v31_projection(ui: &MainWindow, snap: &RuntimeSnapshot) {
         .collect();
     ui.set_v31_grants(ModelRc::new(VecModel::from(grants)));
 
+    let mut file_choices: Vec<V31PermissionFileChoiceUiItem> = Vec::new();
+    let mut sel_guard = perm_selected_files_store().lock().unwrap();
     let perm_reqs: Vec<V31PermissionRequestUiItem> = snap
         .v31
         .permission_requests
@@ -4881,10 +5101,36 @@ fn sync_v31_projection(ui: &MainWindow, snap: &RuntimeSnapshot) {
         .take(12)
         .map(|p| {
             let (lbl, tone) = match p.status.as_str() {
-                "approved" => ("Đã duyệt", "green"),
+                "approved" => ("Đã duyệt toàn bộ", "green"),
+                "approved_partial" => ("Đã duyệt một phần", "green"),
                 "denied" => ("Đã từ chối", "red"),
+                "needs_info" => ("Chờ bổ sung thông tin", "amber"),
                 _ => ("Chờ duyệt quyền", "amber"),
             };
+            if p.status == "pending" || p.status == "needs_info" {
+                let selected_set = sel_guard
+                    .entry(p.request_id.clone())
+                    .or_insert_with(|| p.file_scope.iter().cloned().collect());
+                for f in &p.file_scope {
+                    file_choices.push(V31PermissionFileChoiceUiItem {
+                        request_id: SharedString::from(p.request_id.as_str()),
+                        path: SharedString::from(f.as_str()),
+                        reason: SharedString::from(
+                            p.file_reasons
+                                .get(f)
+                                .map(String::as_str)
+                                .unwrap_or("Tệp đề xuất cho bước hiện tại"),
+                        ),
+                        selected: selected_set.contains(f),
+                    });
+                }
+            }
+            let reasons_txt = p
+                .file_reasons
+                .iter()
+                .map(|(k, v)| format!("• {}: {}", k, v))
+                .collect::<Vec<_>>()
+                .join("\n");
             V31PermissionRequestUiItem {
                 request_id: SharedString::from(p.request_id.as_str()),
                 workflow_id: SharedString::from(p.workflow_id.as_str()),
@@ -4908,10 +5154,20 @@ fn sync_v31_projection(ui: &MainWindow, snap: &RuntimeSnapshot) {
                 status: SharedString::from(p.status.as_str()),
                 status_label: SharedString::from(lbl),
                 status_tone: SharedString::from(tone),
+                work_description: SharedString::from(p.work_description.as_str()),
+                machine_name: SharedString::from(p.machine_name.as_str()),
+                workspace_root: SharedString::from(p.workspace_root.as_str()),
+                scope_limits: SharedString::from(p.scope_limits.as_str()),
+                impact_if_denied: SharedString::from(p.impact_if_denied.as_str()),
+                file_reasons_text: SharedString::from(reasons_txt),
+                more_info_note: SharedString::from(p.more_info_note.as_str()),
+                approved_files_label: SharedString::from(p.approved_files.join(", ")),
             }
         })
         .collect();
+    drop(sel_guard);
     ui.set_v31_permission_requests(ModelRc::new(VecModel::from(perm_reqs)));
+    ui.set_v31_perm_file_choices(ModelRc::new(VecModel::from(file_choices)));
 
     let recs: Vec<V31RecoveryUiItem> = snap
         .v31
@@ -11277,13 +11533,13 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_wf_banner_vcp_commit(move || {
             let tid = rt.snapshot().orchestration.control.active_task_id;
             if let Some(ui) = ui_weak.upgrade() {
-                // V3.1: Eliminate direct legacy commit bypass — always prepare Luna-Low CommitCandidate for review!
-                match rt.v31_prepare_luna_commit_candidate(&tid, None, true, "pc-ui") {
+                // Section 13: Real runtime check for Codex Luna – Low (zero hardcoded `true`, zero fallback!)
+                match rt.v31_prepare_luna_commit_candidate_checked(&tid, None, "pc-ui") {
                     Ok(ent) => {
                         sync_v31_projection(&ui, &rt.snapshot());
                         ui.set_wf_banner_kind(SharedString::from("v31-commit-ready"));
                         ui.set_wf_banner_text(SharedString::from(format!(
-                            "Đã tạo CommitCandidate {} (gpt-6-luna · low). Xem diff, chọn hunk và phê duyệt tại bảng Inspector.",
+                            "Đã tạo gói Commit {} (gpt-6-luna · low). Xem diff, chọn hunk và phê duyệt ngay ở thanh Bảo toàn mã cấp quy trình.",
                             ent.candidate.candidate_id
                         )));
                     }
@@ -11474,6 +11730,159 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
+        ui.on_v31_toggle_permission_file(move |req_id, path| {
+            {
+                let mut map = perm_selected_files_store().lock().unwrap();
+                let set = map.entry(req_id.to_string()).or_default();
+                if set.contains(path.as_str()) {
+                    set.remove(path.as_str());
+                } else {
+                    set.insert(path.to_string());
+                }
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_approve_permission_partial(move |req_id, ttl| {
+            let chosen: Vec<String> = {
+                let map = perm_selected_files_store().lock().unwrap();
+                map.get(req_id.as_str())
+                    .map(|s| s.iter().cloned().collect())
+                    .unwrap_or_default()
+            };
+            let res = rt.v31_decide_permission_request_ext(
+                req_id.as_str(),
+                "approve_partial",
+                Some(ttl as i64),
+                Some(chosen),
+                None,
+                "pc-ui",
+            );
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+                if let Err(err) = res {
+                    ui.set_v31_flowcard_answer(SharedString::from(err));
+                }
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_request_more_permission_info(move |req_id| {
+            let res = rt.v31_decide_permission_request_ext(
+                req_id.as_str(),
+                "request_more",
+                None,
+                None,
+                Some("Người dùng yêu cầu giải thích rõ hơn phạm vi tệp và tác động."),
+                "pc-ui",
+            );
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+                if let Err(err) = res {
+                    ui.set_v31_flowcard_answer(SharedString::from(err));
+                }
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_diagnose_propose(move || {
+            let snap = rt.snapshot();
+            let tid = snap.orchestration.control.active_task_id.clone();
+            let step_id = snap
+                .orchestration
+                .operations
+                .iter()
+                .filter(|o| o.task_id == tid)
+                .last()
+                .map(|o| o.operation_id.clone())
+                .unwrap_or_else(|| "step-active".to_string());
+            let res = rt.v31_diagnose_and_propose(
+                &tid,
+                &format!("STG-{}-01", tid),
+                &step_id,
+                "",
+                None,
+                Vec::new(),
+                Vec::new(),
+            );
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+                if let Err(err) = res {
+                    ui.set_v31_flowcard_answer(SharedString::from(err));
+                }
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_select_product_decision(move |prop_id, opt_id| {
+            let res = rt.v31_select_product_decision(prop_id.as_str(), opt_id.as_str(), "pc-ui");
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+                if let Err(err) = res {
+                    ui.set_v31_flowcard_answer(SharedString::from(err));
+                }
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_accept_proposal(move |prop_id| {
+            let res = rt.v31_accept_codex_proposal(prop_id.as_str(), "pc-ui");
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+                if let Err(err) = res {
+                    ui.set_v31_flowcard_answer(SharedString::from(err));
+                }
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_v31_run_quality_check(move |scope_str| {
+            let snap = rt.snapshot();
+            let tid = snap.orchestration.control.active_task_id.clone();
+            let step_id = snap
+                .orchestration
+                .operations
+                .iter()
+                .filter(|o| o.task_id == tid)
+                .last()
+                .map(|o| o.operation_id.clone())
+                .unwrap_or_default();
+            let scope = orchestration::v31_hardening::QualityCheckScope::from_str_lossy(scope_str.as_str());
+            let res = rt.v31_run_quality_check(
+                &tid,
+                &format!("STG-{}-01", tid),
+                &step_id,
+                scope,
+                &tid,
+                orchestration::v31_hardening::QualityCheckCategory::ALL.to_vec(),
+                None,
+            );
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_v31_projection(&ui, &rt.snapshot());
+                if let Err(err) = res {
+                    ui.set_v31_flowcard_answer(SharedString::from(err));
+                }
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
         ui.on_v31_deny_permission_request(move |req_id| {
             let res = rt.v31_decide_permission_request(
                 req_id.as_str(),
@@ -11520,9 +11929,12 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_v31_prepare_commit(move || {
             let tid = rt.snapshot().orchestration.control.active_task_id;
-            let _ = rt.v31_prepare_luna_commit_candidate(&tid, None, true, "pc-ui");
+            let res = rt.v31_prepare_luna_commit_candidate_checked(&tid, None, "pc-ui");
             if let Some(ui) = ui_weak.upgrade() {
                 sync_v31_projection(&ui, &rt.snapshot());
+                if let Err(err) = res {
+                    ui.set_v31_flowcard_answer(SharedString::from(err));
+                }
             }
         });
     }
@@ -11546,7 +11958,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     })
                     .map(|h| h.hunk_id.clone())
                     .collect();
-                let _ = rt.v31_select_candidate_hunks(&tid, &next_selected, true, "pc-ui");
+                let _ = rt.v31_select_candidate_hunks_checked(&tid, &next_selected, "pc-ui");
             }
             if let Some(ui) = ui_weak.upgrade() {
                 sync_v31_projection(&ui, &rt.snapshot());
@@ -11579,13 +11991,16 @@ fn main() -> Result<(), slint::PlatformError> {
             let tid = snap.orchestration.control.active_task_id.clone();
             if let Some(ent) = snap.v31.commit_candidates.get(&tid) {
                 let req_id = format!("pc-commit-{}", uuid::Uuid::new_v4().simple());
-                let _ = rt.v31_execute_luna_commit(
+                let res = rt.v31_execute_luna_commit_checked(
                     &ent.candidate.candidate_id,
                     &req_id,
-                    true,
-                    false,
                     "pc-ui",
                 );
+                if let Err(err) = res {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_v31_flowcard_answer(SharedString::from(err));
+                    }
+                }
             }
             if let Some(ui) = ui_weak.upgrade() {
                 sync_v31_projection(&ui, &rt.snapshot());

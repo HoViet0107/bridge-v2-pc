@@ -11,9 +11,14 @@ import {
     ScopePathItemModel,
     V31DefectUiItem,
     V31EvidenceUiItem,
+    V31FlowcardProjectionUi,
     V31GrantUiItem,
     V31HunkUiItem,
+    V31PermissionFileChoiceUiItem,
     V31PermissionRequestUiItem,
+    V31ProposalOptionUiItem,
+    V31ProposalUiItem,
+    V31QualityReportUiItem,
     V31RecoveryUiItem,
     WorkflowNodeModel,
 } from "../theme.slint";
@@ -66,7 +71,7 @@ export component InspectorPanel inherits Rectangle {
     in property <string> scope-flowcard-error: "";
     in property <bool> can-request-manual-scope: false;
 
-    // V3.1 RC2 Flowcard & Luna-Low Commit Controls
+    // Unified State-Driven Flowcard Projection, Codex Proposal, 10-Field Permissions & Quality Check
     in property <string> v31-business-status-label: "Chưa chạy";
     in property <string> v31-business-status-tone: "gray";
     in property <string> v31-code-preservation-label: "Chưa commit";
@@ -74,6 +79,11 @@ export component InspectorPanel inherits Rectangle {
     in property <int> v31-acceptance-count: 0;
     in-out property <string> v31-ask-question: "";
     in property <string> v31-flowcard-answer: "";
+    in property <V31FlowcardProjectionUi> v31-flowcard;
+    in property <V31ProposalUiItem> v31-proposal;
+    in property <[V31ProposalOptionUiItem]> v31-proposal-options;
+    in property <[V31PermissionFileChoiceUiItem]> v31-perm-file-choices;
+    in property <[V31QualityReportUiItem]> v31-quality-reports;
     in property <[V31GrantUiItem]> v31-grants;
     in property <[V31PermissionRequestUiItem]> v31-permission-requests;
     in property <[V31RecoveryUiItem]> v31-recovery-sessions;
@@ -124,7 +134,14 @@ export component InspectorPanel inherits Rectangle {
     callback v31-reconcile-lock();
     callback v31-start-recovery(string);
     callback v31-approve-permission-request(string, int);
+    callback v31-approve-permission-partial(string, int);
+    callback v31-toggle-permission-file(string, string);
+    callback v31-request-more-permission-info(string);
     callback v31-deny-permission-request(string);
+    callback v31-diagnose-propose();
+    callback v31-select-product-decision(string, string);
+    callback v31-accept-proposal(string);
+    callback v31-run-quality-check(string);
     callback v31-open-orchestrator-history(string);
     callback v31-prepare-commit();
     callback v31-toggle-hunk(string);
@@ -607,8 +624,8 @@ export component InspectorPanel inherits Rectangle {
                                 }
                             }
 
-                            // 1A. Mandatory Reassessment Gate Card (visible above Scope Expansion so never hidden!)
-                            if root.needs-reassessment: Rectangle {
+                            // 1A. Fallback pause banner (only when unified 14-state Flowcard projection is absent)
+                            if root.needs-reassessment && !root.v31-flowcard.has-value: Rectangle {
                                 border-radius: 10px;
                                 border-width: 1.5px;
                                 border-color: #f59e0b;
@@ -629,8 +646,8 @@ export component InspectorPanel inherits Rectangle {
                                             horizontal-stretch: 1;
                                             min-width: 0px;
                                             text: I18n.vi
-                                                ? ("Cần Tái đánh giá (Hạn mức " + root.reassessment-budget-label + ")")
-                                                : ("Reassessment Required (Budget " + root.reassessment-budget-label + ")");
+                                                ? "Bước đang tạm dừng — cần Codex phân tích điểm chặn"
+                                                : "Step Paused — Codex Blocker Diagnosis Needed";
                                             font-size: 12px;
                                             font-weight: 700;
                                             color: #92400e;
@@ -640,8 +657,8 @@ export component InspectorPanel inherits Rectangle {
 
                                     Text {
                                         text: I18n.vi
-                                            ? "Task đã chạm ngưỡng lặp sửa đổi liên tiếp. Xác nhận Tái đánh giá trước khi bấm Chạy bước sửa."
-                                            : "Task hit consecutive revision threshold. Confirm Reassessment before running the repair step.";
+                                            ? "Bước đã dừng sau nhiều lượt sửa chưa đạt. Bấm để Codex phân loại nguyên nhân gốc và đề xuất hướng xử lý phù hợp."
+                                            : "Step stopped after consecutive unsuccessful turns. Run Codex diagnosis to classify root cause and propose next action.";
                                         font-size: 11px;
                                         color: #78350f;
                                         wrap: word-wrap;
@@ -662,10 +679,10 @@ export component InspectorPanel inherits Rectangle {
                                             VectorIcon { kind: "refresh"; icon-size: 12px; stroke-color: #ffffff; y: (parent.height - self.height) / 2; }
                                             Text {
                                                 text: root.action-busy
-                                                    ? (I18n.vi ? "Đang tái đánh giá..." : "Reassessing...")
+                                                    ? (I18n.vi ? "Codex đang phân tích..." : "Codex analyzing...")
                                                     : (I18n.vi
-                                                        ? ("Ghi nhận tái đánh giá (" + root.reassessment-budget-label + ")")
-                                                        : ("Record Reassessment (" + root.reassessment-budget-label + ")"));
+                                                        ? "Codex phân tích & đề xuất xử lý"
+                                                        : "Codex Diagnose & Propose");
                                                 font-size: 12px;
                                                 font-weight: 700;
                                                 color: #ffffff;
@@ -677,7 +694,7 @@ export component InspectorPanel inherits Rectangle {
                                         ins-ra-ta := TouchArea {
                                             enabled: !root.action-busy;
                                             mouse-cursor: !root.action-busy ? pointer : default;
-                                            clicked => { root.reassess-active-task(); }
+                                            clicked => { root.v31-diagnose-propose(); }
                                         }
                                     }
                                 }
@@ -1040,8 +1057,8 @@ export component InspectorPanel inherits Rectangle {
                                     Text {
                                         text: root.needs-reassessment
                                             ? (I18n.vi
-                                                ? "Cần bấm 'Ghi nhận tái đánh giá' phía trên trước khi chạy bước sửa."
-                                                : "Confirm Reassessment above before running the repair step.")
+                                                ? "Cần xem và chấp nhận đề xuất xử lý từ Codex phía trên trước khi chạy bước sửa."
+                                                : "Review and accept Codex's diagnosis proposal above before running the repair step.")
                                             : (I18n.vi
                                                 ? "Sẵn sàng chạy bước sửa (1 lượt: Neon -> Carbon -> Codex)"
                                                 : "Ready to run repair step (1 turn: Neon -> Carbon -> Codex)");
@@ -1164,7 +1181,223 @@ export component InspectorPanel inherits Rectangle {
                                 }
                             }
 
-                            // Structured Flowcard Permission Requests (above the fold so pending Orchestrator grants are immediately visible!)
+                            // Unified State-Driven Flowcard Header & 7 Plain-Vietnamese Questions (Sections 4 & 5)
+                            if root.v31-flowcard.has-value: Rectangle {
+                                border-radius: 9px;
+                                border-width: 1px;
+                                border-color: root.v31-flowcard.state-tone == "red" ? Theme.status-red-border
+                                            : root.v31-flowcard.state-tone == "amber" ? Theme.status-amber-border
+                                            : root.v31-flowcard.state-tone == "green" ? Theme.status-green-border
+                                            : Theme.accent-blue-border;
+                                background: Theme.bg-surface;
+
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 6px;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: 6px;
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: root.v31-flowcard.stage-title + " · " + root.v31-flowcard.turn-count + (I18n.vi ? " lượt" : " turns");
+                                            font-size: 10.5px;
+                                            font-weight: 600;
+                                            color: Theme.text-muted;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                        PillBadge {
+                                            text: root.v31-flowcard.state-label;
+                                            tone: root.v31-flowcard.state-tone;
+                                            show-dot: true;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: root.v31-flowcard.doing-summary;
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Text {
+                                        text: (I18n.vi ? "Đã đạt: " : "Achieved: ") + root.v31-flowcard.achieved-summary;
+                                        font-size: 10.5px;
+                                        color: Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.v31-flowcard.state-key != "completed" && root.v31-flowcard.missing-summary != "": Text {
+                                        text: (I18n.vi ? "Còn thiếu: " : "Missing: ") + root.v31-flowcard.missing-summary;
+                                        font-size: 10.5px;
+                                        color: #92400e;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.v31-flowcard.state-key == "failed" || root.v31-flowcard.state-key == "blocked" || root.v31-flowcard.state-key == "disconnected" || root.v31-flowcard.state-key == "waiting_product_decision": VerticalLayout {
+                                        spacing: 3px;
+                                        Text {
+                                            text: (I18n.vi ? "Vấn đề: " : "Problem: ") + root.v31-flowcard.problem-summary;
+                                            font-size: 10.5px;
+                                            font-weight: 600;
+                                            color: Theme.status-red;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: (I18n.vi ? "Ảnh hưởng: " : "Impact: ") + root.v31-flowcard.impact-summary;
+                                            font-size: 10.5px;
+                                            color: Theme.text-secondary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    if root.v31-flowcard.codex-proposal-summary != "": Text {
+                                        text: (I18n.vi ? "Đề xuất của Codex: " : "Codex Proposal: ") + root.v31-flowcard.codex-proposal-summary;
+                                        font-size: 10.5px;
+                                        color: Theme.accent-blue;
+                                        wrap: word-wrap;
+                                    }
+
+                                    // STRICTLY STATE-GATED PRIMARY ACTIONS (ONLY what fits the Flowcard's real state!)
+                                    if root.v31-flowcard.state-key == "completed": LightActionButton {
+                                        icon: "shield";
+                                        text: I18n.vi ? "Kiểm tra lại (Chất lượng & Bảo mật)" : "Recheck Quality & Security";
+                                        clicked => { root.v31-run-quality-check("step"); }
+                                    }
+
+                                    if root.v31-flowcard.state-key == "failed": LightActionButton {
+                                        icon: "codex";
+                                        text: I18n.vi ? "Phân tích nguyên nhân" : "Analyze Root Cause";
+                                        primary: true;
+                                        clicked => { root.v31-diagnose-propose(); }
+                                    }
+
+                                    if root.v31-flowcard.state-key == "blocked" && !root.v31-proposal.has-value: LightActionButton {
+                                        icon: "codex";
+                                        text: I18n.vi ? "Xem đề xuất xử lý từ Codex" : "Get Codex Proposal";
+                                        primary: true;
+                                        clicked => { root.v31-diagnose-propose(); }
+                                    }
+
+                                    if root.v31-flowcard.state-key == "missing_evidence" || root.v31-flowcard.state-key == "invalidated_evidence": LightActionButton {
+                                        icon: "shield";
+                                        text: root.v31-flowcard.primary-action-label;
+                                        primary: true;
+                                        clicked => { root.v31-run-quality-check("step"); }
+                                    }
+
+                                    if root.v31-flowcard.state-key == "disconnected": LightActionButton {
+                                        icon: "refresh";
+                                        text: I18n.vi ? "Khôi phục & đối soát phiên an toàn" : "Recover & Reconcile Session";
+                                        primary: true;
+                                        clicked => { root.v31-reconcile-lock(); }
+                                    }
+                                }
+                            }
+
+                            // Section 6: Proactive Codex Proposal & Product Decision Selector (ONLY shown when active proposal exists!)
+                            if root.v31-proposal.has-value && (root.v31-proposal.status == "pending" || root.v31-proposal.status == "needs_survey"): Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: root.v31-proposal.category-key == "product_policy" ? Theme.status-amber-border : Theme.accent-blue-border;
+                                background: root.v31-proposal.category-key == "product_policy" ? Theme.status-amber-bg : Theme.accent-blue-soft;
+
+                                VerticalLayout {
+                                    padding: 9px;
+                                    spacing: 5px;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text {
+                                            text: root.v31-proposal.category-key == "product_policy"
+                                                ? (I18n.vi ? "Cần quyết định sản phẩm" : "Product Decision Needed")
+                                                : (I18n.vi ? "Đề xuất xử lý từ Codex" : "Codex Structured Proposal");
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            color: Theme.text-primary;
+                                        }
+                                        PillBadge {
+                                            text: root.v31-proposal.category-label;
+                                            tone: root.v31-proposal.category-key == "product_policy" ? "amber" : "blue";
+                                        }
+                                    }
+
+                                    Text {
+                                        text: (root.v31-proposal.is-hypothesis ? (I18n.vi ? "Giả thuyết cần kiểm chứng: " : "Hypothesis: ") : (I18n.vi ? "Nguyên nhân: " : "Cause: ")) + root.v31-proposal.root-cause;
+                                        font-size: 10.5px;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: (I18n.vi ? "Phương án đề xuất: " : "Recommended: ") + root.v31-proposal.recommended-option;
+                                        font-size: 10.5px;
+                                        font-weight: 600;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: (I18n.vi ? "Agent phù hợp: " : "Agent: ") + root.v31-proposal.recommended-agent + " · " + root.v31-proposal.rationale;
+                                        font-size: 10px;
+                                        color: Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.v31-proposal.expected-outcome != "": Text {
+                                        text: (I18n.vi ? "Kết quả mong đợi: " : "Expected: ") + root.v31-proposal.expected-outcome;
+                                        font-size: 10px;
+                                        color: Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+
+                                    // Product Decision options (strictly separate from execution permissions!)
+                                    if root.v31-proposal-options.length > 0: VerticalLayout {
+                                        spacing: 5px;
+                                        for opt in root.v31-proposal-options: Rectangle {
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: opt.selected ? Theme.accent-blue : Theme.border-strong;
+                                            background: opt.selected ? Theme.accent-blue-soft : Theme.bg-surface;
+                                            VerticalLayout {
+                                                padding: 7px;
+                                                spacing: 2px;
+                                                Text {
+                                                    text: (opt.selected ? "● " : "○ ") + opt.title + (opt.recommended ? " ★" : "");
+                                                    font-size: 10.5px;
+                                                    font-weight: 700;
+                                                    color: Theme.text-primary;
+                                                    wrap: word-wrap;
+                                                }
+                                                Text {
+                                                    text: opt.description;
+                                                    font-size: 10px;
+                                                    color: Theme.text-secondary;
+                                                    wrap: word-wrap;
+                                                }
+                                                if opt.impact != "": Text {
+                                                    text: (I18n.vi ? "Tác động: " : "Impact: ") + opt.impact;
+                                                    font-size: 9.5px;
+                                                    color: Theme.text-muted;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.v31-select-product-decision(opt.proposal-id, opt.option-id); }
+                                            }
+                                        }
+                                    }
+
+                                    if root.v31-proposal.category-key != "product_policy": LightActionButton {
+                                        text: I18n.vi ? "Chấp nhận đề xuất & tạo bước tiếp theo" : "Accept Proposal";
+                                        primary: true;
+                                        clicked => { root.v31-accept-proposal(root.v31-proposal.proposal-id); }
+                                    }
+                                }
+                            }
+
+                            // Section 8: Full 10-Field Flowcard Permission Request + Partial File Approval (ONLY shown when a request exists!)
                             if root.v31-permission-requests.length > 0: Rectangle {
                                 border-radius: 8px;
                                 border-width: 1px;
@@ -1172,9 +1405,9 @@ export component InspectorPanel inherits Rectangle {
                                 background: Theme.status-amber-bg;
                                 VerticalLayout {
                                     padding: 8px;
-                                    spacing: 5px;
+                                    spacing: 6px;
                                     Text {
-                                        text: I18n.vi ? "Yêu cầu cấp quyền bổ sung tại Flowcard" : "Flowcard Permission Requests";
+                                        text: I18n.vi ? "Yêu cầu phê duyệt quyền tại Flowcard" : "Flowcard Permission Requests";
                                         font-size: 11px;
                                         font-weight: 700;
                                         color: #92400e;
@@ -1185,8 +1418,8 @@ export component InspectorPanel inherits Rectangle {
                                         border-color: Theme.border-subtle;
                                         background: Theme.bg-surface;
                                         VerticalLayout {
-                                            padding: 6px;
-                                            spacing: 3px;
+                                            padding: 7px;
+                                            spacing: 4px;
                                             HorizontalLayout {
                                                 alignment: space-between;
                                                 Text {
@@ -1198,48 +1431,146 @@ export component InspectorPanel inherits Rectangle {
                                                 }
                                                 PillBadge { text: pr.status-label; tone: pr.status-tone; }
                                             }
-                                            Text {
-                                                text: (I18n.vi ? "Quyền tạm thời · TTL " : "Temp Grant · TTL ") + pr.ttl-minutes + (I18n.vi ? " phút · " : "m · ") + pr.gui-label;
-                                                font-size: 9.5px;
-                                                font-weight: 700;
-                                                color: #92400e;
+                                            if pr.work-description != "": Text {
+                                                text: (I18n.vi ? "Công việc: " : "Work: ") + pr.work-description;
+                                                font-size: 10px;
+                                                font-weight: 600;
+                                                color: Theme.text-primary;
                                                 wrap: word-wrap;
                                             }
                                             Text {
-                                                text: "Tệp: " + pr.file-scope-label;
-                                                font-size: 9.5px;
-                                                color: Theme.text-secondary;
-                                                wrap: word-wrap;
-                                            }
-                                            if pr.command-label != "": Text {
-                                                text: "Lệnh: " + pr.command-label;
-                                                font-size: 9.5px;
+                                                text: (I18n.vi ? "Lý do: " : "Reason: ") + pr.reason;
+                                                font-size: 10px;
                                                 color: Theme.text-secondary;
                                                 wrap: word-wrap;
                                             }
                                             Text {
-                                                text: pr.reason;
+                                                text: (I18n.vi ? "Máy & Workspace: " : "Host & Workspace: ") + pr.machine-name + (pr.workspace-root != "" ? (" · " + pr.workspace-root) : "");
                                                 font-size: 9.5px;
                                                 color: Theme.text-muted;
                                                 wrap: word-wrap;
                                             }
-                                            if pr.status == "pending": HorizontalLayout {
+                                            Text {
+                                                text: (I18n.vi ? "Thao tác: " : "Op: ") + pr.required-op + (pr.command-label != "" ? (" · Lệnh: " + pr.command-label) : "") + " · " + pr.gui-label + " · TTL " + pr.ttl-minutes + (I18n.vi ? " phút" : "m");
+                                                font-size: 9.5px;
+                                                font-weight: 600;
+                                                color: #92400e;
+                                                wrap: word-wrap;
+                                            }
+                                            if pr.scope-limits != "": Text {
+                                                text: (I18n.vi ? "Giới hạn quyền: " : "Limits: ") + pr.scope-limits;
+                                                font-size: 9.5px;
+                                                color: Theme.text-muted;
+                                                wrap: word-wrap;
+                                            }
+                                            if pr.impact-if-denied != "": Text {
+                                                text: (I18n.vi ? "Nếu từ chối: " : "If denied: ") + pr.impact-if-denied;
+                                                font-size: 9.5px;
+                                                color: Theme.text-muted;
+                                                wrap: word-wrap;
+                                            }
+                                            if pr.approved-files-label != "": Text {
+                                                text: (I18n.vi ? "Tệp đã duyệt: " : "Approved files: ") + pr.approved-files-label;
+                                                font-size: 9.5px;
+                                                font-weight: 700;
+                                                color: #166534;
+                                                wrap: word-wrap;
+                                            }
+                                            // Per-file checklist for Partial File Approval right on Flowcard (zero manual path hunting!)
+                                            if (pr.status == "pending" || pr.status == "needs_info") && root.v31-perm-file-choices.length > 0: VerticalLayout {
+                                                spacing: 3px;
+                                                Text {
+                                                    text: I18n.vi ? "Chọn tệp cho phép (tích chọn để duyệt một phần hoặc duyệt toàn bộ):" : "Select files to approve:";
+                                                    font-size: 9.5px;
+                                                    font-weight: 700;
+                                                    color: Theme.text-primary;
+                                                    wrap: word-wrap;
+                                                }
+                                                for fc in root.v31-perm-file-choices: Rectangle {
+                                                    if fc.request-id == pr.request-id: Rectangle {
+                                                        border-radius: 5px;
+                                                        border-width: 1px;
+                                                        border-color: fc.selected ? Theme.accent-blue-border : Theme.border-subtle;
+                                                        background: fc.selected ? Theme.accent-blue-soft : Theme.bg-subtle;
+                                                        VerticalLayout {
+                                                            padding: 5px;
+                                                            spacing: 1px;
+                                                            Text {
+                                                                text: (fc.selected ? "[✓] " : "[ ] ") + fc.path;
+                                                                font-size: 9.5px;
+                                                                font-weight: 700;
+                                                                color: Theme.text-primary;
+                                                                wrap: word-wrap;
+                                                            }
+                                                            if fc.reason != "": Text {
+                                                                text: fc.reason;
+                                                                font-size: 9px;
+                                                                color: Theme.text-muted;
+                                                                wrap: word-wrap;
+                                                            }
+                                                        }
+                                                        TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => { root.v31-toggle-permission-file(fc.request-id, fc.path); }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if pr.status == "pending" || pr.status == "needs_info": VerticalLayout {
                                                 spacing: 4px;
-                                                LightActionButton {
-                                                    text: I18n.vi ? "Duyệt 30p" : "Approve 30m";
-                                                    primary: true;
-                                                    clicked => { root.v31-approve-permission-request(pr.request-id, 30); }
+                                                HorizontalLayout {
+                                                    spacing: 4px;
+                                                    LightActionButton {
+                                                        text: I18n.vi ? "Duyệt toàn bộ" : "Approve All";
+                                                        primary: true;
+                                                        clicked => { root.v31-approve-permission-request(pr.request-id, pr.ttl-minutes); }
+                                                    }
+                                                    if root.v31-perm-file-choices.length > 0: LightActionButton {
+                                                        text: I18n.vi ? "Duyệt tệp đã chọn" : "Approve Selected";
+                                                        clicked => { root.v31-approve-permission-partial(pr.request-id, pr.ttl-minutes); }
+                                                    }
                                                 }
-                                                LightActionButton {
-                                                    text: I18n.vi ? "60p" : "60m";
-                                                    clicked => { root.v31-approve-permission-request(pr.request-id, 60); }
-                                                }
-                                                LightActionButton {
-                                                    text: I18n.vi ? "Từ chối" : "Deny";
-                                                    clicked => { root.v31-deny-permission-request(pr.request-id); }
+                                                HorizontalLayout {
+                                                    spacing: 4px;
+                                                    LightActionButton {
+                                                        text: I18n.vi ? "Yêu cầu bổ sung" : "Request More Info";
+                                                        clicked => { root.v31-request-more-permission-info(pr.request-id); }
+                                                    }
+                                                    LightActionButton {
+                                                        text: I18n.vi ? "Từ chối" : "Deny";
+                                                        clicked => { root.v31-deny-permission-request(pr.request-id); }
+                                                    }
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                            }
+
+                            // Active Orchestrator link when recovery is running or has recent output
+                            if root.v31-recovery-sessions.length > 0 && root.v31-recovery-sessions[0].status == "running": Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.accent-blue-border;
+                                background: Theme.accent-blue-soft;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 4px;
+                                    Text {
+                                        text: root.v31-recovery-sessions[0].agent + " · " + root.v31-recovery-sessions[0].status-label;
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        color: Theme.accent-blue;
+                                    }
+                                    Text {
+                                        text: root.v31-recovery-sessions[0].progress-summary;
+                                        font-size: 10px;
+                                        color: Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+                                    LightActionButton {
+                                        text: I18n.vi ? "Mở lịch sử Orchestrator" : "Open Orchestrator History";
+                                        clicked => { root.v31-open-orchestrator-history(root.v31-recovery-sessions[0].slot-id); }
                                     }
                                 }
                             }
@@ -1957,6 +2288,83 @@ export component InspectorPanel inherits Rectangle {
                                             }
                                         }
                                     }
+
+                                    if root.v31-flowcard.technical-details != "": Text {
+                                        text: root.v31-flowcard.technical-details;
+                                        font-size: 10px;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
+                                    }
+
+                                    // Technical Details: Active TTL Grants (with immediate Revoke), Recovery Logs, SHA-256 Evidence, Open Defects
+                                    if root.v31-grants.length > 0: VerticalLayout {
+                                        spacing: 4px;
+                                        Text { text: I18n.vi ? "Quyền phiên & Thời hạn:" : "Session Grants:"; font-size: 10.5px; font-weight: 700; color: Theme.text-secondary; }
+                                        for g in root.v31-grants: Rectangle {
+                                            border-radius: 6px;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            background: Theme.bg-surface;
+                                            VerticalLayout {
+                                                padding: 6px;
+                                                spacing: 3px;
+                                                HorizontalLayout {
+                                                    alignment: space-between;
+                                                    Text { text: g.grantee-agent + " · " + g.grant-id; font-size: 10px; font-weight: 700; color: Theme.text-primary; overflow: elide; }
+                                                    PillBadge { text: g.status-label; tone: g.status-tone; }
+                                                }
+                                                Text { text: g.operations-label + " · " + g.ttl-label; font-size: 9.5px; color: Theme.text-muted; }
+                                                if g.status == "active": LightActionButton {
+                                                    text: I18n.vi ? "Thu hồi quyền tức thì" : "Revoke Grant";
+                                                    clicked => { root.v31-grant-revoke(g.grant-id); }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if root.v31-recovery-sessions.length > 0: VerticalLayout {
+                                        spacing: 4px;
+                                        Text { text: I18n.vi ? "Lịch sử phiên Orchestrator:" : "Orchestrator Sessions:"; font-size: 10.5px; font-weight: 700; color: Theme.text-secondary; }
+                                        for rs in root.v31-recovery-sessions: Rectangle {
+                                            border-radius: 6px;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            background: Theme.bg-surface;
+                                            VerticalLayout {
+                                                padding: 6px;
+                                                spacing: 2px;
+                                                Text { text: rs.agent + " · " + rs.status-label; font-size: 10px; font-weight: 700; color: Theme.text-primary; }
+                                                if rs.summary != "": Text { text: rs.summary; font-size: 9.5px; color: Theme.text-secondary; wrap: word-wrap; }
+                                                if rs.evidence-id != "": Text { text: "Bằng chứng: " + rs.evidence-id + " (" + rs.artifact-count + " tệp)"; font-size: 9.5px; color: #166534; }
+                                                LightActionButton {
+                                                    text: I18n.vi ? "Xem lịch sử Orchestrator" : "Open Orchestrator History";
+                                                    clicked => { root.v31-open-orchestrator-history(rs.slot-id); }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if root.v31-evidence-items.length > 0: VerticalLayout {
+                                        spacing: 3px;
+                                        Text { text: I18n.vi ? "Sổ cái bằng chứng (SHA-256):" : "Evidence Ledger:"; font-size: 10.5px; font-weight: 700; color: Theme.text-secondary; }
+                                        for ev in root.v31-evidence-items: Text {
+                                            text: "• " + ev.evidence-id + " · " + ev.title + " (" + ev.meta + ")";
+                                            font-size: 9.5px;
+                                            color: Theme.text-muted;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    if root.v31-open-defects.length > 0: VerticalLayout {
+                                        spacing: 3px;
+                                        Text { text: I18n.vi ? "Lỗi còn mở:" : "Open Defects:"; font-size: 10.5px; font-weight: 700; color: #92400e; }
+                                        for d in root.v31-open-defects: Text {
+                                            text: "• " + d.code + " (" + d.path + "): " + d.message;
+                                            font-size: 9.5px;
+                                            color: #92400e;
+                                            wrap: word-wrap;
+                                        }
+                                    }
                                 }
                             }
 
@@ -2110,391 +2518,115 @@ export component InspectorPanel inherits Rectangle {
 
                         Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                        // V3.1 RC2 Unified Control Deck (Grants/TTL, Orchestrator Recovery, Read-Only Q&A/Recheck/RCA, Evidence, Luna-Low Commit)
-                        if root.has-active-task: VerticalLayout {
-                            spacing: 8px;
-
-                            HorizontalLayout {
-                                alignment: space-between;
+                        // Section 9: Compact Context-Aware Read-Only "Hỏi Codex tại Flowcard" (never mutates state!)
+                        if root.has-active-task: Rectangle {
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            background: Theme.bg-subtle;
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 6px;
                                 Text {
-                                    text: I18n.vi ? "V3.1 · Kiểm soát & Phục hồi" : "V3.1 · Hardening & Recovery";
-                                    font-size: 12.5px;
+                                    text: I18n.vi ? "Hỏi Codex về bước này (chỉ đọc)" : "Ask Codex About This Step (Read-Only)";
+                                    font-size: 11px;
                                     font-weight: 700;
                                     color: Theme.text-primary;
                                 }
-                                PillBadge {
-                                    text: root.v31-business-status-label;
-                                    tone: root.v31-business-status-tone;
-                                }
-                            }
-
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text {
-                                    text: "Kế hoạch v" + root.v31-plan-version + " · Nghiệm thu: " + root.v31-acceptance-count;
-                                    font-size: 10.5px;
-                                    color: Theme.text-muted;
-                                }
-                                Text {
-                                    text: root.v31-code-preservation-label;
-                                    font-size: 10.5px;
-                                    font-weight: 600;
-                                    color: Theme.accent-blue;
-                                }
-                            }
-
-                            // 1. Read-only Ask Codex + Recheck + RCA
-                            Rectangle {
-                                border-radius: 8px;
-                                border-width: 1px;
-                                border-color: Theme.border-subtle;
-                                background: Theme.bg-subtle;
-                                VerticalLayout {
-                                    padding: 8px;
-                                    spacing: 6px;
-                                    Text {
-                                        text: I18n.vi ? "Hỏi Codex (chỉ đọc) · Kiểm tra lại · RCA" : "Ask Codex (RO) · Recheck · RCA";
+                                Rectangle {
+                                    height: 28px;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Theme.border-strong;
+                                    background: Theme.bg-surface;
+                                    TextInput {
+                                        x: 6px;
+                                        y: 5px;
+                                        width: parent.width - 12px;
+                                        height: parent.height - 10px;
                                         font-size: 11px;
-                                        font-weight: 700;
                                         color: Theme.text-primary;
+                                        text <=> root.v31-ask-question;
                                     }
-                                    Rectangle {
-                                        height: 28px;
-                                        border-radius: 6px;
-                                        border-width: 1px;
-                                        border-color: Theme.border-strong;
-                                        background: Theme.bg-surface;
-                                        TextInput {
-                                            x: 6px;
-                                            y: 5px;
-                                            width: parent.width - 12px;
-                                            height: parent.height - 10px;
-                                            font-size: 11px;
-                                            color: Theme.text-primary;
-                                            text <=> root.v31-ask-question;
-                                        }
-                                        if root.v31-ask-question == "": Text {
-                                            x: 6px;
-                                            y: 6px;
-                                            text: I18n.vi ? "Câu hỏi ngữ cảnh bước..." : "Question about this step...";
-                                            font-size: 11px;
-                                            color: Theme.text-subtle;
-                                        }
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 4px;
-                                        LightActionButton {
-                                            text: I18n.vi ? "Hỏi Codex" : "Ask";
-                                            clicked => { root.v31-ask-codex-step(root.v31-ask-question); }
-                                        }
-                                        LightActionButton {
-                                            text: I18n.vi ? "Kiểm tra lại" : "Recheck";
-                                            clicked => { root.v31-recheck-step(); }
-                                        }
-                                        LightActionButton {
-                                            text: "RCA";
-                                            clicked => { root.v31-analyze-rca(); }
-                                        }
-                                    }
-                                    if root.v31-flowcard-answer != "": Text {
-                                        text: root.v31-flowcard-answer;
+                                    if root.v31-ask-question == "": Text {
+                                        x: 6px;
+                                        y: 6px;
+                                        text: I18n.vi ? "VD: Tại sao bước này lỗi? Đã đạt gì?..." : "e.g. Why did this step fail?";
                                         font-size: 10.5px;
-                                        color: Theme.text-secondary;
-                                        wrap: word-wrap;
+                                        color: Theme.text-subtle;
                                     }
-                                    for d in root.v31-open-defects: Rectangle {
-                                        border-radius: 6px;
-                                        border-width: 1px;
-                                        border-color: Theme.status-amber-border;
-                                        background: Theme.status-amber-bg;
-                                        VerticalLayout {
-                                            padding: 5px;
+                                }
+                                HorizontalLayout {
+                                    alignment: end;
+                                    LightActionButton {
+                                        text: I18n.vi ? "Hỏi Codex" : "Ask Codex";
+                                        clicked => { root.v31-ask-codex-step(root.v31-ask-question); }
+                                    }
+                                }
+                                if root.v31-flowcard-answer != "": Text {
+                                    text: root.v31-flowcard-answer;
+                                    font-size: 10.5px;
+                                    color: Theme.text-secondary;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Section 10: Persisted Quality & Security Reports (ONLY rendered when reports exist!)
+                        if root.v31-quality-reports.length > 0: Rectangle {
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            background: Theme.bg-subtle;
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 5px;
+                                Text {
+                                    text: I18n.vi ? "Báo cáo chất lượng & bảo mật" : "Quality & Security Reports";
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                }
+                                for qr in root.v31-quality-reports: Rectangle {
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: qr.needs-reverify ? Theme.status-amber-border : Theme.border-subtle;
+                                    background: Theme.bg-surface;
+                                    VerticalLayout {
+                                        padding: 6px;
+                                        spacing: 3px;
+                                        HorizontalLayout {
+                                            alignment: space-between;
                                             Text {
-                                                text: d.code + " · " + d.path;
+                                                text: qr.scope-label + " · " + qr.scope-target;
                                                 font-size: 10px;
                                                 font-weight: 700;
-                                                color: #92400e;
-                                            }
-                                            Text {
-                                                text: d.message;
-                                                font-size: 10px;
-                                                color: #92400e;
-                                                wrap: word-wrap;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // 2. Grants / TTL / Revoke + Lock Reconcile
-                            Rectangle {
-                                border-radius: 8px;
-                                border-width: 1px;
-                                border-color: Theme.border-subtle;
-                                background: Theme.bg-subtle;
-                                VerticalLayout {
-                                    padding: 8px;
-                                    spacing: 5px;
-                                    Text {
-                                        text: I18n.vi ? "Quyền phiên & Thời hạn (TTL)" : "Session Grants & TTL";
-                                        font-size: 11px;
-                                        font-weight: 700;
-                                        color: Theme.text-primary;
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 4px;
-                                        LightActionButton {
-                                            text: I18n.vi ? "Cấp GUI 30p" : "Grant 30m";
-                                            clicked => { root.v31-grant-approve("gui_control", 30); }
-                                        }
-                                        LightActionButton {
-                                            text: I18n.vi ? "Từ chối" : "Deny";
-                                            clicked => { root.v31-grant-deny(); }
-                                        }
-                                        LightActionButton {
-                                            text: I18n.vi ? "Nhả khóa" : "Reconcile";
-                                            clicked => { root.v31-reconcile-lock(); }
-                                        }
-                                    }
-                                    for g in root.v31-grants: Rectangle {
-                                        border-radius: 6px;
-                                        border-width: 1px;
-                                        border-color: Theme.border-subtle;
-                                        background: Theme.bg-surface;
-                                        VerticalLayout {
-                                            padding: 6px;
-                                            spacing: 3px;
-                                            HorizontalLayout {
-                                                alignment: space-between;
-                                                Text {
-                                                    text: g.grantee-agent + " · " + g.grant-id;
-                                                    font-size: 10.5px;
-                                                    font-weight: 700;
-                                                    color: Theme.text-primary;
-                                                    overflow: elide;
-                                                }
-                                                PillBadge { text: g.status-label; tone: g.status-tone; }
-                                            }
-                                            Text {
-                                                text: g.operations-label + " · " + g.ttl-label;
-                                                font-size: 10px;
-                                                color: Theme.text-muted;
-                                            }
-                                            if g.status == "active": LightActionButton {
-                                                text: I18n.vi ? "Thu hồi tức thì" : "Revoke Now";
-                                                clicked => { root.v31-grant-revoke(g.grant-id); }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // 3. Orchestrator Recovery Sessions (Neon / Carbon) — NO manual fake completion button!
-                            Rectangle {
-                                border-radius: 8px;
-                                border-width: 1px;
-                                border-color: Theme.border-subtle;
-                                background: Theme.bg-subtle;
-                                VerticalLayout {
-                                    padding: 8px;
-                                    spacing: 5px;
-                                    Text {
-                                        text: I18n.vi ? "Phục hồi Orchestrator (Neon / Carbon)" : "Orchestrator Recovery";
-                                        font-size: 11px;
-                                        font-weight: 700;
-                                        color: Theme.text-primary;
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 4px;
-                                        LightActionButton {
-                                            text: I18n.vi ? "Chạy Carbon Orch" : "Carbon Orch";
-                                            clicked => { root.v31-start-recovery("Carbon Orchestrator"); }
-                                        }
-                                        LightActionButton {
-                                            text: I18n.vi ? "Chạy Neon Orch" : "Neon Orch";
-                                            clicked => { root.v31-start-recovery("Neon Orchestrator"); }
-                                        }
-                                    }
-                                    for rs in root.v31-recovery-sessions: Rectangle {
-                                        border-radius: 6px;
-                                        border-width: 1px;
-                                        border-color: Theme.border-subtle;
-                                        background: Theme.bg-surface;
-                                        VerticalLayout {
-                                            padding: 6px;
-                                            spacing: 3px;
-                                            HorizontalLayout {
-                                                alignment: space-between;
-                                                Text {
-                                                    text: rs.agent + " · " + rs.status-label;
-                                                    font-size: 10.5px;
-                                                    font-weight: 700;
-                                                    color: Theme.text-primary;
-                                                    overflow: elide;
-                                                }
-                                                if rs.artifact-count > 0: PillBadge {
-                                                    text: rs.artifact-count + " tệp";
-                                                    tone: "green";
-                                                }
-                                            }
-                                            if rs.native-session-id != "": Text {
-                                                text: "Phiên: " + rs.native-session-id;
-                                                font-size: 9.5px;
-                                                color: Theme.text-muted;
+                                                color: Theme.text-primary;
                                                 overflow: elide;
                                             }
-                                            if rs.progress-summary != "": Text {
-                                                text: rs.progress-summary;
-                                                font-size: 10px;
-                                                color: #0f766e;
-                                                wrap: word-wrap;
-                                            }
-                                            if rs.summary != "": Text {
-                                                text: rs.summary;
-                                                font-size: 10px;
-                                                color: Theme.text-secondary;
-                                                wrap: word-wrap;
-                                            }
-                                            if rs.evidence-id != "": Text {
-                                                text: "Bằng chứng thực tế: " + rs.evidence-id;
-                                                font-size: 9.5px;
-                                                font-weight: 700;
-                                                color: #166534;
-                                            }
-                                            LightActionButton {
-                                                text: I18n.vi ? "Mở lịch sử Orchestrator" : "Open Orchestrator History";
-                                                clicked => { root.v31-open-orchestrator-history(rs.slot-id); }
+                                            PillBadge {
+                                                text: qr.needs-reverify ? (I18n.vi ? "Cần kiểm chứng lại" : "Needs Reverify") : qr.verdict-label;
+                                                tone: qr.needs-reverify ? "amber" : qr.verdict-tone;
                                             }
                                         }
-                                    }
-                                }
-                            }
-
-                            // 4. Evidence Ledger
-                            if root.v31-evidence-items.length > 0: Rectangle {
-                                border-radius: 8px;
-                                border-width: 1px;
-                                border-color: Theme.border-subtle;
-                                background: Theme.bg-subtle;
-                                VerticalLayout {
-                                    padding: 8px;
-                                    spacing: 4px;
-                                    Text {
-                                        text: I18n.vi ? "Sổ cái bằng chứng (SHA-256)" : "Evidence Ledger";
-                                        font-size: 11px;
-                                        font-weight: 700;
-                                        color: Theme.text-primary;
-                                    }
-                                    for ev in root.v31-evidence-items: VerticalLayout {
-                                        spacing: 1px;
                                         Text {
-                                            text: ev.evidence-id + " · " + ev.title;
+                                            text: qr.summary;
                                             font-size: 10px;
-                                            font-weight: 600;
-                                            color: Theme.text-primary;
+                                            color: Theme.text-secondary;
                                             wrap: word-wrap;
                                         }
-                                        Text {
-                                            text: ev.meta;
+                                        if qr.findings-summary != "": Text {
+                                            text: qr.findings-summary;
                                             font-size: 9.5px;
-                                            color: Theme.text-muted;
+                                            color: #92400e;
+                                            wrap: word-wrap;
                                         }
-                                    }
-                                }
-                            }
-
-                            // 5. Codex Luna – Low Commit Candidate
-                            Rectangle {
-                                border-radius: 8px;
-                                border-width: 1px;
-                                border-color: Theme.accent-blue-border;
-                                background: Theme.accent-blue-soft;
-                                VerticalLayout {
-                                    padding: 8px;
-                                    spacing: 5px;
-                                    HorizontalLayout {
-                                        alignment: space-between;
-                                        Text {
-                                            text: I18n.vi ? "Commit · Codex Luna – Low" : "Commit · Luna – Low";
-                                            font-size: 11px;
-                                            font-weight: 700;
+                                        if qr.proposed-plan-summary != "": Text {
+                                            text: qr.proposed-plan-summary;
+                                            font-size: 9.5px;
+                                            font-weight: 600;
                                             color: Theme.accent-blue;
-                                        }
-                                        Text {
-                                            text: root.v31-commit-model-label;
-                                            font-size: 9.5px;
-                                            color: Theme.text-muted;
-                                        }
-                                    }
-                                    if root.v31-commit-warning != "": Text {
-                                        text: root.v31-commit-warning;
-                                        font-size: 10px;
-                                        font-weight: 600;
-                                        color: #92400e;
-                                        wrap: word-wrap;
-                                    }
-                                    LightActionButton {
-                                        text: I18n.vi ? "Phân tích diff & Tạo Candidate" : "Prepare Candidate";
-                                        clicked => { root.v31-prepare-commit(); }
-                                    }
-                                    if root.v31-has-commit-candidate: VerticalLayout {
-                                        spacing: 4px;
-                                        Text {
-                                            text: root.v31-commit-candidate-id + " · " + root.v31-commit-candidate-status;
-                                            font-size: 10px;
-                                            font-weight: 700;
-                                            color: Theme.text-primary;
-                                        }
-                                        for hk in root.v31-commit-hunks: Rectangle {
-                                            border-radius: 5px;
-                                            border-width: 1px;
-                                            border-color: hk.owned-by-task ? Theme.accent-blue-border : Theme.border-subtle;
-                                            background: Theme.bg-surface;
-                                            VerticalLayout {
-                                                padding: 5px;
-                                                spacing: 2px;
-                                                HorizontalLayout {
-                                                    alignment: space-between;
-                                                    Text {
-                                                        text: (hk.selected ? "[✓] " : "[ ] ") + hk.hunk-id + " · " + hk.path;
-                                                        font-size: 10px;
-                                                        font-weight: 700;
-                                                        color: hk.owned-by-task ? Theme.text-primary : Theme.text-muted;
-                                                        overflow: elide;
-                                                    }
-                                                    Text {
-                                                        text: hk.owner-label;
-                                                        font-size: 9px;
-                                                        color: hk.owned-by-task ? Theme.accent-blue : #b45309;
-                                                    }
-                                                }
-                                                if hk.owned-by-task: TouchArea {
-                                                    mouse-cursor: pointer;
-                                                    clicked => { root.v31-toggle-hunk(hk.hunk-id); }
-                                                }
-                                            }
-                                        }
-                                        HorizontalLayout {
-                                            spacing: 4px;
-                                            if root.v31-commit-candidate-status == "review_ready": LightActionButton {
-                                                text: I18n.vi ? "Phê duyệt" : "Approve";
-                                                clicked => { root.v31-approve-commit(); }
-                                            }
-                                            if root.v31-commit-candidate-status == "approved": LightActionButton {
-                                                text: I18n.vi ? "Thực thi Commit" : "Commit";
-                                                primary: true;
-                                                clicked => { root.v31-execute-commit(); }
-                                            }
-                                            if root.v31-commit-candidate-status == "lost_ack": LightActionButton {
-                                                text: I18n.vi ? "Đối soát ACK" : "Reconcile";
-                                                clicked => { root.v31-reconcile-commit(); }
-                                            }
-                                        }
-                                        if root.v31-commit-hash != "": Text {
-                                            text: "SHA: " + root.v31-commit-hash;
-                                            font-size: 10px;
-                                            font-weight: 700;
-                                            color: #166534;
+                                            wrap: word-wrap;
                                         }
                                     }
                                 }

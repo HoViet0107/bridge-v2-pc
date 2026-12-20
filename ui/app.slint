@@ -17,9 +17,14 @@ import {
     ScopePathItemModel,
     V31DefectUiItem,
     V31EvidenceUiItem,
+    V31FlowcardProjectionUi,
     V31GrantUiItem,
     V31HunkUiItem,
+    V31PermissionFileChoiceUiItem,
     V31PermissionRequestUiItem,
+    V31ProposalOptionUiItem,
+    V31ProposalUiItem,
+    V31QualityReportUiItem,
     V31RecoveryUiItem,
     ScopeCandidateItemModel,
     ScopeExpansionUiModel,
@@ -78,9 +83,14 @@ export {
     ScopePathItemModel,
     V31DefectUiItem,
     V31EvidenceUiItem,
+    V31FlowcardProjectionUi,
     V31GrantUiItem,
     V31HunkUiItem,
+    V31PermissionFileChoiceUiItem,
     V31PermissionRequestUiItem,
+    V31ProposalOptionUiItem,
+    V31ProposalUiItem,
+    V31QualityReportUiItem,
     V31RecoveryUiItem,
     ScopeCandidateItemModel,
     ScopeExpansionUiModel,
@@ -508,6 +518,13 @@ export component MainWindow inherits Window {
     in-out property <int> v31-acceptance-count: 0;
     in-out property <string> v31-ask-question: "";
     in-out property <string> v31-flowcard-answer: "";
+    in-out property <V31FlowcardProjectionUi> v31-flowcard;
+    in-out property <V31ProposalUiItem> v31-proposal;
+    in-out property <[V31ProposalOptionUiItem]> v31-proposal-options;
+    in-out property <[V31PermissionFileChoiceUiItem]> v31-perm-file-choices;
+    in-out property <[V31QualityReportUiItem]> v31-quality-reports;
+    in-out property <bool> v31-luna-runtime-available: false;
+    in-out property <bool> v31-workflow-commit-eligible: false;
     in-out property <[V31GrantUiItem]> v31-grants;
     in-out property <[V31PermissionRequestUiItem]> v31-permission-requests;
     in-out property <[V31RecoveryUiItem]> v31-recovery-sessions;
@@ -535,7 +552,14 @@ export component MainWindow inherits Window {
     in-out property <string> active-orchestrator-recovery-id: "";
     callback v31-start-recovery(string);
     callback v31-approve-permission-request(string, int);
+    callback v31-approve-permission-partial(string, int);
+    callback v31-toggle-permission-file(string, string);
+    callback v31-request-more-permission-info(string);
     callback v31-deny-permission-request(string);
+    callback v31-diagnose-propose();
+    callback v31-select-product-decision(string, string);
+    callback v31-accept-proposal(string);
+    callback v31-run-quality-check(string);
     callback v31-open-orchestrator-history(string);
     callback open-orchestrator-flowcard(string, string);
     callback v31-prepare-commit();
@@ -932,11 +956,27 @@ export component MainWindow inherits Window {
                         zoom-percent <=> root.wf-zoom-percent;
                         pan-x <=> root.wf-pan-x;
                         pan-y <=> root.wf-pan-y;
+                        v31-workflow-commit-eligible: root.v31-workflow-commit-eligible;
+                        v31-luna-runtime-available: root.v31-luna-runtime-available;
+                        v31-code-preservation-label: root.v31-code-preservation-label;
+                        v31-has-commit-candidate: root.v31-has-commit-candidate;
+                        v31-commit-candidate-id: root.v31-commit-candidate-id;
+                        v31-commit-candidate-status: root.v31-commit-candidate-status;
+                        v31-commit-model-label: root.v31-commit-model-label;
+                        v31-commit-hash: root.v31-commit-hash;
+                        v31-commit-warning: root.v31-commit-warning;
+                        v31-commit-hunks: root.v31-commit-hunks;
                         select-task(idx, id) => { root.wf-select-task(idx, id); }
                         select-mode(idx, id) => { root.select-execution-mode(idx, id); }
                         run-primary => { root.wf-run-primary(); }
                         plan-with-codex => { root.go-to-interaction(0); }
                         select-node(idx) => { root.select-workflow-node(idx); }
+                        run-central-quality-check => { root.v31-run-quality-check("workflow"); }
+                        v31-prepare-commit => { root.v31-prepare-commit(); }
+                        v31-toggle-hunk(hid) => { root.v31-toggle-hunk(hid); }
+                        v31-approve-commit => { root.v31-approve-commit(); }
+                        v31-execute-commit => { root.v31-execute-commit(); }
+                        v31-reconcile-commit => { root.v31-reconcile-commit(); }
                         reset-canvas-view => {
                             root.wf-zoom-percent = 100;
                             root.wf-pan-x = 0px;
@@ -1216,6 +1256,11 @@ export component MainWindow inherits Window {
                 v31-acceptance-count: root.v31-acceptance-count;
                 v31-ask-question <=> root.v31-ask-question;
                 v31-flowcard-answer: root.v31-flowcard-answer;
+                v31-flowcard: root.v31-flowcard;
+                v31-proposal: root.v31-proposal;
+                v31-proposal-options: root.v31-proposal-options;
+                v31-perm-file-choices: root.v31-perm-file-choices;
+                v31-quality-reports: root.v31-quality-reports;
                 v31-grants: root.v31-grants;
                 v31-permission-requests: root.v31-permission-requests;
                 v31-recovery-sessions: root.v31-recovery-sessions;
@@ -1237,7 +1282,14 @@ export component MainWindow inherits Window {
                 v31-reconcile-lock => { root.v31-reconcile-lock(); }
                 v31-start-recovery(agent) => { root.v31-start-recovery(agent); }
                 v31-approve-permission-request(rid, ttl) => { root.v31-approve-permission-request(rid, ttl); }
+                v31-approve-permission-partial(rid, ttl) => { root.v31-approve-permission-partial(rid, ttl); }
+                v31-toggle-permission-file(rid, p) => { root.v31-toggle-permission-file(rid, p); }
+                v31-request-more-permission-info(rid) => { root.v31-request-more-permission-info(rid); }
                 v31-deny-permission-request(rid) => { root.v31-deny-permission-request(rid); }
+                v31-diagnose-propose => { root.v31-diagnose-propose(); }
+                v31-select-product-decision(pid, oid) => { root.v31-select-product-decision(pid, oid); }
+                v31-accept-proposal(pid) => { root.v31-accept-proposal(pid); }
+                v31-run-quality-check(sc) => { root.v31-run-quality-check(sc); }
                 v31-open-orchestrator-history(sid) => { root.v31-open-orchestrator-history(sid); }
                 v31-prepare-commit => { root.v31-prepare-commit(); }
                 v31-toggle-hunk(hid) => { root.v31-toggle-hunk(hid); }

@@ -171,6 +171,53 @@ fn compute_milestone_fingerprint(snap: &RuntimeSnapshot) -> u64 {
     snap.app_settings.vcp_local_commit_enabled.hash(&mut h);
     snap.app_settings.mobile_ntfy_enabled.hash(&mut h);
     snap.app_settings.mobile_ntfy_topic.hash(&mut h);
+    // Include V3.1 authoritative domain state so every permission/proposal/quality/recovery/commit
+    // update pushes over WebSocket immediately (<15ms) instead of waiting for 1s coalesce!
+    snap.v31.grants.len().hash(&mut h);
+    for g in snap.v31.grants.iter().take(16) {
+        g.grant_id.hash(&mut h);
+        format!("{:?}", g.status).hash(&mut h);
+        g.expires_at_ms.hash(&mut h);
+    }
+    snap.v31.permission_requests.len().hash(&mut h);
+    for pr in snap.v31.permission_requests.iter().take(16) {
+        pr.request_id.hash(&mut h);
+        pr.status.hash(&mut h);
+        pr.grant_id.hash(&mut h);
+        pr.approved_files.len().hash(&mut h);
+    }
+    snap.v31.codex_proposals.len().hash(&mut h);
+    for cp in snap.v31.codex_proposals.iter().take(12) {
+        cp.proposal_id.hash(&mut h);
+        cp.status.hash(&mut h);
+        cp.selected_option_id.hash(&mut h);
+    }
+    snap.v31.quality_reports.len().hash(&mut h);
+    for qr in snap.v31.quality_reports.iter().take(12) {
+        qr.report_id.hash(&mut h);
+        qr.verdict.as_key().hash(&mut h);
+        qr.needs_reverify.hash(&mut h);
+    }
+    snap.v31.recovery_sessions.len().hash(&mut h);
+    for rs in snap.v31.recovery_sessions.iter().take(12) {
+        rs.recovery_session_id.hash(&mut h);
+        rs.status.hash(&mut h);
+        rs.returned_evidence_id.hash(&mut h);
+        rs.progress_summary.len().hash(&mut h);
+    }
+    snap.v31.evidence_ledger.len().hash(&mut h);
+    snap.v31.open_defects.len().hash(&mut h);
+    snap.v31.commit_candidates.len().hash(&mut h);
+    for (k, v) in &snap.v31.commit_candidates {
+        k.hash(&mut h);
+        v.status.hash(&mut h);
+        v.last_commit_hash.hash(&mut h);
+    }
+    if let Some(ref ans) = snap.v31.last_flowcard_answer {
+        ans.created_at_ms.hash(&mut h);
+        ans.verdict.hash(&mut h);
+    }
+    snap.v31.last_mode_suggestion.map(|m| m.as_str()).hash(&mut h);
     h.finish()
 }
 
@@ -469,7 +516,7 @@ impl MobileSyncController {
         let mut initial_plans = HashMap::new();
         Self::harvest_plan_proposals_into(&initial_snap, &mut initial_plans);
         let mut initial_revs = std::collections::BTreeMap::new();
-        for d in ["workflow", "chat", "grants", "artifacts", "commit"] {
+        for d in ["workflow", "chat", "grants", "artifacts", "commit", "quality"] {
             initial_revs.insert(
                 d.to_string(),
                 store.v31_get_domain_revision(d).unwrap_or(1),
@@ -2189,6 +2236,7 @@ impl MobileSyncController {
                 | "v31_revoke_grant"
                 | "v31_reconcile_lock"
                 | "decide_approval" => "grants",
+                "v31_run_quality_check" => "quality",
                 "sync_bridge_docs" | "ensure_bridge_gitignore" => "artifacts",
                 _ => "workflow",
             });
@@ -2956,7 +3004,7 @@ impl MobileSyncController {
                 let luna_available = payload
                     .get("luna_available")
                     .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                    .unwrap_or_else(|| rt.v31_is_luna_low_runtime_available());
                 if !cand_id.is_empty() && !req_id.is_empty() {
                     let res = rt.v31_execute_luna_commit(
                         cand_id,
@@ -3967,7 +4015,7 @@ impl MobileSyncController {
                 let luna_available = payload
                     .get("luna_available")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                    .unwrap_or_else(|| rt.v31_is_luna_low_runtime_available());
                 // Shared PC-wide Single-Writer lock table (NOT ephemeral per-call!)
                 let res = {
                     let mut h = self.hub.lock().unwrap();
@@ -4028,7 +4076,7 @@ impl MobileSyncController {
                 let luna_available = payload
                     .get("luna_available")
                     .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                    .unwrap_or_else(|| rt.v31_is_luna_low_runtime_available());
                 let entry = rt.v31_prepare_luna_commit_candidate(
                     &tid,
                     msg_ov,
@@ -4055,7 +4103,7 @@ impl MobileSyncController {
                 let luna_available = payload
                     .get("luna_available")
                     .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                    .unwrap_or_else(|| rt.v31_is_luna_low_runtime_available());
                 let entry = rt.v31_select_candidate_hunks(
                     &tid,
                     &hunk_ids,
@@ -4104,12 +4152,127 @@ impl MobileSyncController {
                     .and_then(Value::as_str)
                     .unwrap_or("deny");
                 let ttl_opt = payload.get("ttl_minutes").and_then(Value::as_i64);
-                let (req, grant) = rt.v31_decide_permission_request(
-                    req_id, decision, ttl_opt, device_id,
+                let selected_files: Option<Vec<String>> = payload
+                    .get("selected_files")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    });
+                let more_info = payload.get("more_info_note").and_then(Value::as_str);
+                let (req, grant) = rt.v31_decide_permission_request_ext(
+                    req_id,
+                    decision,
+                    ttl_opt,
+                    selected_files,
+                    more_info,
+                    device_id,
                 )?;
                 Ok((
                     format!("Đã cập nhật yêu cầu quyền {} -> {}.", req.request_id, req.status),
                     Some(json!({ "request": req, "grant": grant })),
+                ))
+            }
+            "v31_diagnose_propose" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let stage_id = payload
+                    .get("stage_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("STG-01");
+                let step_id = payload
+                    .get("step_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("step-active");
+                let ctx_txt = payload
+                    .get("report_context")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let prop = rt.v31_diagnose_and_propose(
+                    &tid,
+                    stage_id,
+                    step_id,
+                    ctx_txt,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                )?;
+                Ok((
+                    format!("Codex đã phân loại '{}': {}", prop.category.label_vi(), prop.recommended_option),
+                    Some(serde_json::to_value(&prop).unwrap_or_else(|_| json!({}))),
+                ))
+            }
+            "v31_select_product_decision" => {
+                let proposal_id = payload
+                    .get("proposal_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let option_id = payload
+                    .get("option_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let prop = rt.v31_select_product_decision(proposal_id, option_id, device_id)?;
+                Ok((
+                    format!("Đã chốt phương án '{}' cho đề xuất {}.", option_id, prop.proposal_id),
+                    Some(serde_json::to_value(&prop).unwrap_or_else(|_| json!({}))),
+                ))
+            }
+            "v31_accept_proposal" => {
+                let proposal_id = payload
+                    .get("proposal_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let (prop, perm_opt) = rt.v31_accept_codex_proposal(proposal_id, device_id)?;
+                Ok((
+                    format!("Đã chấp nhận đề xuất {} ({}).", prop.proposal_id, prop.category.label_vi()),
+                    Some(json!({ "proposal": prop, "permission_request": perm_opt })),
+                ))
+            }
+            "v31_run_quality_check" => {
+                let wf_id = payload
+                    .get("workflow_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let stage_id = payload
+                    .get("stage_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let step_id = payload
+                    .get("step_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let scope_raw = payload
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("step");
+                let scope_target = payload
+                    .get("scope_target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let cats: Vec<crate::orchestration::v31_hardening::QualityCheckCategory> = payload
+                    .get("categories")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .filter_map(crate::orchestration::v31_hardening::QualityCheckCategory::from_str_lossy)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let env_reason = payload.get("env_cannot_check_reason").and_then(Value::as_str);
+                let rep = rt.v31_run_quality_check(
+                    wf_id,
+                    stage_id,
+                    step_id,
+                    crate::orchestration::v31_hardening::QualityCheckScope::from_str_lossy(scope_raw),
+                    scope_target,
+                    cats,
+                    env_reason,
+                )?;
+                Ok((
+                    format!("Kiểm tra chất lượng {}: {}", rep.report_id, rep.verdict.label_vi()),
+                    Some(serde_json::to_value(&rep).unwrap_or_else(|_| json!({}))),
                 ))
             }
             "v31_complete_orchestrator_recovery" => {

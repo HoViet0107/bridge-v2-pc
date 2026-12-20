@@ -163,8 +163,6 @@ pub struct UiShellState {
     pub artifact_filter_category: &'static str,
     pub artifact_filter_validity: &'static str,
     pub artifact_search_query: String,
-    pub notif_filter: &'static str,
-    pub selected_notif_id: String,
 }
 
 impl Default for UiShellState {
@@ -186,8 +184,6 @@ impl Default for UiShellState {
             artifact_filter_category: "All",
             artifact_filter_validity: "All",
             artifact_search_query: String::new(),
-            notif_filter: "all",
-            selected_notif_id: String::new(),
         }
     }
 }

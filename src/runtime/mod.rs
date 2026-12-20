@@ -1582,7 +1582,11 @@ impl RuntimeManager {
     pub(crate) fn seed_task_for_test(&self, task: OrchestratedTask) {
         let mut g = self.inner.lock().unwrap();
         let tid = task.task_id.clone();
-        g.orchestration.tasks.push(task);
+        if let Some(existing) = g.orchestration.tasks.iter_mut().find(|t| t.task_id == tid) {
+            *existing = task;
+        } else {
+            g.orchestration.tasks.push(task);
+        }
         g.orchestration.control.active_task_id = tid;
         g.orchestration.control.execution_mode = ExecutionMode::SelectedTaskExecution;
         g.sync_orchestration_snapshot();
@@ -6144,29 +6148,12 @@ impl RuntimeManager {
         )
     }
 
-    /// Non-blocking UI wrapper for `on_wf_banner_vcp_commit` (`Stage 4A AUD-03`).
-    pub fn spawn_vcp_local_commit_async<F>(
-        self: &Arc<Self>,
-        task_id: String,
-        on_done: F,
-    ) -> Result<(), String>
-    where
-        F: FnOnce(Result<String, String>) + Send + 'static,
-    {
-        self.spawn_orch_blocking_job(
-            "vcp_committing",
-            "⏳ Đang kiểm tra SHA-256 & tạo VCP Local Commit an toàn...",
-            "⏳ Verifying SHA-256 digests & recording scoped VCP Local Commit...",
-            move |rt| rt.preserve_verified_code_vcp_commit(&task_id),
-            on_done,
-        )
-    }
-
-    /// Non-blocking UI wrapper for `on_wf_banner_reassess` (`Stage 4A AUD-02`).
+    /// Non-blocking UI wrapper replacing legacy counter-reset Reassessment with real
+    /// Section 6 proactive Codex diagnosis & structured proposal before any retry.
     pub fn spawn_reassess_task_async<F>(
         self: &Arc<Self>,
         task_id: String,
-        workspace: String,
+        _workspace: String,
         on_done: F,
     ) -> Result<(), String>
     where
@@ -6174,28 +6161,43 @@ impl RuntimeManager {
     {
         self.spawn_orch_blocking_job(
             "dispatching",
-            "⏳ Đang ghi nhận tái đánh giá & kiểm tra bước sửa đổi...",
-            "⏳ Recording reassessment & evaluating next revision step...",
+            "⏳ Codex đang phân loại nguyên nhân và lập đề xuất xử lý...",
+            "⏳ Codex is diagnosing root cause and building structured proposal...",
             move |rt| {
-                let t = rt.reassess_orchestrated_task(
-                    &task_id,
-                    "Operator/Codex completed mandatory reassessment after consecutive revision failures.",
-                )?;
-                let snap_after = rt.snapshot();
-                let auto_resume = snap_after
-                    .orchestration
-                    .control
-                    .execution_mode
-                    .auto_continues_after_operation()
-                    && !snap_after.orchestration.control.manual_pause_active;
-                let auto_msg = if auto_resume {
-                    rt.orch_ctx()
-                        .step_next_orchestration_internal(&workspace, true)
-                        .ok()
-                } else {
-                    None
+                let (task, stage_id, step_id, blocker_ctx) = {
+                    let g = rt.inner.lock().unwrap();
+                    let t = g
+                        .orchestration
+                        .task(&task_id)
+                        .cloned()
+                        .ok_or_else(|| format!("Không tìm thấy tác vụ '{}'.", task_id))?;
+                    let sid = g
+                        .orchestration
+                        .operations
+                        .iter()
+                        .filter(|o| o.task_id == task_id)
+                        .last()
+                        .map(|o| o.operation_id.clone())
+                        .unwrap_or_else(|| "step-active".to_string());
+                    let stg = format!("STG-{}-01", task_id);
+                    let ctx = t.blocker_reason.clone();
+                    (t, stg, sid, ctx)
                 };
-                Ok((t, auto_msg))
+                let prop = rt.v31_diagnose_and_propose(
+                    &task_id,
+                    &stage_id,
+                    &step_id,
+                    &blocker_ctx,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                )?;
+                let summary = format!(
+                    "Codex đã phân loại '{}': {}",
+                    prop.category.label_vi(),
+                    prop.recommended_option
+                );
+                Ok((task, Some(summary)))
             },
             on_done,
         )
@@ -8565,15 +8567,7 @@ impl RuntimeManager {
         Ok((task, ops, dispatch_note))
     }
 
-    /// Executes an explicit, user-clicked **Verified Incremental Code Preservation (`VCP`)** local Git stage & commit (`Batch B §3.4`, `DEC-068`):
-    /// 1. Requires `app_settings.vcp_local_commit_enabled == true`, `task.state == TaskState::Completed`,
-    ///    `task.technical_accepted == true`, `task.user_accepted == true`, and `.git` in `task.workspace_path`.
-    /// 2. Registers candidate-bound verification evidence (`VET-P01-26`) from completed `IndependentVerification` +
-    ///    `Codex TechnicalReview` and validates through `GovernanceEngine::evaluate_vcp_candidate` (`actor_is_bridge_handler = true`).
-    /// 3. Stages ONLY `task.target_paths` (`git add -- <target_paths>`), verifies `git diff --cached --name-only`
-    ///    stays 100% inside `task.target_paths` (leaving unrelated dirty/untracked files outside `target_paths` untouched & unstaged;
-    ///    un-stages & fails closed if anything outside `target_paths` is staged!), and runs `git commit -m "vcp(<task_id>): <title>"`.
-    /// 4. NEVER executes `git push`, `git pull`, `git reset --hard`, or `git clean`!
+    #[cfg(test)]
     pub fn preserve_verified_code_vcp_commit(&self, task_id: &str) -> Result<String, String> {
         let (task, vcp_enabled, already_committed) = {
             let g = self.inner.lock().unwrap();
@@ -8659,9 +8653,6 @@ impl RuntimeManager {
             return Err(vcp_eval.explanation);
         }
 
-        // Stage 2 Candidate SHA-256 File-Digest Binding (`VI.9`, `VCP Addendum`, `EIC12`):
-        // Verify EVERY file inside `task.target_paths` matches the exact byte-for-byte SHA-256 digest
-        // captured when IndependentVerification + Codex TechnicalReview passed!
         let verified_manifest: std::collections::BTreeMap<String, String> =
             if task.verified_digest_json.trim().is_empty() {
                 return Err(format!(
@@ -8710,7 +8701,6 @@ impl RuntimeManager {
             ));
         }
 
-        // Fail closed if the git index ALREADY had unrelated pre-staged files outside target_paths
         let pre_staged = run_git_local(&task.workspace_path, &["diff", "--cached", "--name-only"])?;
         for line in pre_staged.lines().map(str::trim).filter(|l| !l.is_empty()) {
             if !git_rel_path_matches_targets(line, &task.target_paths) {
@@ -8721,7 +8711,6 @@ impl RuntimeManager {
             }
         }
 
-        // Inspect working tree via `git status --porcelain`
         let porcelain = run_git_local(&task.workspace_path, &["status", "--porcelain"])?;
         if porcelain.trim().is_empty() {
             return Err(format!(
@@ -8730,7 +8719,6 @@ impl RuntimeManager {
             ));
         }
 
-        // Stage ONLY exact `task.target_paths` (`git add -- <target_paths>`)
         let mut add_args: Vec<String> = vec!["add".into(), "--".into()];
         for tp in &task.target_paths {
             add_args.push(tp.clone());
@@ -8738,7 +8726,6 @@ impl RuntimeManager {
         let add_refs: Vec<&str> = add_args.iter().map(String::as_str).collect();
         run_git_local(&task.workspace_path, &add_refs)?;
 
-        // Verify `git diff --cached --name-only` contains ONLY approved `task.target_paths`
         let staged_out = run_git_local(&task.workspace_path, &["diff", "--cached", "--name-only"])?;
         let staged_files: Vec<String> = staged_out
             .lines()
@@ -8754,7 +8741,6 @@ impl RuntimeManager {
         }
         for sf in &staged_files {
             if !git_rel_path_matches_targets(sf, &task.target_paths) {
-                // Unstage ONLY the newly staged paths (never touching working tree!) and fail closed
                 let mut reset_args: Vec<String> = vec!["reset".into(), "HEAD".into(), "--".into()];
                 for tp in &task.target_paths {
                     reset_args.push(tp.clone());
@@ -8768,7 +8754,6 @@ impl RuntimeManager {
             }
         }
 
-        // Strictly local commit (NEVER `git push`!)
         let commit_msg = format!("vcp({}): {}", task.task_id, task.title);
         run_git_local(&task.workspace_path, &["commit", "-m", &commit_msg])?;
         let commit_hash = run_git_local(&task.workspace_path, &["rev-parse", "--short=12", "HEAD"])
@@ -8891,6 +8876,9 @@ impl RuntimeManager {
             ctrl
         };
         self.store.save_orchestration_control(&ctrl)?;
+        if mode.auto_continues_after_operation() && !ctrl.active_task_id.is_empty() {
+            let _ = self.v31_evaluate_auto_mode(&ctrl.active_task_id, None, true, true, "queued");
+        }
         self.emit();
         Ok(mode)
     }
@@ -12145,24 +12133,35 @@ impl OrchestrationRuntimeCtx {
                     }
                 }
                 if is_auto {
-                    let no_prog = *g
+                    let step_status_str = g
+                        .orchestration
+                        .operations
+                        .iter()
+                        .filter(|o| o.task_id == active_tid_check)
+                        .last()
+                        .map(|o| match o.state {
+                            OperationState::Running => "running",
+                            OperationState::Completed => "completed",
+                            OperationState::Failed => "failed",
+                            OperationState::Cancelled => "cancelled",
+                            _ => "queued",
+                        })
+                        .unwrap_or("queued");
+                    let recovery_ok = !g
                         .snapshot
                         .v31
-                        .no_progress_counts
-                        .get(&active_tid_check)
-                        .unwrap_or(&0);
-                    if no_prog >= crate::orchestration::v31_hardening::MAX_NO_PROGRESS_ATTEMPTS {
-                        let cancelled = g
-                            .orchestration
-                            .task(&active_tid_check)
-                            .is_some_and(|t| t.state == TaskState::Cancelled);
-                        let outcome = crate::orchestration::v31_hardening::classify_auto_mode_step(
-                            cancelled, true, true, no_prog, false, None, "blocked", true,
-                        );
-                        g.snapshot
-                            .v31
-                            .last_auto_outcome
-                            .insert(active_tid_check.clone(), outcome.clone());
+                        .recovery_sessions
+                        .iter()
+                        .any(|r| r.workflow_id == active_tid_check && r.status == "interrupted");
+                    let outcome = v31_ops::v31_evaluate_auto_mode_locked(
+                        &mut g,
+                        &active_tid_check,
+                        None,
+                        true,
+                        recovery_ok,
+                        step_status_str,
+                    );
+                    if outcome.action == "stopped_cancelled" || outcome.action == "halted_gate" {
                         return Err(format!(
                             "AUTO_MODE_STOPPED ({}): {}",
                             outcome.action,
@@ -16187,6 +16186,7 @@ fn resolve_safe_cwd(workspace: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn normalize_rel_git_path(p: &str) -> String {
     let mut s = p.trim().replace('\\', "/");
     while let Some(rest) = s.strip_prefix("./") {
@@ -16198,6 +16198,7 @@ fn normalize_rel_git_path(p: &str) -> String {
     s.to_ascii_lowercase()
 }
 
+#[cfg(test)]
 fn git_rel_path_matches_targets(staged_rel: &str, target_paths: &[String]) -> bool {
     let norm_staged = normalize_rel_git_path(staged_rel);
     if norm_staged.is_empty() {
@@ -16210,8 +16211,8 @@ fn git_rel_path_matches_targets(staged_rel: &str, target_paths: &[String]) -> bo
     })
 }
 
+#[cfg(test)]
 fn run_git_local(workspace_path: &str, args: &[&str]) -> Result<String, String> {
-    // Hard deterministic safeguard: NEVER allow remote or destructive git subcommands here!
     if let Some(first) = args.first().copied() {
         if matches!(
             first,
@@ -16248,14 +16249,19 @@ fn run_git_local(workspace_path: &str, args: &[&str]) -> Result<String, String> 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Agent6Caller {
+    #[cfg(test)]
     UserDirect,
     CodexSupervisor,
+    #[cfg(test)]
     WorkflowSlot(SlotId),
 }
 
 pub fn validate_agent6_caller(caller: Agent6Caller) -> Result<(), String> {
     match caller {
-        Agent6Caller::UserDirect | Agent6Caller::CodexSupervisor => Ok(()),
+        #[cfg(test)]
+        Agent6Caller::UserDirect => Ok(()),
+        Agent6Caller::CodexSupervisor => Ok(()),
+        #[cfg(test)]
         Agent6Caller::WorkflowSlot(slot_id) => Err(format!(
             "Bị chặn: '{}' không được phép gọi Agent 6. Chỉ User hoặc Codex mới được gọi Agent 6.",
             slot_id.display_name()
@@ -16317,8 +16323,9 @@ fn path_matches_approved_prefixes(
 }
 
 impl RuntimeManager {
-    /// Dispatches one ad-hoc turn to Agent 6 strictly from User or Codex (never from workflow slots
-    /// and never mutating workflow task steps, progress, or budgets).
+    /// Test-only helper verifying Agent 6 direct caller policy (Section 11 removes direct user
+    /// subagent-call paths from production runtime; Codex internal orchestration remains separate).
+    #[cfg(test)]
     pub fn dispatch_agent6_ad_hoc_turn(
         &self,
         caller: Agent6Caller,
@@ -16350,6 +16357,7 @@ impl RuntimeManager {
     }
 
     /// Creates a pending DA3 Product Authority approval request submitted structurally by Codex -> Bridge.
+    #[cfg(test)]
     pub fn request_codex_bridge_permission(
         &self,
         req: &CodexPermissionRequest,
@@ -16470,6 +16478,7 @@ impl RuntimeManager {
 
     /// Executes a structured Codex -> Bridge permission request ONLY after verifying explicit User (DA3)
     /// approval, exact task/path allowlist, workspace boundaries, and zero active in-flight op conflicts.
+    #[cfg(test)]
     pub fn execute_codex_bridge_permission(
         &self,
         req: &CodexPermissionRequest,
