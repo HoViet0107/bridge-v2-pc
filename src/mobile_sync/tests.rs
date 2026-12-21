@@ -1302,7 +1302,7 @@ fn stage_m3_server_driven_stop_banners_prompt_truncation_and_workspace_path_trav
     assert_eq!(b2.kind, "review-only");
     assert!(b2.actions.iter().any(|a| a.command == "set_execution_mode"));
     assert!(dto2.workflows.active_task_steps[0].prompt_truncated);
-    assert_eq!(dto2.workflows.active_task_steps[0].prompt_text.len(), 6_144);
+    assert_eq!(dto2.workflows.active_task_steps[0].prompt_text.len(), 512);
 
     // 3. On-demand `"prompt:<operation_id>"` returns full dispatched prompt
     let prompt_cmd = ctrl.execute_mobile_command(
@@ -6042,6 +6042,243 @@ fn cloudflare_supervisor_survives_tailscale_ip_flap_without_restart() {
     let _ = std::fs::remove_file(db_path);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn mobile_sync_payload_stays_compact_under_heavy_workflow_and_chat_history() {
+    use crate::governance::AgentRole;
+    use crate::orchestration::{ExecutionAttempt, OperationKind, OperationState, OrchestratedTask, RuntimeOperation, TaskState};
+    use crate::runtime::{LiveMessage, SlotId};
+    use crate::storage::ArtifactRegistryRecord;
+
+    let (rt, store, db_path) = temp_mobile_env("compact_payload_test");
+    let ctrl = MobileSyncController::new(
+        Arc::clone(&rt),
+        store,
+        db_path.to_string_lossy().to_string(),
+    );
+
+    let mut snap = rt.snapshot();
+    let long_15k = "Nội dung báo cáo chi tiết rất dài ".repeat(350); // ~15 KB UTF-8
+    let long_16k = "Bằng chứng kiểm chứng bước dài ".repeat(400); // ~16 KB UTF-8
+    let long_8k = "Tóm tắt hiện vật chi tiết dài ".repeat(220); // ~8 KB UTF-8
+
+    // 1. Seed 8 slots x 80 messages (~15 KB each -> ~9.6 MB raw!)
+    for (s_idx, sid) in SlotId::ALL.iter().enumerate() {
+        let view = snap.slot_mut(*sid);
+        view.messages.clear();
+        for i in 0..80u64 {
+            let body = if *sid == SlotId::Codex && i == 79 {
+                format!(
+                    "```bridge-plan\n{{\"title\":\"Kế hoạch mới\",\"objective\":\"Kiểm thử payload\",\"target_paths\":[\"src/lib.rs\"],\"executor_slot\":\"neon\",\"verifier_slot\":\"carbon\"}}\n```\n{}",
+                    long_15k
+                )
+            } else {
+                format!("msg-{}-{} {}", sid.id_str(), i, long_15k)
+            };
+            view.messages.push(LiveMessage {
+                id: (s_idx as u64 + 1) * 1000 + i,
+                message_uid: format!("uid-{}-{}", sid.id_str(), i),
+                native_turn_id: String::new(),
+                native_item_id: String::new(),
+                slot_id: sid.id_str().to_string(),
+                sender_kind: "agent".into(),
+                author: sid.display_name().to_string(),
+                model_badge: "test-model".into(),
+                meta: String::new(),
+                body,
+                provenance: "live".into(),
+                status: "completed".into(),
+                status_text: String::new(),
+                streaming: false,
+                seq_order: i as i64,
+                created_at_ms: 1_700_000_000_000 + (i as i64 * 1000) + s_idx as i64,
+            });
+        }
+    }
+
+    // 2. Seed active task with 60 operations + 60 attempts carrying 16 KB reports + 80 artifacts with 8 KB summary_md
+    let ws = snap
+        .registered_projects
+        .first()
+        .map(|p| p.workspace_path.clone())
+        .unwrap_or_else(|| "C:\\tmp_compact_ws".into());
+    snap.orchestration.tasks.clear();
+    for ti in 0..40 {
+        let tid = if ti == 0 {
+            "TASK-HEAVY-01".to_string()
+        } else {
+            format!("TASK-HEAVY-{:02}", ti + 1)
+        };
+        snap.orchestration.tasks.push(OrchestratedTask {
+            task_id: tid,
+            project_id: "local".into(),
+            workspace_path: ws.clone(),
+            title: format!("Bước nặng {}", ti + 1),
+            objective: "Đảm bảo gói WebSocket luôn nhỏ hơn 1 MB".into(),
+            target_paths: vec!["src/main.rs".into()],
+            depends_on: vec![],
+            supervisor_slot: SlotId::Codex,
+            executor_slot: SlotId::Neon,
+            verifier_slot: SlotId::Carbon,
+            state: TaskState::InProgress,
+            technical_accepted: false,
+            user_accepted: false,
+            consecutive_revision_failures: 0,
+            reassessment_required: false,
+            reassessment_completed: false,
+            blocker_reason: String::new(),
+            verified_digest_json: String::new(),
+            created_at: "2026-12-20T00:00:00Z".into(),
+            updated_at: "2026-12-20T00:00:00Z".into(),
+        });
+    }
+    snap.orchestration.control.active_task_id = "TASK-HEAVY-01".into();
+    snap.orchestration.operations.clear();
+    snap.orchestration.attempts.clear();
+    for oi in 0..60 {
+        let op_id = format!("OP-HVY-{:02}", oi + 1);
+        snap.orchestration.operations.push(RuntimeOperation {
+            operation_id: op_id.clone(),
+            task_id: "TASK-HEAVY-01".into(),
+            assignment_id: format!("ASG-{}", op_id),
+            sequence_order: oi + 1,
+            kind: OperationKind::ImplementChange,
+            role: AgentRole::SeniorExecutor,
+            slot_id: SlotId::Neon,
+            state: OperationState::Completed,
+            waiting_reason: None,
+            depends_on_ops: vec![],
+            transport_retries_used: 0,
+            transport_retry_limit: 3,
+            quota_reset_at: String::new(),
+            complexity_level: "CX2".into(),
+            target_model: "gemini-4-neon".into(),
+            target_effort: "medium".into(),
+            routing_rationale: String::new(),
+            stop_confirmed: true,
+            evidence_summary: format!("VERDICT: PASS\n{}", long_16k),
+            blocker_reason: String::new(),
+            pre_snapshot_json: String::new(),
+            post_snapshot_json: String::new(),
+            candidate_fingerprint_json: String::new(),
+            dispatched_prompt: format!("Prompt {}", long_8k),
+            assembly_mode: "delta".into(),
+            step_objective: "Kiểm thử kích thước payload".into(),
+            created_at: "2026-12-20T01:00:00Z".into(),
+            updated_at: "2026-12-20T01:01:00Z".into(),
+        });
+        snap.orchestration.attempts.push(ExecutionAttempt {
+            attempt_id: format!("ATT-HVY-{:02}", oi + 1),
+            operation_id: op_id,
+            slot_id: SlotId::Neon,
+            attempt_index: 1,
+            native_session_id: "sess-heavy".into(),
+            session_generation: 1,
+            native_turn_id: format!("t-{}", oi + 1),
+            prompt_digest: "d".into(),
+            state: OperationState::Completed,
+            started_at: format!("2026-12-20T01:{:02}:00Z", oi % 60),
+            ended_at: format!("2026-12-20T01:{:02}:30Z", oi % 60),
+            stop_confirmed: true,
+            outcome_summary: format!("VERDICT: PASS\n{}", long_16k),
+            error_detail: String::new(),
+        });
+    }
+    snap.artifacts_registry.clear();
+    for ai in 0..80 {
+        snap.artifacts_registry.push(ArtifactRegistryRecord {
+            artifact_id: format!("art-hvy-{:02}", ai + 1),
+            project_id: "local".into(),
+            workspace_path: ws.clone(),
+            task_id: "TASK-HEAVY-01".into(),
+            operation_id: "OP-HVY-01".into(),
+            category: "Report".into(),
+            artifact_type: "report".into(),
+            title: format!("Artifact {}", ai + 1),
+            producer_slot: "carbon".into(),
+            validity_status: "Verified".into(),
+            location_ref: String::new(),
+            content_hash: "h".into(),
+            summary_md: long_8k.clone(),
+            created_at: "2026-12-20T00:00:00Z".into(),
+            updated_at: "2026-12-20T00:00:00Z".into(),
+        });
+    }
+
+    // 3. Push the heavy Arc<RuntimeSnapshot> once, then verify identical Arc + unchanged epochs does NOT bump seq_id!
+    let shared_arc = Arc::new(snap);
+    ctrl.on_runtime_snapshot_arc(Arc::clone(&shared_arc), &[]);
+    let seq_first = ctrl.hub.lock().unwrap().seq_id;
+    ctrl.on_runtime_snapshot_arc(Arc::clone(&shared_arc), &[]);
+    let seq_second = ctrl.hub.lock().unwrap().seq_id;
+    assert_eq!(
+        seq_first, seq_second,
+        "Duplicate identical Arc<RuntimeSnapshot> with unchanged probe epochs must not bump seq_id"
+    );
+
+    // 4. Push 200 redundant snapshot events and verify compact_sync_events caps them cleanly
+    for _ in 0..200 {
+        let mut h = ctrl.hub.lock().unwrap();
+        MobileSyncController::bump_seq_locked(
+            &mut h,
+            &ctrl.server_boot_id,
+            &ctrl.pc_name,
+            &ctrl.state_db_path,
+            &ctrl.plan_cache,
+            "snapshot",
+            "Runtime state updated",
+            None,
+            true,
+        );
+    }
+    let (cur_seq, up_to_date, full_resync, events, state_opt) =
+        ctrl.build_sync_payload(seq_first.saturating_sub(1), Some(&ctrl.server_boot_id), false);
+    assert!(!up_to_date);
+    assert!(!full_resync);
+    assert!(
+        events.len() <= 5,
+        "compact_sync_events must collapse redundant snapshot events, got {}",
+        events.len()
+    );
+
+    let frame = serde_json::to_string(&json!({
+        "type": "sync",
+        "server_boot_id": ctrl.server_boot_id,
+        "seq_id": cur_seq,
+        "up_to_date": false,
+        "full_resync": false,
+        "events": events,
+        "state": state_opt.as_deref(),
+    }))
+    .expect("serialize sync frame");
+
+    assert!(
+        frame.len() < 850_000,
+        "Heavy sync frame must stay < 850 KB (well under 1 MB), actual={} bytes",
+        frame.len()
+    );
+    let state_dto = state_opt.expect("state dto");
+    let codex_slot = state_dto
+        .slots
+        .iter()
+        .find(|s| s.slot_id == "codex")
+        .expect("codex slot");
+    assert_eq!(codex_slot.messages.len(), 16);
+    assert!(codex_slot.history_has_more);
+    assert!(
+        codex_slot
+            .messages
+            .last()
+            .and_then(|m| m.plan_card.as_ref())
+            .is_some_and(|p| !p.raw_plan_markdown.is_empty()),
+        "Unlinked plan_card must preserve full raw_plan_markdown"
+    );
+
+    ctrl.shutdown();
+    rt.shutdown_all();
+    let _ = std::fs::remove_file(db_path);
+}
+
 
 
 

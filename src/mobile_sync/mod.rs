@@ -59,7 +59,37 @@ pub const PAIRING_TTL_MS: i64 = 5 * 60 * 1_000;
 pub const MAX_PAIRING_FAILED_ATTEMPTS: u32 = 5;
 pub const RING_BUFFER_CAPACITY: usize = 512;
 pub const IDEMPOTENCY_CACHE_CAPACITY: usize = 512;
-pub const STREAMING_WS_COALESCE_MS: u64 = 1_000;
+pub const STREAMING_WS_COALESCE_MS: u64 = 1_200;
+
+fn current_probe_epochs() -> (u64, u64, u64, u64) {
+    (
+        dto::disk_sha_completed_epoch(),
+        crate::runtime::streamlined_wf::git_probe_completed_epoch(),
+        crate::runtime::streamlined_wf::attachment_probe_completed_epoch(),
+        crate::runtime::streamlined_wf::manual_refresh_epoch(),
+    )
+}
+
+/// Keeps all notification/non-snapshot events and at most the latest 4 bare `"snapshot"` events
+/// so catch-up frames never bloat with hundreds of redundant `"Runtime state updated"` entries.
+fn compact_sync_events<I>(iter: I) -> Vec<MobileSyncEventDto>
+where
+    I: IntoIterator<Item = MobileSyncEventDto>,
+{
+    let mut rev_kept: Vec<MobileSyncEventDto> = Vec::new();
+    let mut snapshot_count = 0usize;
+    let items: Vec<MobileSyncEventDto> = iter.into_iter().collect();
+    for ev in items.into_iter().rev() {
+        if ev.notification.is_some() || ev.kind != "snapshot" {
+            rev_kept.push(ev);
+        } else if snapshot_count < 4 {
+            snapshot_count += 1;
+            rev_kept.push(ev);
+        }
+    }
+    rev_kept.reverse();
+    rev_kept
+}
 
 #[cfg(all(windows, not(test)))]
 #[link(name = "kernel32")]
@@ -494,6 +524,7 @@ struct HubState {
     milestone_fingerprint: u64,
     milestone_seq: u64,
     latest_snap: Arc<RuntimeSnapshot>,
+    last_probe_epochs: (u64, u64, u64, u64),
     last_codex_harvest_key: (usize, u64, bool),
     latest_dto: Arc<MobileSyncStateDto>,
     dto_dirty: bool,
@@ -636,6 +667,7 @@ impl MobileSyncController {
                 milestone_fingerprint: initial_fp,
                 milestone_seq: 1,
                 latest_snap: Arc::clone(&initial_snap),
+                last_probe_epochs: current_probe_epochs(),
                 last_codex_harvest_key: initial_harvest_key,
                 latest_dto: initial_dto,
                 dto_dirty: false,
@@ -1283,6 +1315,7 @@ impl MobileSyncController {
         let ntfy_settings = snap.app_settings.clone();
         let vi = !snap.app_settings.language.trim().eq_ignore_ascii_case("en");
         let next_fp = compute_milestone_fingerprint(&snap);
+        let cur_epochs = current_probe_epochs();
 
         let (need_reconcile, new_seq) = {
             let mut h = self.hub.lock().unwrap();
@@ -1290,6 +1323,17 @@ impl MobileSyncController {
                 h.listening && !h.ephemeral_port_bound && h.bound_port != want_port;
             let mode_changed = h.sync_mode != want_mode;
             let state_changed = h.listening != want_enabled || port_changed || mode_changed;
+
+            // Fast-path dedup: skip identical Arc snapshot + unchanged probe epochs with zero notifications
+            if notifications.is_empty()
+                && !state_changed
+                && Arc::ptr_eq(&h.latest_snap, &snap)
+                && cur_epochs == h.last_probe_epochs
+                && h.seen_translation_errors == snap.translation_errors
+            {
+                return;
+            }
+            h.last_probe_epochs = cur_epochs;
 
             // Detect newly added translation errors so mobile users see an amber toast instead of silent failure (when in-app notifications are enabled)
             let mut all_notifs: Vec<MobileNotificationDto> = notifications.to_vec();
@@ -1778,17 +1822,16 @@ impl MobileSyncController {
         if !force_full && !boot_mismatch && !seq_ahead_of_server && since_seq > 0 && since_seq < cur {
             let oldest_seq = h.events.front().map(|e| e.seq_id).unwrap_or(cur + 1);
             if oldest_seq <= since_seq + 1 {
-                let missed: Vec<MobileSyncEventDto> = h
-                    .events
-                    .iter()
-                    .filter(|e| e.seq_id > since_seq)
-                    .cloned()
-                    .collect();
+                let missed = compact_sync_events(
+                    h.events
+                        .iter()
+                        .filter(|e| e.seq_id > since_seq)
+                        .cloned(),
+                );
                 return (cur, false, false, missed, Some(Arc::clone(&h.latest_dto)));
             }
         }
-        let recent: Vec<MobileSyncEventDto> =
-            h.events.iter().rev().take(16).rev().cloned().collect();
+        let recent = compact_sync_events(h.events.iter().rev().take(64).rev().cloned());
         (cur, false, true, recent, Some(Arc::clone(&h.latest_dto)))
     }
 
@@ -2389,7 +2432,7 @@ impl MobileSyncController {
             }
         };
         let _ = reader_stream.set_read_timeout(Some(Duration::from_millis(500)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(6)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
 
         let writer = Arc::new(Mutex::new(stream));
         let ws_closed = Arc::new(AtomicBool::new(false));
@@ -2440,14 +2483,20 @@ impl MobileSyncController {
                     let h = push_ctrl.hub.lock().unwrap();
                     let wait_dur = if h.seq_id > last_sent_seq {
                         let is_milestone = h.milestone_seq > last_sent_seq;
-                        let is_streaming = SlotId::ALL.iter().any(|&sid| {
-                            matches!(
-                                h.latest_snap.slot(sid).operation_state,
-                                crate::adapters::SlotOperationState::Sending
-                                    | crate::adapters::SlotOperationState::Cancelling
-                            )
-                        });
-                        if is_milestone || !is_streaming {
+                        let is_active_flow = h
+                            .latest_snap
+                            .orchestration
+                            .control
+                            .active_execution_op_id
+                            .is_some()
+                            || SlotId::ALL.iter().any(|&sid| {
+                                matches!(
+                                    h.latest_snap.slot(sid).operation_state,
+                                    crate::adapters::SlotOperationState::Sending
+                                        | crate::adapters::SlotOperationState::Cancelling
+                                )
+                            });
+                        if is_milestone || !is_active_flow {
                             Duration::ZERO
                         } else {
                             Duration::from_millis(STREAMING_WS_COALESCE_MS)
@@ -2468,15 +2517,21 @@ impl MobileSyncController {
                             false
                         } else {
                             let is_milestone = g.milestone_seq > last_sent_seq;
-                            let is_streaming = SlotId::ALL.iter().any(|&sid| {
-                                matches!(
-                                    g.latest_snap.slot(sid).operation_state,
-                                    crate::adapters::SlotOperationState::Sending
-                                        | crate::adapters::SlotOperationState::Cancelling
-                                )
-                            });
+                            let is_active_flow = g
+                                .latest_snap
+                                .orchestration
+                                .control
+                                .active_execution_op_id
+                                .is_some()
+                                || SlotId::ALL.iter().any(|&sid| {
+                                    matches!(
+                                        g.latest_snap.slot(sid).operation_state,
+                                        crate::adapters::SlotOperationState::Sending
+                                            | crate::adapters::SlotOperationState::Cancelling
+                                    )
+                                });
                             is_milestone
-                                || !is_streaming
+                                || !is_active_flow
                                 || last_sent_at.elapsed() >= Duration::from_millis(STREAMING_WS_COALESCE_MS)
                         }
                     }

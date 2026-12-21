@@ -954,9 +954,18 @@ fn default_v31_luna_effort() -> String {
     crate::orchestration::v31_hardening::LUNA_EFFORT.to_string()
 }
 
-const INLINE_PROMPT_PREVIEW_MAX_BYTES: usize = 6_144;
+const INLINE_PROMPT_PREVIEW_MAX_BYTES: usize = 512;
+const INLINE_OLDER_PROMPT_PREVIEW_MAX_BYTES: usize = 160;
 const MAX_MOBILE_PROJECT_TASKS: usize = 40;
 const MAX_MOBILE_FAVORITES: usize = 50;
+const MAX_MOBILE_SLOT_MESSAGES: usize = 16;
+const MAX_MOBILE_GROUP_MESSAGES: usize = 36;
+const INLINE_RECENT_CHAT_MSG_MAX_BYTES: usize = 8_192;
+const INLINE_OLDER_CHAT_MSG_MAX_BYTES: usize = 768;
+const INLINE_STEP_EVIDENCE_MAX_BYTES: usize = 6_144;
+const INLINE_OLDER_STEP_EVIDENCE_MAX_BYTES: usize = 512;
+const INLINE_ARTIFACT_LIST_SUMMARY_MAX_BYTES: usize = 800;
+const MAX_MOBILE_ARTIFACTS_LIST: usize = 40;
 
 fn truncate_utf8_preview(s: &str, max_bytes: usize) -> (String, bool) {
     if s.len() <= max_bytes {
@@ -1559,7 +1568,8 @@ fn build_observed_file_digest_timeline(
     map
 }
 
-const INLINE_TURN_REPORT_MAX_BYTES: usize = 16_384;
+const INLINE_TURN_REPORT_MAX_BYTES: usize = 8_192;
+const INLINE_OLDER_TURN_REPORT_MAX_BYTES: usize = 512;
 const DISK_SHA_STREAM_CHUNK_BYTES: usize = 65_536;
 const DISK_SHA_CACHE_MAX_ENTRIES: usize = 8_192;
 const DISK_SHA_BACKGROUND_WORKERS: usize = 2;
@@ -3181,10 +3191,18 @@ fn project_shared_workflow_group_uncached(
 
                     let (has_report, report_text, missing_note) = match raw_att_report {
                         Some(txt) => {
-                            let (bounded, was_trunc) =
-                                truncate_utf8_preview(&txt, INLINE_TURN_REPORT_MAX_BYTES);
+                            let max_rep = if is_latest_attempt {
+                                INLINE_TURN_REPORT_MAX_BYTES
+                            } else {
+                                INLINE_OLDER_TURN_REPORT_MAX_BYTES
+                            };
+                            let (bounded, was_trunc) = truncate_utf8_preview(&txt, max_rep);
                             let final_txt = if was_trunc {
-                                format!("{}\n\n[… Đã rút gọn phần đuôi báo cáo vượt 16 KB …]", bounded)
+                                if is_latest_attempt {
+                                    format!("{}\n\n[… Đã rút gọn phần đuôi báo cáo vượt 8 KB …]", bounded)
+                                } else {
+                                    format!("{}\n\n[… Đã rút gọn báo cáo lượt cũ để đồng bộ nhanh …]", bounded)
+                                }
                             } else {
                                 bounded
                             };
@@ -3349,7 +3367,7 @@ fn project_shared_workflow_group_uncached(
                             let (bounded, was_trunc) =
                                 truncate_utf8_preview(&txt, INLINE_TURN_REPORT_MAX_BYTES);
                             let final_txt = if was_trunc {
-                                format!("{}\n\n[… Đã rút gọn phần đuôi báo cáo vượt 16 KB …]", bounded)
+                                format!("{}\n\n[… Đã rút gọn phần đuôi báo cáo vượt 8 KB …]", bounded)
                             } else {
                                 bounded
                             };
@@ -3525,7 +3543,7 @@ fn project_shared_workflow_group_uncached(
         let mut paired: Vec<(String, MobileWorkflowTurnDto)> =
             turn_sort_keys.into_iter().zip(turns).collect();
         paired.sort_by(|a, b| a.0.cmp(&b.0));
-        let turns: Vec<MobileWorkflowTurnDto> = paired.into_iter().map(|(_, t)| t).collect();
+        let mut turns: Vec<MobileWorkflowTurnDto> = paired.into_iter().map(|(_, t)| t).collect();
 
         // Determine truthful original-step classification across both platforms:
         // Distinguish:
@@ -4542,6 +4560,45 @@ fn project_shared_workflow_group_uncached(
             || turns.iter().map(|t| t.report_text.clone()).collect(),
             &extra_rec_paths,
         );
+        // Keep full report preview (up to 12 KB) only for the latest 3 turns; compact older history
+        // so real-time mobile sync frames stay far below WebSocket payload limits.
+        let total_turns = turns.len();
+        if total_turns > 4 {
+            for (t_idx, turn) in turns.iter_mut().enumerate() {
+                if t_idx + 3 < total_turns {
+                    let (rep, r_trunc) =
+                        truncate_utf8_preview(&turn.report_text, INLINE_OLDER_TURN_REPORT_MAX_BYTES);
+                    if r_trunc {
+                        turn.report_text = format!(
+                            "{}\n\n[… Đã rút gọn báo cáo lượt cũ để đồng bộ nhanh …]",
+                            rep
+                        );
+                    }
+                    if !turn.translated_report_vi.is_empty() {
+                        let (tr, tr_trunc) = truncate_utf8_preview(
+                            &turn.translated_report_vi,
+                            INLINE_OLDER_TURN_REPORT_MAX_BYTES,
+                        );
+                        if tr_trunc {
+                            turn.translated_report_vi = format!(
+                                "{}\n\n[… Đã rút gọn báo cáo lượt cũ để đồng bộ nhanh …]",
+                                tr
+                            );
+                        }
+                    }
+                    if !turn.prompt_text.is_empty() {
+                        let (pr, p_trunc) = truncate_utf8_preview(
+                            &turn.prompt_text,
+                            INLINE_OLDER_PROMPT_PREVIEW_MAX_BYTES,
+                        );
+                        if p_trunc {
+                            turn.prompt_text = pr;
+                            turn.prompt_truncated = true;
+                        }
+                    }
+                }
+            }
+        }
         let forward_replan = snap
             .streamlined
             .forward_replans
@@ -5287,6 +5344,7 @@ fn project_message_dto(
     active_ws: &str,
     snap: &RuntimeSnapshot,
     plan_cache: &Mutex<MarkdownRenderCache>,
+    is_recent_tail: bool,
 ) -> MobileMessageDto {
     let slot_str = if m.slot_id.trim().is_empty() {
         fallback_slot.id_str()
@@ -5300,7 +5358,7 @@ fn project_message_dto(
     };
     let tr_key = format!("msg:{}:{}", slot_str, uid_part);
 
-    let (clean_body, plan_opt) = if slot_str == "codex" && m.sender_kind == "agent" && !m.streaming {
+    let (mut clean_body, plan_opt) = if slot_str == "codex" && m.sender_kind == "agent" && !m.streaming {
         if let Ok(mut cache) = plan_cache.lock() {
             cache.get_or_extract_plan(m.id, &m.body, active_ws)
         } else {
@@ -5312,7 +5370,7 @@ fn project_message_dto(
 
     let src_hash = translation_source_hash(&clean_body);
     let is_translating = snap.translating_keys.contains(&tr_key);
-    let translated_vi = snap
+    let mut translated_vi = snap
         .translations
         .get(&tr_key)
         .filter(|r| r.source_hash == src_hash && !r.translated_vi.trim().is_empty())
@@ -5332,6 +5390,7 @@ fn project_message_dto(
             .cloned()
             .unwrap_or_default();
         let is_approving = snap.approving_plan_uids.contains(&p.plan_uid);
+        let keep_raw_plan = linked_tid.is_empty();
         MobilePlanCardDto {
             plan_uid: p.plan_uid,
             title: p.title,
@@ -5346,7 +5405,11 @@ fn project_message_dto(
             validation_warning: p.validation_warning,
             linked_task_id: linked_tid,
             is_approving,
-            raw_plan_markdown: m.body.clone(),
+            raw_plan_markdown: if keep_raw_plan {
+                m.body.clone()
+            } else {
+                String::new()
+            },
         }
     });
 
@@ -5361,6 +5424,33 @@ fn project_message_dto(
         m.streaming,
         vi,
     );
+
+    let has_unlinked_plan = plan_card
+        .as_ref()
+        .is_some_and(|p| p.linked_task_id.is_empty());
+    if !has_unlinked_plan && !m.streaming {
+        let cap = if is_recent_tail {
+            INLINE_RECENT_CHAT_MSG_MAX_BYTES
+        } else {
+            INLINE_OLDER_CHAT_MSG_MAX_BYTES
+        };
+        let (bounded_body, body_trunc) = truncate_utf8_preview(&clean_body, cap);
+        if body_trunc {
+            clean_body = format!(
+                "{}\n\n[… Đã rút gọn nội dung dài để đồng bộ mượt …]",
+                bounded_body
+            );
+        }
+        if !translated_vi.is_empty() {
+            let (bounded_tr, tr_trunc) = truncate_utf8_preview(&translated_vi, cap);
+            if tr_trunc {
+                translated_vi = format!(
+                    "{}\n\n[… Đã rút gọn nội dung dài để đồng bộ mượt …]",
+                    bounded_tr
+                );
+            }
+        }
+    }
 
     MobileMessageDto {
         id: m.id,
@@ -5463,11 +5553,17 @@ fn project_slot_dto(
             }
         });
 
-    // Cap per-slot serialized messages to latest 80 so payloads stay compact on cellular 5G
-    let start_idx = view.messages.len().saturating_sub(80);
-    let messages: Vec<MobileMessageDto> = view.messages[start_idx..]
+    // Cap per-slot serialized messages so real-time sync payloads stay compact on cellular 5G / Cloudflare Tunnel
+    let start_idx = view.messages.len().saturating_sub(MAX_MOBILE_SLOT_MESSAGES);
+    let msg_slice = &view.messages[start_idx..];
+    let slice_len = msg_slice.len();
+    let messages: Vec<MobileMessageDto> = msg_slice
         .iter()
-        .map(|m| project_message_dto(m, sid, active_ws, snap, plan_cache))
+        .enumerate()
+        .map(|(i, m)| {
+            let is_recent_tail = i + 2 >= slice_len;
+            project_message_dto(m, sid, active_ws, snap, plan_cache, is_recent_tail)
+        })
         .collect();
 
     let vi = !snap.app_settings.language.trim().eq_ignore_ascii_case("en");
@@ -5504,7 +5600,7 @@ fn project_slot_dto(
         pending_approval_count,
         needs_unknown_ack: view.operation_state == SlotOperationState::Unknown,
         needs_ownership_reconcile,
-        history_has_more: view.history_has_more,
+        history_has_more: view.history_has_more || start_idx > 0,
         history_loading: view.history_loading,
         is_orchestrator: view.is_orchestrator || sid.is_orchestrator_slot(),
         is_read_only: sid.is_read_only_channel(),
@@ -5714,10 +5810,16 @@ pub fn project_mobile_sync_state(
         }
     }
     raw_group.sort_by_key(|(_, m)| (m.created_at_ms, m.id));
-    let grp_start = raw_group.len().saturating_sub(120);
-    let group_messages: Vec<MobileMessageDto> = raw_group[grp_start..]
+    let grp_start = raw_group.len().saturating_sub(MAX_MOBILE_GROUP_MESSAGES);
+    let grp_slice = &raw_group[grp_start..];
+    let grp_len = grp_slice.len();
+    let group_messages: Vec<MobileMessageDto> = grp_slice
         .iter()
-        .map(|(sid, m)| project_message_dto(m, *sid, &selected_proj.workspace_path, snap, plan_cache))
+        .enumerate()
+        .map(|(i, (sid, m))| {
+            let is_recent_tail = i + 2 >= grp_len;
+            project_message_dto(m, *sid, &selected_proj.workspace_path, snap, plan_cache, is_recent_tail)
+        })
         .collect();
 
     let slots: Vec<MobileSlotDto> = SlotId::ALL
@@ -5948,7 +6050,9 @@ pub fn project_mobile_sync_state(
         let needs_reassessment = task.reassessment_required && !task.reassessment_completed;
         let gates_eval = snap.orchestration.last_handover_eval.as_ref();
 
-        for op in &task_ops {
+        let total_task_ops = task_ops.len();
+        for (op_idx, op) in task_ops.iter().enumerate() {
+            let is_recent_op = op_idx + 4 >= total_task_ops;
             let deps_done = op.depends_on_ops.iter().all(|dep| {
                 task_ops
                     .iter()
@@ -5973,20 +6077,20 @@ pub fn project_mobile_sync_state(
             let has_outcome = op.state == OperationState::Completed
                 || !op.evidence_summary.trim().is_empty()
                 || !op.blocker_reason.trim().is_empty();
-            let ev_text = if !op.evidence_summary.trim().is_empty() {
+            let raw_ev_text = if !op.evidence_summary.trim().is_empty() {
                 op.evidence_summary.clone()
             } else if !op.blocker_reason.trim().is_empty() {
                 op.blocker_reason.clone()
             } else {
                 String::new()
             };
-            let ev_key = if !ev_text.is_empty() {
+            let ev_key = if !raw_ev_text.is_empty() {
                 format!("ev:{}", op.operation_id)
             } else {
                 String::new()
             };
-            let ev_hash = translation_source_hash(&ev_text);
-            let translated_ev = if !ev_key.is_empty() {
+            let ev_hash = translation_source_hash(&raw_ev_text);
+            let raw_translated_ev = if !ev_key.is_empty() {
                 snap.translations
                     .get(&ev_key)
                     .filter(|r| r.source_hash == ev_hash && !r.translated_vi.trim().is_empty())
@@ -5995,6 +6099,13 @@ pub fn project_mobile_sync_state(
             } else {
                 String::new()
             };
+            let ev_cap = if is_recent_op {
+                INLINE_STEP_EVIDENCE_MAX_BYTES
+            } else {
+                INLINE_OLDER_STEP_EVIDENCE_MAX_BYTES
+            };
+            let ev_text = truncate_utf8_preview(&raw_ev_text, ev_cap).0;
+            let translated_ev = truncate_utf8_preview(&raw_translated_ev, ev_cap).0;
             let (gates_passed, gates_total, gate_blocker) = match gates_eval
                 .filter(|ge| ge.operation_id == op.operation_id)
             {
@@ -6025,8 +6136,13 @@ pub fn project_mobile_sync_state(
             } else {
                 String::new()
             };
+            let prompt_cap = if is_recent_op {
+                INLINE_PROMPT_PREVIEW_MAX_BYTES
+            } else {
+                INLINE_OLDER_PROMPT_PREVIEW_MAX_BYTES
+            };
             let (prompt_preview, prompt_truncated) =
-                truncate_utf8_preview(&op.dispatched_prompt, INLINE_PROMPT_PREVIEW_MAX_BYTES);
+                truncate_utf8_preview(&op.dispatched_prompt, prompt_cap);
 
             active_task_steps.push(MobileStepDto {
                 operation_id: op.operation_id.clone(),
@@ -7701,16 +7817,20 @@ pub fn project_mobile_sync_state(
                 || crate::governance::normalize_workspace_path(&a.workspace_path)
                     == crate::governance::normalize_workspace_path(&selected_proj.workspace_path)
         })
-        .take(80)
+        .take(MAX_MOBILE_ARTIFACTS_LIST)
         .map(|a| {
             let tr_key = format!("art:{}", a.artifact_id);
             let sum_hash = translation_source_hash(&a.summary_md);
-            let translated_vi = snap
+            let raw_translated_vi = snap
                 .translations
                 .get(&tr_key)
                 .filter(|r| !r.translated_vi.trim().is_empty() && (r.source_hash == sum_hash || !r.source_hash.is_empty()))
                 .map(|r| r.translated_vi.clone())
                 .unwrap_or_default();
+            let summary_md =
+                truncate_utf8_preview(&a.summary_md, INLINE_ARTIFACT_LIST_SUMMARY_MAX_BYTES).0;
+            let translated_vi =
+                truncate_utf8_preview(&raw_translated_vi, INLINE_ARTIFACT_LIST_SUMMARY_MAX_BYTES).0;
             let is_translating = snap.translating_keys.contains(&tr_key);
             let translation_error = snap
                 .translation_errors
@@ -7728,7 +7848,7 @@ pub fn project_mobile_sync_state(
                 producer_slot: a.producer_slot.clone(),
                 validity_status: a.validity_status.clone(),
                 location_ref: a.location_ref.clone(),
-                summary_md: a.summary_md.clone(),
+                summary_md,
                 translation_key: tr_key,
                 translated_vi,
                 is_translating,
@@ -8516,9 +8636,9 @@ mod item2a_disk_sha_tests {
             created_at_ms: base_ms,
         };
 
-        let dto1 = project_message_dto(&msg1, SlotId::Carbon, ".", &snap, &md_cache);
-        let dto2 = project_message_dto(&msg2, SlotId::Carbon, ".", &snap, &md_cache);
-        let dto_hist = project_message_dto(&msg_hist, SlotId::Codex, ".", &snap, &md_cache);
+        let dto1 = project_message_dto(&msg1, SlotId::Carbon, ".", &snap, &md_cache, true);
+        let dto2 = project_message_dto(&msg2, SlotId::Carbon, ".", &snap, &md_cache, true);
+        let dto_hist = project_message_dto(&msg_hist, SlotId::Codex, ".", &snap, &md_cache, true);
 
         assert_eq!(dto1.sent_time_label, "16/12/2026 · 23:59");
         assert_eq!(dto2.sent_time_label, "17/12/2026 · 00:01");
