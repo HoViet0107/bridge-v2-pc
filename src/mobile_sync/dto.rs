@@ -4369,6 +4369,40 @@ fn project_shared_workflow_group_uncached(
             }
         };
 
+        let mut pending_delete_paths: Vec<String> = snap
+            .governance
+            .approvals
+            .iter()
+            .filter(|a| {
+                a.status == crate::governance::ApprovalStatus::Pending
+                    && a.action_kind == "delete_workspace_file"
+                    && a.task_id == task.task_id
+            })
+            .flat_map(|a| {
+                a.conditions
+                    .iter()
+                    .flat_map(|c| c.allowed_path_prefixes.iter().cloned())
+            })
+            .collect();
+        for op in task_ops {
+            if let Some(reqs) = snap.blocked_tool_requests.get(&op.operation_id) {
+                for req in reqs {
+                    if req.action_class == "delete_workspace_file" && !req.hard_da4 {
+                        for p in &req.extracted_paths {
+                            if !pending_delete_paths.contains(p) {
+                                pending_delete_paths.push(p.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pending_delete_paths.sort();
+        pending_delete_paths.dedup();
+        let has_pending_scope_modal = scope_expansion
+            .as_ref()
+            .is_some_and(|s| s.status == "pending" || s.status == "suggested");
+
         let (
             status_kind,
             status_label,
@@ -4427,6 +4461,19 @@ fn project_shared_workflow_group_uncached(
                     needs_reverify,
                 )
             }
+        } else if !counts_as_passed && status_kind != "running" && !pending_delete_paths.is_empty() {
+            (
+                "needs_attention",
+                if vi {
+                    format!("Chờ duyệt xóa {} tệp", pending_delete_paths.len().max(1))
+                } else {
+                    format!("Awaiting delete approval ({})", pending_delete_paths.len().max(1))
+                },
+                "amber",
+                false,
+                true,
+                false,
+            )
         } else {
             (
                 status_kind,
@@ -4439,7 +4486,48 @@ fn project_shared_workflow_group_uncached(
         };
 
         let (issue_headline, issue_detail, impact_summary, action_needed) =
-            if let Some(ref se) = scope_expansion {
+            if !counts_as_passed
+                && status_kind != "running"
+                && !has_pending_scope_modal
+                && !pending_delete_paths.is_empty()
+            {
+                (
+                    if vi {
+                        format!(
+                            "Xin phép xóa {} tệp (tự sao lưu .bridge/trash)",
+                            pending_delete_paths.len().max(1)
+                        )
+                    } else {
+                        format!(
+                            "Approve deleting {} file(s) (backed up to .bridge/trash)",
+                            pending_delete_paths.len().max(1)
+                        )
+                    },
+                    if vi {
+                        format!(
+                            "Tệp xin xóa: {}. Bản gốc sẽ được sao lưu tự động vào .bridge/trash/{}/ trước khi xóa khỏi mã nguồn.",
+                            pending_delete_paths.join(", "),
+                            task.task_id
+                        )
+                    } else {
+                        format!(
+                            "File(s) requested for deletion: {}. Originals will be backed up to .bridge/trash/{}/ before removal.",
+                            pending_delete_paths.join(", "),
+                            task.task_id
+                        )
+                    },
+                    if vi {
+                        "Thư mục, .git, .env và tệp ngoài dự án vẫn bị cấm cứng (DA4).".to_string()
+                    } else {
+                        "Directories, .git, .env, and out-of-workspace files remain hard-blocked (DA4).".to_string()
+                    },
+                    if vi {
+                        "Bấm 'Cho phép & Chạy tiếp' để sao lưu vào .bridge/trash/ và cho phép xóa tệp, hoặc 'Nhờ Codex giải thích' / 'Tạm dừng'.".to_string()
+                    } else {
+                        "Tap 'Allow & Continue' to back up to .bridge/trash/ and authorize deletion, or ask Codex / Pause.".to_string()
+                    },
+                )
+            } else if let Some(ref se) = scope_expansion {
                 if se.status == "pending" || se.status == "suggested" {
                     (
                         se.status_label.clone(),
@@ -4497,9 +4585,10 @@ fn project_shared_workflow_group_uncached(
             };
 
         let activity_count = turns.len();
-        let has_pending_perm = scope_expansion
-            .as_ref()
-            .is_some_and(|s| s.status == "pending" || s.status == "suggested")
+        let has_pending_perm = !pending_delete_paths.is_empty()
+            || scope_expansion
+                .as_ref()
+                .is_some_and(|s| s.status == "pending" || s.status == "suggested")
             || snap.governance.approvals.iter().any(|a| {
                 a.status == crate::governance::ApprovalStatus::Pending
                     && (a.task_id == task.task_id

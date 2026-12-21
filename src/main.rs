@@ -8432,14 +8432,31 @@ fn sync_orchestration_projection(
             }
 
             if let Some(ref cs) = sp.commit_suggestion {
-                let staged_note = if !cs.already_staged_files.is_empty() {
-                    format!(
+                let mut staged_parts: Vec<String> = Vec::new();
+                if !cs.already_staged_files.is_empty() {
+                    staged_parts.push(format!(
                         "{} tệp đã có sẵn trong Git staged (Luna sẽ commit trực tiếp, không git add lại).",
                         cs.already_staged_files.len()
-                    )
-                } else {
-                    String::new()
-                };
+                    ));
+                }
+                if !cs.deleted_files.is_empty() {
+                    staged_parts.push(format!(
+                        "Gồm {} tệp xóa (đã sao lưu tại .bridge/trash/).",
+                        cs.deleted_files.len()
+                    ));
+                }
+                let staged_note = staged_parts.join(" ");
+                let files_display: Vec<String> = cs
+                    .designated_files
+                    .iter()
+                    .map(|f| {
+                        if cs.deleted_files.contains(f) {
+                            format!("{} [xóa tệp]", f)
+                        } else {
+                            f.clone()
+                        }
+                    })
+                    .collect();
                 let ignore_note = if cs.suggested_ignore_rules.is_empty() {
                     String::new()
                 } else {
@@ -8454,7 +8471,7 @@ fn sync_orchestration_projection(
                     task_id: SharedString::from(cs.task_id.as_str()),
                     scope_label: SharedString::from(cs.scope_label.as_str()),
                     commit_message: SharedString::from(cs.commit_message.as_str()),
-                    files_summary: SharedString::from(cs.designated_files.join(", ")),
+                    files_summary: SharedString::from(files_display.join(", ")),
                     files_count: cs.designated_files.len() as i32,
                     staged_note: SharedString::from(staged_note),
                     luna_available: cs.luna_available,

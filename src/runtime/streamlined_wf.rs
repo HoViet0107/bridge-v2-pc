@@ -79,6 +79,8 @@ pub struct CommitSuggestionDto {
     pub commit_message: String,
     pub designated_files: Vec<String>,
     pub already_staged_files: Vec<String>,
+    #[serde(default)]
+    pub deleted_files: Vec<String>,
     pub luna_available: bool,
     pub committed_hash: String,
     #[serde(default)]
@@ -896,12 +898,12 @@ fn path_matches_any_target(rel_path: &str, targets: &[String]) -> bool {
     })
 }
 
-fn filter_snapshot_for_targets(
+fn filter_snapshot_for_targets_with_deletions(
     snap: &WorkspaceGitStatusSnapshot,
     target_paths: &[String],
-) -> (Vec<String>, Vec<String>, usize, Vec<String>) {
+) -> (Vec<String>, Vec<String>, Vec<String>, usize, Vec<String>) {
     if !snap.is_git_repo || target_paths.is_empty() {
-        return (Vec::new(), Vec::new(), 0, Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), 0, Vec::new());
     }
     let mut expanded_targets: Vec<String> = Vec::new();
     for raw in target_paths {
@@ -920,11 +922,12 @@ fn filter_snapshot_for_targets(
         }
     }
     if expanded_targets.is_empty() {
-        return (Vec::new(), Vec::new(), 0, Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), 0, Vec::new());
     }
 
     let mut designated = BTreeSet::new();
     let mut already_staged = BTreeSet::new();
+    let mut deleted = BTreeSet::new();
     for (x, y, rel_path) in &snap.status_entries {
         if !path_matches_any_target(rel_path, &expanded_targets) {
             continue;
@@ -936,14 +939,86 @@ fn filter_snapshot_for_targets(
         if *x != ' ' && *y == ' ' && *x != '?' {
             already_staged.insert(rel_path.clone());
         }
+        if *x == 'D' || *y == 'D' {
+            deleted.insert(rel_path.clone());
+        }
         designated.insert(rel_path.clone());
     }
     (
         designated.into_iter().collect(),
         already_staged.into_iter().collect(),
+        deleted.into_iter().collect(),
         snap.workspace_junk_count,
         snap.workspace_junk_rules.clone(),
     )
+}
+
+fn filter_snapshot_for_targets(
+    snap: &WorkspaceGitStatusSnapshot,
+    target_paths: &[String],
+) -> (Vec<String>, Vec<String>, usize, Vec<String>) {
+    let (d, s, _, j, r) = filter_snapshot_for_targets_with_deletions(snap, target_paths);
+    (d, s, j, r)
+}
+
+/// Non-blocking UI/DTO Git probe that also reports deleted designated files (`x == 'D' || y == 'D'`).
+pub fn probe_designated_git_changes_with_deletions_nonblocking(
+    workspace_path: &str,
+    target_paths: &[String],
+) -> (Vec<String>, Vec<String>, Vec<String>, usize, Vec<String>) {
+    let ws = workspace_path.trim();
+    if ws.is_empty() || target_paths.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new(), 0, Vec::new());
+    }
+    let ws_norm = crate::governance::normalize_workspace_path(ws);
+    let (cached_snap, spawn_gen) = {
+        let Ok(mut g) = workspace_git_cache().lock() else {
+            return (Vec::new(), Vec::new(), Vec::new(), 0, Vec::new());
+        };
+        let desired = *g.desired_epoch.entry(ws_norm.clone()).or_insert(1);
+        let snap_opt = g.snapshots.get(&ws_norm).cloned();
+        let fresh = snap_opt
+            .as_ref()
+            .is_some_and(|s| s.generation >= desired);
+        if fresh {
+            (snap_opt, None)
+        } else {
+            let in_flight = g.in_flight_gen.get(&ws_norm).copied().unwrap_or(0);
+            if in_flight >= desired {
+                (snap_opt, None)
+            } else {
+                g.in_flight_gen.insert(ws_norm.clone(), desired);
+                (snap_opt, Some(desired))
+            }
+        }
+    };
+
+    if let Some(gen) = spawn_gen {
+        #[cfg(not(test))]
+        let run_async = true;
+        #[cfg(test)]
+        let run_async = BG_PROBES_FORCE_ASYNC_IN_TEST.load(Ordering::Relaxed);
+        let ws_bg = ws.to_string();
+        if !run_async {
+            let snap = collect_workspace_git_snapshot_batched(&ws_bg, gen);
+            let res = filter_snapshot_for_targets_with_deletions(&snap, target_paths);
+            let _ = commit_workspace_git_snapshot_if_newer(snap);
+            return res;
+        }
+        std::thread::spawn(move || {
+            let snap = collect_workspace_git_snapshot_batched(&ws_bg, gen);
+            let stored = commit_workspace_git_snapshot_if_newer(snap);
+            if stored {
+                GIT_PROBE_COMPLETED_EPOCH.fetch_add(1, Ordering::Relaxed);
+                schedule_background_probe_notify();
+            }
+        });
+    }
+
+    match cached_snap {
+        Some(snap) => filter_snapshot_for_targets_with_deletions(&snap, target_paths),
+        None => (Vec::new(), Vec::new(), Vec::new(), 0, Vec::new()),
+    }
 }
 
 /// Non-blocking UI/DTO Git probe: NEVER spawns `git.exe` or scans disk on the caller thread!
@@ -1454,6 +1529,7 @@ pub fn build_commit_suggestion_for_completed_step(
             commit_message: String::new(),
             designated_files: Vec::new(),
             already_staged_files: Vec::new(),
+            deleted_files: Vec::new(),
             luna_available,
             committed_hash: committed_sha.clone(),
             commit_error: String::new(),
@@ -1469,8 +1545,8 @@ pub fn build_commit_suggestion_for_completed_step(
     };
     // P0-01: Non-blocking background Git probe keyed by `(workspace_norm, workspace_git_epoch)` —
     // NEVER invalidates on `disk_sha_completed_epoch()` and NEVER spawns `git.exe` on the UI thread!
-    let (designated, already_staged, excluded_junk_count, suggested_ignore_rules) =
-        probe_designated_git_changes_nonblocking(&task.workspace_path, scope_targets);
+    let (designated, already_staged, deleted_files, excluded_junk_count, suggested_ignore_rules) =
+        probe_designated_git_changes_with_deletions_nonblocking(&task.workspace_path, scope_targets);
     let commit_error = snap
         .streamlined
         .commit_errors
@@ -1520,6 +1596,7 @@ pub fn build_commit_suggestion_for_completed_step(
         commit_message,
         designated_files: designated,
         already_staged_files: already_staged,
+        deleted_files,
         luna_available,
         committed_hash: String::new(),
         commit_error,
@@ -1975,6 +2052,41 @@ impl RuntimeManager {
                         && a.task_id == target_tid
                         && a.status == ApprovalStatus::Pending
                 });
+            let pending_delete = g
+                .governance
+                .snapshot()
+                .approvals
+                .into_iter()
+                .rev()
+                .find(|a| {
+                    a.action_kind == "delete_workspace_file"
+                        && a.task_id == target_tid
+                        && a.status == ApprovalStatus::Pending
+                });
+            let mut blocked_delete_paths: Vec<String> = g
+                .orchestration
+                .operations
+                .iter()
+                .filter(|o| o.task_id == target_tid)
+                .flat_map(|o| {
+                    g.snapshot
+                        .blocked_tool_requests
+                        .get(&o.operation_id)
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .filter(|r| r.action_class == "delete_workspace_file" && !r.hard_da4)
+                .flat_map(|r| r.extracted_paths)
+                .collect();
+            if let Some(ref ap) = pending_delete {
+                for p in ap.conditions.iter().flat_map(|c| c.allowed_path_prefixes.iter().cloned()) {
+                    if !blocked_delete_paths.contains(&p) {
+                        blocked_delete_paths.push(p);
+                    }
+                }
+            }
+            blocked_delete_paths.sort();
+            blocked_delete_paths.dedup();
             let pending_write = g
                 .governance
                 .snapshot()
@@ -1994,7 +2106,14 @@ impl RuntimeManager {
                 .find(|p| p.workflow_id == target_tid && (p.status == "pending" || p.status == "needs_info"))
                 .cloned();
 
-            let msg = if let Some(ap) = pending_scope {
+            let msg = if !blocked_delete_paths.is_empty() {
+                format!(
+                    "Giải thích của Codex:\n• Vì sao cần xóa tệp lẻ [{}]: Bước \"{}\" cần gỡ bỏ tệp cũ này để tránh lỗi biên dịch hoặc còn sót mã cũ.\n• Bảo hiểm an toàn: Ngay khi bạn bấm \"Cho phép & Chạy tiếp\", Bridge PC tự động sao lưu bản gốc vào `.bridge/trash/{}/` trước khi cho phép xóa. Thư mục, `.git`, `.env` và tệp ngoài dự án vẫn bị cấm cứng (DA4).\n• Sau khi bước xong, Luna Commit sẽ ghi nhận xóa đúng tệp này trong Git (không cần sửa `.gitignore`).",
+                    blocked_delete_paths.join(", "),
+                    strip_step_prefix_clean(&task.title),
+                    target_tid
+                )
+            } else if let Some(ap) = pending_scope {
                 let add_files: Vec<String> = ap
                     .conditions
                     .iter()
@@ -2066,8 +2185,9 @@ impl RuntimeManager {
         task_id: &str,
         spawn_live_turn: bool,
     ) -> Result<String, String> {
-        let (target_tid, ws_path, scope_ap_ids, write_ap_ids, v31_req_ids) = {
-            let g = self.inner.lock().unwrap();
+        let (target_tid, ws_path, vi, scope_ap_ids, write_ap_ids, v31_req_ids, recorded_blocked, pending_ap_delete_paths, dyn_arc) = {
+            let mut g = self.inner.lock().unwrap();
+            let vi = g.snapshot.app_settings.language.trim() != "en";
             let tid = if task_id.trim().is_empty() {
                 g.orchestration.control.active_task_id.clone()
             } else {
@@ -2097,6 +2217,28 @@ impl RuntimeManager {
                 })
                 .map(|a| a.approval_id.clone())
                 .collect();
+            let pending_del_paths: Vec<String> = gov_aps
+                .iter()
+                .filter(|a| {
+                    a.status == ApprovalStatus::Pending
+                        && a.action_kind == "delete_workspace_file"
+                        && a.task_id == tid
+                })
+                .flat_map(|a| a.conditions.iter().flat_map(|c| c.allowed_path_prefixes.iter().cloned()))
+                .collect();
+            let op_ids: Vec<String> = g
+                .orchestration
+                .operations
+                .iter()
+                .filter(|o| o.task_id == tid)
+                .map(|o| o.operation_id.clone())
+                .collect();
+            let mut blocked_list: Vec<BlockedToolRequestRecord> = Vec::new();
+            for oid in op_ids {
+                if let Some(list) = g.snapshot.blocked_tool_requests.get(&oid) {
+                    blocked_list.extend(list.clone());
+                }
+            }
             let p_ids: Vec<String> = g
                 .snapshot
                 .v31
@@ -2105,8 +2247,126 @@ impl RuntimeManager {
                 .filter(|p| p.workflow_id == tid && (p.status == "pending" || p.status == "needs_info"))
                 .map(|p| p.request_id.clone())
                 .collect();
-            (tid, task.workspace_path, s_ids, w_ids, p_ids)
+            let d_arc = g.dynamic_grants_for_task(&tid);
+            (tid, task.workspace_path, vi, s_ids, w_ids, p_ids, blocked_list, pending_del_paths, d_arc)
         };
+
+        // Validate & pin dynamic grants (including fail-closed `.bridge/trash/` backup for single-file deletions!)
+        let mut approved_delete_paths: Vec<String> = Vec::new();
+        let mut approved_extra_write_paths: Vec<String> = Vec::new();
+        let mut approved_cmd_grants: Vec<ApprovedCommandGrant> = Vec::new();
+
+        for p in &pending_ap_delete_paths {
+            let full = if Path::new(p).is_absolute() {
+                PathBuf::from(p)
+            } else {
+                Path::new(&ws_path).join(p)
+            };
+            if !is_protected_da4_path(p)
+                && !full.is_dir()
+                && crate::governance::paths_within_workspace(&ws_path, std::slice::from_ref(p))
+                && !approved_delete_paths.contains(p)
+            {
+                approved_delete_paths.push(p.clone());
+            }
+        }
+        for req in &recorded_blocked {
+            if req.hard_da4 {
+                continue;
+            }
+            if check_hard_da4_prohibition(
+                &ws_path,
+                &req.extracted_paths,
+                &req.command_line,
+                &req.cwd,
+                vi,
+            )
+            .is_some()
+            {
+                continue;
+            }
+            if req.action_class == "delete_workspace_file" {
+                for p in &req.extracted_paths {
+                    let full = if Path::new(p).is_absolute() {
+                        PathBuf::from(p)
+                    } else {
+                        Path::new(&ws_path).join(p)
+                    };
+                    if !is_protected_da4_path(p)
+                        && !full.is_dir()
+                        && crate::governance::paths_within_workspace(&ws_path, std::slice::from_ref(p))
+                        && !approved_delete_paths.contains(p)
+                    {
+                        approved_delete_paths.push(p.clone());
+                    }
+                }
+                continue;
+            }
+            if req.action_class == "write_auxiliary_workspace_path" {
+                for p in &req.extracted_paths {
+                    if !is_protected_da4_path(p)
+                        && crate::governance::paths_within_workspace(&ws_path, std::slice::from_ref(p))
+                        && !approved_extra_write_paths.contains(p)
+                    {
+                        approved_extra_write_paths.push(p.clone());
+                    }
+                }
+            }
+            if !req.command_line.trim().is_empty() {
+                let norm = normalize_command_fingerprint(&req.command_line);
+                if !norm.is_empty()
+                    && !approved_cmd_grants.iter().any(|x| x.normalized_command == norm)
+                {
+                    let hashes = compute_referenced_workspace_file_sha256(
+                        &ws_path,
+                        &req.extracted_paths,
+                        &req.command_line,
+                    );
+                    approved_cmd_grants.push(ApprovedCommandGrant {
+                        normalized_command: norm,
+                        referenced_file_sha256: hashes,
+                        consume_once: false,
+                        granted_by: "Product Authority DA3".into(),
+                    });
+                }
+            }
+        }
+
+        // Fail-closed safety backup into `.bridge/trash/<task_id>/` BEFORE deciding approval or unlocking deletion!
+        if !approved_delete_paths.is_empty() {
+            crate::adapters::agy::backup_workspace_files_to_bridge_trash(
+                &ws_path,
+                &target_tid,
+                &approved_delete_paths,
+            )?;
+        }
+
+        if !approved_delete_paths.is_empty()
+            || !approved_extra_write_paths.is_empty()
+            || !approved_cmd_grants.is_empty()
+        {
+            if let Ok(mut dg) = dyn_arc.lock() {
+                for p in &approved_delete_paths {
+                    if !dg.approved_delete_paths.contains(p) {
+                        dg.approved_delete_paths.push(p.clone());
+                    }
+                }
+                for p in &approved_extra_write_paths {
+                    if !dg.extra_approved_write_paths.contains(p) {
+                        dg.extra_approved_write_paths.push(p.clone());
+                    }
+                }
+                for cg in approved_cmd_grants {
+                    if !dg
+                        .approved_command_patterns
+                        .iter()
+                        .any(|x| x.normalized_command == cg.normalized_command)
+                    {
+                        dg.approved_command_patterns.push(cg);
+                    }
+                }
+            }
+        }
 
         let mut last_scope_ap: Option<String> = None;
         for ap_id in &scope_ap_ids {
@@ -2138,6 +2398,18 @@ impl RuntimeManager {
             let mut g = self.inner.lock().unwrap();
             let now = Utc::now().to_rfc3339();
             g.snapshot.streamlined.codex_explanations.remove(&target_tid);
+            let op_ids_to_clear: Vec<String> = g
+                .orchestration
+                .operations
+                .iter()
+                .filter(|o| o.task_id == target_tid)
+                .map(|o| o.operation_id.clone())
+                .collect();
+            for oid in op_ids_to_clear {
+                g.snapshot.blocked_tool_requests.remove(&oid);
+                g.pending_user_escalation_reasons.remove(&oid);
+                g.in_turn_da3_escalated_ops.remove(&oid);
+            }
             g.orchestration.control.active_task_id = target_tid.clone();
             g.orchestration.control.manual_pause_active = false;
             if g.orchestration.control.execution_mode == ExecutionMode::ManualTaskExecution
@@ -2148,6 +2420,14 @@ impl RuntimeManager {
             g.orchestration.control.control_state = OrchestrationControlState::Idle;
             g.orchestration.control.updated_at = now.clone();
             let t_saved = if let Some(t) = g.orchestration.task_mut(&target_tid) {
+                for p in approved_delete_paths
+                    .iter()
+                    .chain(approved_extra_write_paths.iter())
+                {
+                    if !t.target_paths.iter().any(|e| e == p) {
+                        t.target_paths.push(p.clone());
+                    }
+                }
                 t.reassessment_required = false;
                 t.reassessment_completed = true;
                 if matches!(t.state, TaskState::Blocked | TaskState::Failed) {
@@ -5722,6 +6002,326 @@ mod tests {
             std::fs::read_to_string(dir.join("src/b.ts")).unwrap(),
             "export const b = 2;\n"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_safe_single_file_delete_flowcard_approval_trash_backup_and_luna_commit() {
+        use crate::adapters::agy::{
+            evaluate_agy_permission_request_tiered, AcpTier1PermissionDecision,
+            NativeTurnPermissionPolicy,
+        };
+        use serde_json::json;
+
+        let (dir, rt, pid) = setup_streamlined_test("safe_single_file_delete");
+        git_run_test(&dir, &["init"]);
+        git_run_test(&dir, &["config", "user.email", "bridge-test@local"]);
+        git_run_test(&dir, &["config", "user.name", "Bridge Luna Test"]);
+
+        std::fs::create_dir_all(dir.join("src/legacy_dir")).unwrap();
+        let legacy_file = dir.join("src/legacy_capcut.ts");
+        let original_content = "export const legacyCapcut = true;\n";
+        std::fs::write(&legacy_file, original_content).unwrap();
+        std::fs::write(dir.join("src/legacy_dir/nested.ts"), "export const n = 1;\n").unwrap();
+        std::fs::write(dir.join("src/keep.ts"), "export const keep = 1;\n").unwrap();
+        git_run_test(&dir, &["add", "."]);
+        git_run_test(&dir, &["commit", "-m", "initial commit"]);
+        std::fs::write(dir.join(".env"), "SECRET=123\n").unwrap();
+
+        let ws_str = dir.to_string_lossy().to_string();
+        let dyn_grants = Arc::new(Mutex::new(DynamicTurnGrants::default()));
+        let policy = NativeTurnPermissionPolicy::authorized_scoped_write(
+            &ws_str,
+            vec!["src/keep.ts".to_string()],
+            "Neon delete test",
+            true,
+        )
+        .with_orchestrated_escalation("TASK-DEL1", "OP-DEL1", true, Arc::clone(&dyn_grants));
+        let opts = json!([
+            { "optionId": "allow", "kind": "allow_once", "name": "Allow once" },
+            { "optionId": "reject", "kind": "reject_once", "name": "Reject once" }
+        ]);
+
+        // 1. DA4 hard-blocks recursive delete, directory delete, and `.env` delete!
+        let rec_dec = evaluate_agy_permission_request_tiered(
+            "session/request_permission",
+            &json!({
+                "options": opts,
+                "toolCall": {
+                    "kind": "execute",
+                    "title": "run_command",
+                    "rawInput": { "CommandLine": "Remove-Item -Recurse src/legacy_dir" }
+                }
+            }),
+            &policy,
+        );
+        assert!(matches!(rec_dec, AcpTier1PermissionDecision::Decline { hard_da4: true, .. }));
+
+        let dir_dec = evaluate_agy_permission_request_tiered(
+            "session/request_permission",
+            &json!({
+                "options": opts,
+                "toolCall": {
+                    "kind": "other",
+                    "title": "delete_file",
+                    "rawInput": { "TargetFile": "src/legacy_dir" }
+                }
+            }),
+            &policy,
+        );
+        assert!(matches!(dir_dec, AcpTier1PermissionDecision::Decline { hard_da4: true, .. }));
+
+        let env_dec = evaluate_agy_permission_request_tiered(
+            "session/request_permission",
+            &json!({
+                "options": opts,
+                "toolCall": {
+                    "kind": "execute",
+                    "title": "run_command",
+                    "rawInput": { "CommandLine": "Remove-Item .env" }
+                }
+            }),
+            &policy,
+        );
+        assert!(matches!(env_dec, AcpTier1PermissionDecision::Decline { hard_da4: true, .. }));
+
+        // 2. Unapproved single-file delete (`delete_file` & `Remove-Item`) escalates to User DA3!
+        let tool_esc = evaluate_agy_permission_request_tiered(
+            "session/request_permission",
+            &json!({
+                "options": opts,
+                "toolCall": {
+                    "kind": "other",
+                    "title": "delete_file",
+                    "rawInput": { "TargetFile": "src/legacy_capcut.ts" }
+                }
+            }),
+            &policy,
+        );
+        let cand = match tool_esc {
+            AcpTier1PermissionDecision::EscalateToCodexDa2 { candidate, .. } => candidate,
+            other => panic!("Expected EscalateToCodexDa2 for single-file delete, got {:?}", other),
+        };
+        assert_eq!(cand.action_class, "delete_workspace_file");
+        assert_eq!(cand.extracted_paths, vec!["src/legacy_capcut.ts".to_string()]);
+
+        let cmd_esc = evaluate_agy_permission_request_tiered(
+            "session/request_permission",
+            &json!({
+                "options": opts,
+                "toolCall": {
+                    "kind": "execute",
+                    "title": "run_command",
+                    "rawInput": { "CommandLine": "Remove-Item src/legacy_capcut.ts" }
+                }
+            }),
+            &policy,
+        );
+        assert!(matches!(
+            cmd_esc,
+            AcpTier1PermissionDecision::EscalateToCodexDa2 { ref candidate, .. }
+                if candidate.action_class == "delete_workspace_file"
+                    && candidate.extracted_paths == vec!["src/legacy_capcut.ts".to_string()]
+        ));
+
+        // 3. Seed blocked task & pending `delete_workspace_file` approval on Flowcard
+        {
+            let mut g = rt.inner.lock().unwrap();
+            let mut t = make_test_task(
+                &pid,
+                &dir,
+                "TASK-DEL1",
+                1,
+                1,
+                "Gỡ tệp CapCut TTS cũ",
+                TaskState::Blocked,
+                false,
+                vec!["src/keep.ts"],
+                vec![],
+                String::new(),
+            );
+            t.blocker_reason = "Xin phép xóa src/legacy_capcut.ts".into();
+            g.orchestration.tasks.push(t);
+            let now = Utc::now().to_rfc3339();
+            g.orchestration.operations.push(RuntimeOperation {
+                operation_id: "OP-DEL1".into(),
+                task_id: "TASK-DEL1".into(),
+                assignment_id: "ASG-DEL1".into(),
+                kind: OperationKind::ImplementChange,
+                slot_id: SlotId::Neon,
+                role: AgentRole::SeniorExecutor,
+                state: OperationState::Blocked,
+                waiting_reason: Some(WaitingReason::WaitingApproval),
+                depends_on_ops: vec![],
+                sequence_order: 1,
+                transport_retries_used: 0,
+                transport_retry_limit: 2,
+                quota_reset_at: String::new(),
+                blocker_reason: "Xin phép xóa src/legacy_capcut.ts".into(),
+                evidence_summary: String::new(),
+                pre_snapshot_json: String::new(),
+                post_snapshot_json: String::new(),
+                stop_confirmed: true,
+                complexity_level: "CX-1".into(),
+                target_model: String::new(),
+                target_effort: String::new(),
+                routing_rationale: String::new(),
+                assembly_mode: "full".into(),
+                dispatched_prompt: String::new(),
+                candidate_fingerprint_json: String::new(),
+                step_objective: "Gỡ tệp CapCut TTS cũ".into(),
+                created_at: now.clone(),
+                updated_at: now,
+            });
+            g.orchestration.control.active_task_id = "TASK-DEL1".into();
+            g.record_blocked_tool_request(
+                "OP-DEL1",
+                BlockedToolRequestRecord {
+                    request_id: cand.request_id.clone(),
+                    tool_label: "delete_file".into(),
+                    action_class: "delete_workspace_file".into(),
+                    command_line: String::new(),
+                    cwd: String::new(),
+                    extracted_paths: vec!["src/legacy_capcut.ts".into()],
+                    reason: "Xin phép xóa tệp lẻ src/legacy_capcut.ts".into(),
+                    hard_da4: false,
+                },
+            );
+            let gen = g.snapshot.slot(SlotId::Neon).session_generation;
+            g.snapshot.slot_mut(SlotId::Neon).connection_state = SlotConnectionState::Connected;
+            g.governance.create_approval_request(
+                "delete_workspace_file",
+                SlotId::Neon,
+                &pid,
+                &ws_str,
+                "TASK-DEL1",
+                gen,
+                ApprovalScope::Task,
+                "Xin phép xóa tệp lẻ src/legacy_capcut.ts",
+                vec![ApprovalCondition {
+                    condition_id: "cond-del-1".into(),
+                    description: String::new(),
+                    allowed_path_prefixes: vec!["src/legacy_capcut.ts".into()],
+                    requires_independent_verification: true,
+                    satisfied: false,
+                }],
+            );
+            g.sync_governance_snapshot();
+            g.sync_orchestration_snapshot();
+        }
+
+        // Verify Flowcard DTO shows permission case & `.bridge/trash/` copy before approval
+        let dto_pre = project_dto(&rt);
+        let step_pre = &dto_pre.workflows.original_steps[0];
+        assert_eq!(step_pre.blocker_case, "permission");
+        assert!(step_pre.issue_headline.contains("xóa"));
+        assert!(step_pre.issue_detail.contains(".bridge/trash/TASK-DEL1/"));
+        assert!(legacy_file.exists(), "file must remain untouched before user approves");
+
+        // Verify Codex explanation mentions `.bridge/trash/` and exact file path
+        let explain = rt.streamlined_explain_permission("TASK-DEL1").unwrap();
+        assert!(explain.contains("src/legacy_capcut.ts"));
+        assert!(explain.contains(".bridge/trash/TASK-DEL1/"));
+
+        // 4. User clicks `Cho phép & Chạy tiếp` -> backs up to `.bridge/trash/` and registers grant + target_paths
+        let _ = rt
+            .streamlined_approve_and_continue("TASK-DEL1", false)
+            .expect("safe single-file delete approval must succeed");
+        let backup_file = dir.join(".bridge/trash/TASK-DEL1/src/legacy_capcut.ts");
+        assert!(backup_file.is_file(), "backup must exist in .bridge/trash/");
+        assert_eq!(
+            std::fs::read_to_string(&backup_file).unwrap(),
+            original_content
+        );
+        let exclude_text = std::fs::read_to_string(dir.join(".git/info/exclude")).unwrap_or_default();
+        assert!(exclude_text.contains(".bridge/"));
+
+        // Subsequent ACP delete tool & single-file Remove-Item now return `AllowOnce`!
+        let runtime_grants = rt
+            .inner
+            .lock()
+            .unwrap()
+            .dynamic_grants_for_task("TASK-DEL1");
+        let unlocked_policy = policy.with_orchestrated_escalation(
+            "TASK-DEL1",
+            "OP-DEL1",
+            true,
+            runtime_grants,
+        );
+        assert!(matches!(
+            evaluate_agy_permission_request_tiered(
+                "session/request_permission",
+                &json!({
+                    "options": opts,
+                    "toolCall": {
+                        "kind": "other",
+                        "title": "delete_file",
+                        "rawInput": { "TargetFile": "src/legacy_capcut.ts" }
+                    }
+                }),
+                &unlocked_policy,
+            ),
+            AcpTier1PermissionDecision::AllowOnce { .. }
+        ));
+        assert!(matches!(
+            evaluate_agy_permission_request_tiered(
+                "session/request_permission",
+                &json!({
+                    "options": opts,
+                    "toolCall": {
+                        "kind": "execute",
+                        "title": "run_command",
+                        "rawInput": { "CommandLine": "Remove-Item src/legacy_capcut.ts" }
+                    }
+                }),
+                &unlocked_policy,
+            ),
+            AcpTier1PermissionDecision::AllowOnce { .. }
+        ));
+
+        // 5. Simulate deletion on disk, complete step, verify `deleted_files` & Luna Commit
+        std::fs::remove_file(&legacy_file).unwrap();
+        let manifest = compute_target_files_digest_manifest(
+            &ws_str,
+            &["src/keep.ts".to_string(), "src/legacy_capcut.ts".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            manifest.get("src/legacy_capcut.ts").map(String::as_str),
+            Some("__ABSENT__")
+        );
+        {
+            let mut g = rt.inner.lock().unwrap();
+            if let Some(op) = g.orchestration.operations.iter_mut().find(|o| o.operation_id == "OP-DEL1") {
+                op.state = OperationState::Completed;
+                op.waiting_reason = None;
+            }
+            let t = g.orchestration.task_mut("TASK-DEL1").unwrap();
+            t.state = TaskState::Completed;
+            t.technical_accepted = true;
+            t.user_accepted = true;
+            t.verified_digest_json = serde_json::to_string(&manifest).unwrap();
+            g.sync_orchestration_snapshot();
+        }
+        refresh_workspace_git_snapshot_now(&ws_str);
+
+        let dto_done = project_dto(&rt);
+        let cs = dto_done.workflows.original_steps[0]
+            .commit_suggestion
+            .as_ref()
+            .expect("commit suggestion must show deleted target file");
+        assert_eq!(cs.designated_files, vec!["src/legacy_capcut.ts".to_string()]);
+        assert_eq!(cs.deleted_files, vec!["src/legacy_capcut.ts".to_string()]);
+        assert!(!cs.designated_files.iter().any(|p| p.contains(".bridge")));
+
+        let sha = rt
+            .streamlined_execute_designated_commit("TASK-DEL1", Some("chore: remove legacy capcut".into()))
+            .expect("Luna Commit must commit the approved single-file deletion cleanly");
+        assert_eq!(sha, git_run_test(&dir, &["rev-parse", "HEAD"]));
+        let name_status = git_run_test(&dir, &["show", "--pretty=", "--name-status", "HEAD"]);
+        assert_eq!(name_status.trim(), "D\tsrc/legacy_capcut.ts");
+        assert!(backup_file.is_file(), "backup must remain intact after commit");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

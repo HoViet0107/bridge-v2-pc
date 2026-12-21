@@ -33,6 +33,7 @@ pub struct ApprovedCommandGrant {
 #[derive(Debug, Clone, Default)]
 pub struct DynamicTurnGrants {
     pub extra_approved_write_paths: Vec<String>,
+    pub approved_delete_paths: Vec<String>,
     pub approved_command_patterns: Vec<ApprovedCommandGrant>,
 }
 
@@ -222,6 +223,9 @@ pub enum AcpClassifiedToolCall {
         tool_label: String,
     },
     FileCreateOrModify {
+        tool_label: String,
+    },
+    FileDelete {
         tool_label: String,
     },
     ExecuteCommand {
@@ -570,7 +574,24 @@ pub fn classify_acp_tool_call(params: &Value) -> AcpClassifiedToolCall {
                 || m.contains_key("cmd")
         });
 
-    // 1. Destructive delete / move / network fetch
+    // 1. Single-file deletion tool calls (gated strictly behind User DA3 confirmation + `.bridge/trash/` backup)
+    if !has_cmd_key
+        && (matches!(kind.as_str(), "delete" | "remove")
+            || matches!(
+                tool_token,
+                "delete" | "delete_file" | "remove_file" | "unlink" | "rm"
+            )
+            || title_low.starts_with("delete ")
+            || title_low.starts_with("deleting ")
+            || title_low.starts_with("remove ")
+            || title_low.starts_with("removing "))
+    {
+        return AcpClassifiedToolCall::FileDelete {
+            tool_label: display_label,
+        };
+    }
+
+    // 1b. Destructive move / rename / network fetch
     if matches!(
         kind.as_str(),
         "delete" | "remove" | "move" | "fetch" | "network"
@@ -934,6 +955,326 @@ pub fn extract_acp_tool_target_paths(tool_call: &Value) -> Vec<String> {
         }
     }
     paths
+}
+
+fn normalize_workspace_rel_file(workspace_path: &str, raw_path: &str) -> Result<String, String> {
+    let ws_trim = workspace_path.trim();
+    if ws_trim.is_empty() {
+        return Err("Thư mục dự án trống.".into());
+    }
+    let clean = decode_clean_file_path(raw_path);
+    if clean.is_empty() {
+        return Err("Đường dẫn tệp trống.".into());
+    }
+    if !paths_within_workspace(ws_trim, std::slice::from_ref(&clean)) {
+        return Err(format!("Đường dẫn '{}' nằm ngoài thư mục dự án.", clean));
+    }
+    if is_protected_da4_path(&clean) {
+        return Err(format!(
+            "[DA4] Không được phép xóa tệp bí mật/nội bộ .git: '{}'.",
+            clean
+        ));
+    }
+    let ws_root = Path::new(ws_trim);
+    let full = if Path::new(&clean).is_absolute() {
+        PathBuf::from(&clean)
+    } else {
+        ws_root.join(&clean)
+    };
+    let rel = if let Ok(r) = full.strip_prefix(ws_root) {
+        r.to_string_lossy().replace('\\', "/")
+    } else if let (Ok(c_ws), Ok(c_full)) = (std::fs::canonicalize(ws_root), std::fs::canonicalize(&full)) {
+        c_full
+            .strip_prefix(&c_ws)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| clean.replace('\\', "/"))
+    } else {
+        clean.replace('\\', "/")
+    };
+    let rel_clean = rel
+        .trim()
+        .trim_start_matches("./")
+        .trim_matches('/')
+        .to_string();
+    let rel_low = rel_clean.to_ascii_lowercase();
+    if rel_clean.is_empty()
+        || rel_low == "."
+        || rel_low == ".bridge"
+        || rel_low.starts_with(".bridge/")
+    {
+        return Err(format!(
+            "Đường dẫn '{}' không hợp lệ hoặc nằm trong '.bridge/'.",
+            raw_path
+        ));
+    }
+    if full.is_dir() {
+        return Err(format!(
+            "[DA4] Chỉ cho phép xóa tệp lẻ, không được xóa thư mục '{}'.",
+            rel_clean
+        ));
+    }
+    Ok(rel_clean)
+}
+
+fn ensure_bridge_dir_in_git_info_exclude(ws_root: &Path) {
+    let info_dir = ws_root.join(".git").join("info");
+    if !info_dir.is_dir() {
+        return;
+    }
+    let exclude_path = info_dir.join("exclude");
+    let current = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+    let already_excluded = current.lines().any(|line| {
+        let t = line.trim();
+        matches!(t, ".bridge/" | ".bridge" | "/.bridge/" | "/.bridge")
+    });
+    if already_excluded {
+        return;
+    }
+    let mut updated = current;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str("\n# Bridge V2 local trash/backup storage\n.bridge/\n");
+    let _ = std::fs::write(&exclude_path, updated);
+}
+
+/// Copies existing workspace file(s) byte-for-byte into `<workspace>/.bridge/trash/<safe_task_id>/<rel>`
+/// before deletion is authorized. Fail-closed: returns `Err(...)` if any existing file cannot be backed up.
+pub fn backup_workspace_files_to_bridge_trash(
+    workspace_path: &str,
+    task_id: &str,
+    target_paths: &[String],
+) -> Result<Vec<String>, String> {
+    let ws_trim = workspace_path.trim();
+    if ws_trim.is_empty() {
+        return Err("Thư mục dự án trống — không thể sao lưu trước khi xóa.".into());
+    }
+    let ws_root = Path::new(ws_trim);
+    if !ws_root.exists() || !ws_root.is_dir() {
+        return Err(format!("Không tìm thấy thư mục dự án '{}'.", ws_trim));
+    }
+    if target_paths.is_empty() {
+        return Err("Danh sách tệp cần xóa/sao lưu đang trống.".into());
+    }
+
+    ensure_bridge_dir_in_git_info_exclude(ws_root);
+
+    let safe_tid: String = if task_id.trim().is_empty() {
+        "manual".to_string()
+    } else {
+        task_id
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+
+    let mut backed_up: Vec<String> = Vec::new();
+    for raw in target_paths {
+        let rel = normalize_workspace_rel_file(ws_trim, raw)?;
+        let full = ws_root.join(&rel);
+        if !full.exists() {
+            continue;
+        }
+        if full.is_dir() {
+            return Err(format!(
+                "[DA4] Chỉ cho phép xóa tệp lẻ, không được xóa thư mục '{}'.",
+                rel
+            ));
+        }
+        if !full.is_file() {
+            continue;
+        }
+        let dest = ws_root
+            .join(".bridge")
+            .join("trash")
+            .join(&safe_tid)
+            .join(&rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Không thể tạo thư mục sao lưu '{}': {}",
+                    parent.display(),
+                    e
+                )
+            })?;
+        }
+        if dest.is_file() {
+            let live_bytes = std::fs::read(&full)
+                .map_err(|e| format!("Không thể đọc tệp gốc '{}' để sao lưu: {}", rel, e))?;
+            let existing_bytes = std::fs::read(&dest).unwrap_or_default();
+            if live_bytes != existing_bytes {
+                let fname = dest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("backup");
+                let bak_dest = dest.with_file_name(format!(
+                    "{}.bak_{}",
+                    fname,
+                    chrono::Utc::now().timestamp_millis()
+                ));
+                std::fs::copy(&full, &bak_dest).map_err(|e| {
+                    format!(
+                        "Không thể sao lưu phiên bản cập nhật '{}' vào .bridge/trash: {}",
+                        rel, e
+                    )
+                })?;
+            }
+        } else {
+            std::fs::copy(&full, &dest).map_err(|e| {
+                format!(
+                    "Không thể sao lưu '{}' vào .bridge/trash trước khi xóa: {}",
+                    rel, e
+                )
+            })?;
+        }
+        backed_up.push(rel);
+    }
+    Ok(backed_up)
+}
+
+/// Inspects a shell command for single-file deletion verbs (`Remove-Item`, `ri`, `rm`, `del`, `erase`, `unlink`).
+/// - Returns `Ok(None)` when no deletion verb is present.
+/// - Returns `Ok(Some(rel_paths))` ONLY when every segment deletes explicit non-wildcard, non-directory,
+///   non-protected workspace file(s).
+/// - Returns `Err(reason)` for recursive/directory/wildcard/chained deletion commands (`DA4` hard block).
+pub fn extract_single_file_delete_command_targets(
+    workspace_path: &str,
+    command_line: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let cmd_trim = command_line.trim();
+    if cmd_trim.is_empty() {
+        return Ok(None);
+    }
+    let delete_verbs = [
+        "remove-item",
+        "ri",
+        "rm",
+        "del",
+        "erase",
+        "unlink",
+        "rmdir",
+        "rd",
+    ];
+    let segments: Vec<&str> = cmd_trim
+        .split(|c| matches!(c, ';' | '\n' | '\r'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return Ok(None);
+    }
+
+    let mut delete_seg_count = 0usize;
+    let mut non_delete_seg_count = 0usize;
+    let mut targets: Vec<String> = Vec::new();
+
+    for seg in &segments {
+        let toks = tokenize_simple_command(seg);
+        if toks.is_empty() {
+            continue;
+        }
+        let prog = Path::new(&toks[0])
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(toks[0].as_str())
+            .to_ascii_lowercase();
+        if !delete_verbs.contains(&prog.as_str()) {
+            non_delete_seg_count += 1;
+            continue;
+        }
+        delete_seg_count += 1;
+        if seg.contains('|') || seg.contains('>') || seg.contains('<') || seg.contains('&') {
+            return Err(
+                "[DA4] Lệnh xóa ghép toán tử shell (pipe/redirect/&&) bị chặn an toàn — chỉ cho phép lệnh xóa tệp lẻ rõ ràng."
+                    .into(),
+            );
+        }
+        if matches!(prog.as_str(), "rmdir" | "rd") {
+            return Err(
+                "[DA4] Lệnh xóa thư mục (rmdir/rd) bị cấm cứng — chỉ cho phép xóa tệp lẻ cụ thể."
+                    .into(),
+            );
+        }
+
+        let mut i = 1usize;
+        let mut after_double_dash = false;
+        while i < toks.len() {
+            let tok = toks[i].trim();
+            let low = tok.to_ascii_lowercase();
+            if !after_double_dash && tok == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
+            if !after_double_dash && (tok.starts_with('-') || (matches!(prog.as_str(), "del" | "erase") && tok.starts_with('/'))) {
+                if matches!(low.as_str(), "-path" | "-literalpath") {
+                    i += 1;
+                    if i >= toks.len() {
+                        return Err("[DA4] Lệnh xóa thiếu đường dẫn sau tham số -Path/-LiteralPath.".into());
+                    }
+                    let val = toks[i].trim();
+                    for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if item.contains('*') || item.contains('?') {
+                            return Err(format!(
+                                "[DA4] Cấm xóa theo ký tự đại diện (wildcard): '{}'.",
+                                item
+                            ));
+                        }
+                        let rel = normalize_workspace_rel_file(workspace_path, item)?;
+                        if !targets.contains(&rel) {
+                            targets.push(rel);
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                if low == "-erroraction" || low == "-ea" {
+                    i += 2;
+                    continue;
+                }
+                if matches!(low.as_str(), "-force" | "-f") {
+                    i += 1;
+                    continue;
+                }
+                return Err(format!(
+                    "[DA4] Cờ/tùy chọn xóa '{}' không được phép (cấm xóa đệ quy, xóa thư mục hoặc lọc hàng loạt).",
+                    tok
+                ));
+            }
+            if tok.contains('*') || tok.contains('?') {
+                return Err(format!(
+                    "[DA4] Cấm xóa theo ký tự đại diện (wildcard): '{}'.",
+                    tok
+                ));
+            }
+            let rel = normalize_workspace_rel_file(workspace_path, tok)?;
+            if !targets.contains(&rel) {
+                targets.push(rel);
+            }
+            i += 1;
+        }
+    }
+
+    if delete_seg_count == 0 {
+        return Ok(None);
+    }
+    if non_delete_seg_count > 0 {
+        return Err(
+            "[DA4] Lệnh ghép trộn lệnh xóa với lệnh khác bị chặn an toàn — hãy tách riêng lệnh xóa tệp lẻ."
+                .into(),
+        );
+    }
+    if targets.is_empty() {
+        return Err("[DA4] Lệnh xóa không chỉ rõ đường dẫn tệp cụ thể.".into());
+    }
+    Ok(Some(targets))
 }
 
 /// Checks if a path touches a `DA4` protected secret, credential, token, or `.git/` internal file (`Stage 3.6 §2.1.3`).
@@ -1659,6 +2000,7 @@ pub fn evaluate_agy_permission_request_tiered(
         } => (command_line.as_str(), cwd.as_str(), tool_label.as_str()),
         AcpClassifiedToolCall::WorkspaceReadSearch { tool_label }
         | AcpClassifiedToolCall::FileCreateOrModify { tool_label }
+        | AcpClassifiedToolCall::FileDelete { tool_label }
         | AcpClassifiedToolCall::DestructiveOrNetwork { tool_label }
         | AcpClassifiedToolCall::UnknownOther { tool_label } => ("", "", tool_label.as_str()),
     };
@@ -1885,6 +2227,197 @@ pub fn evaluate_agy_permission_request_tiered(
             }
         }
 
+        AcpClassifiedToolCall::FileDelete { tool_label } => {
+            if !policy.allow_scoped_write {
+                let reason = if vi {
+                    format!(
+                        "Đã chặn xóa tệp '{}' ({:?}) vì lượt hiện tại là chế độ chỉ-đọc ({}).",
+                        tool_label, extracted_paths, policy.context_label
+                    )
+                } else {
+                    format!(
+                        "Blocked file delete '{}' ({:?}) during read-only turn ({}).",
+                        tool_label, extracted_paths, policy.context_label
+                    )
+                };
+                return AcpTier1PermissionDecision::Decline {
+                    reject_option_id: reject_opt,
+                    summary: reason.clone(),
+                    hard_da4: false,
+                    blocked_record: BlockedToolRequestRecord {
+                        request_id: String::new(),
+                        tool_label,
+                        action_class: "write_in_readonly_turn".into(),
+                        command_line: String::new(),
+                        cwd: String::new(),
+                        extracted_paths,
+                        reason,
+                        hard_da4: false,
+                    },
+                };
+            }
+            if extracted_paths.is_empty() {
+                let reason = if vi {
+                    format!(
+                        "Đã chặn xóa tệp '{}' vì yêu cầu không chỉ rõ đường dẫn tệp đích.",
+                        tool_label
+                    )
+                } else {
+                    format!(
+                        "Blocked file delete '{}': missing concrete target file path(s).",
+                        tool_label
+                    )
+                };
+                return AcpTier1PermissionDecision::Decline {
+                    reject_option_id: reject_opt,
+                    summary: reason.clone(),
+                    hard_da4: false,
+                    blocked_record: BlockedToolRequestRecord {
+                        request_id: String::new(),
+                        tool_label,
+                        action_class: "delete_missing_path".into(),
+                        command_line: String::new(),
+                        cwd: String::new(),
+                        extracted_paths,
+                        reason,
+                        hard_da4: false,
+                    },
+                };
+            }
+
+            let mut rel_paths: Vec<String> = Vec::new();
+            for p in &extracted_paths {
+                match normalize_workspace_rel_file(&policy.workspace_path, p) {
+                    Ok(rel) => {
+                        if !rel_paths.contains(&rel) {
+                            rel_paths.push(rel);
+                        }
+                    }
+                    Err(err) => {
+                        return AcpTier1PermissionDecision::Decline {
+                            reject_option_id: reject_opt,
+                            summary: err.clone(),
+                            hard_da4: true,
+                            blocked_record: BlockedToolRequestRecord {
+                                request_id: String::new(),
+                                tool_label,
+                                action_class: "da4_prohibited".into(),
+                                command_line: String::new(),
+                                cwd: String::new(),
+                                extracted_paths,
+                                reason: err,
+                                hard_da4: true,
+                            },
+                        };
+                    }
+                }
+            }
+
+            let approved_del = policy
+                .dynamic_grants
+                .lock()
+                .map(|g| g.approved_delete_paths.clone())
+                .unwrap_or_default();
+            let norm_ws = normalize_workspace_path_canonical(&policy.workspace_path);
+            if !approved_del.is_empty()
+                && paths_match_prefixes(&policy.workspace_path, &norm_ws, &rel_paths, &approved_del)
+            {
+                if let Err(bk_err) = backup_workspace_files_to_bridge_trash(
+                    &policy.workspace_path,
+                    &policy.task_id,
+                    &rel_paths,
+                ) {
+                    return AcpTier1PermissionDecision::Decline {
+                        reject_option_id: reject_opt,
+                        summary: bk_err.clone(),
+                        hard_da4: false,
+                        blocked_record: BlockedToolRequestRecord {
+                            request_id: String::new(),
+                            tool_label,
+                            action_class: "delete_backup_failed".into(),
+                            command_line: String::new(),
+                            cwd: String::new(),
+                            extracted_paths: rel_paths,
+                            reason: bk_err,
+                            hard_da4: false,
+                        },
+                    };
+                }
+                let summary = if vi {
+                    format!(
+                        "Đã sao lưu vào .bridge/trash và cấp quyền xóa tệp đơn lẻ (allow_once): {}",
+                        rel_paths.join(", ")
+                    )
+                } else {
+                    format!(
+                        "Backed up to .bridge/trash and authorized single-file delete (allow_once): {}",
+                        rel_paths.join(", ")
+                    )
+                };
+                return AcpTier1PermissionDecision::AllowOnce {
+                    option_id: allow_once_id,
+                    summary,
+                };
+            }
+
+            if policy.allow_codex_da2_escalation {
+                let ref_hashes = compute_referenced_workspace_file_sha256(
+                    &policy.workspace_path,
+                    &rel_paths,
+                    "",
+                );
+                let fp = build_permission_candidate_fingerprint(
+                    "delete_workspace_file",
+                    "",
+                    &rel_paths,
+                    &ref_hashes,
+                );
+                let req_id = format!("perm-{}", &Uuid::new_v4().simple().to_string()[..8]);
+                return AcpTier1PermissionDecision::EscalateToCodexDa2 {
+                    allow_option_id: allow_once_id,
+                    reject_option_id: reject_opt,
+                    candidate: LivePermissionEscalationCandidate {
+                        request_id: req_id,
+                        method: method.to_string(),
+                        tool_label,
+                        action_class: "delete_workspace_file".into(),
+                        command_line: String::new(),
+                        cwd: String::new(),
+                        extracted_paths: rel_paths,
+                        referenced_file_sha256: ref_hashes,
+                        fingerprint: fp,
+                    },
+                };
+            }
+
+            let reason = if vi {
+                format!(
+                    "Cần bạn (DA3) duyệt xóa tệp lẻ {} (sẽ tự sao lưu vào .bridge/trash trước khi xóa).",
+                    rel_paths.join(", ")
+                )
+            } else {
+                format!(
+                    "Requires User (DA3) approval to delete single file(s) {} (backed up to .bridge/trash).",
+                    rel_paths.join(", ")
+                )
+            };
+            AcpTier1PermissionDecision::Decline {
+                reject_option_id: reject_opt,
+                summary: reason.clone(),
+                hard_da4: false,
+                blocked_record: BlockedToolRequestRecord {
+                    request_id: String::new(),
+                    tool_label,
+                    action_class: "delete_workspace_file".into(),
+                    command_line: String::new(),
+                    cwd: String::new(),
+                    extracted_paths: rel_paths,
+                    reason,
+                    hard_da4: false,
+                },
+            }
+        }
+
         AcpClassifiedToolCall::ExecuteCommand {
             tool_label,
             command_line,
@@ -1909,6 +2442,161 @@ pub fn evaluate_agy_permission_request_tiered(
                     option_id: allow_once_id,
                     summary,
                 };
+            }
+
+            // 1b. Safe single-file shell deletion (`Remove-Item`, `rm`, `del`) gated by User DA3 + `.bridge/trash/`
+            match extract_single_file_delete_command_targets(&policy.workspace_path, &command_line) {
+                Err(del_err) => {
+                    return AcpTier1PermissionDecision::Decline {
+                        reject_option_id: reject_opt,
+                        summary: del_err.clone(),
+                        hard_da4: true,
+                        blocked_record: BlockedToolRequestRecord {
+                            request_id: String::new(),
+                            tool_label,
+                            action_class: "da4_prohibited".into(),
+                            command_line,
+                            cwd,
+                            extracted_paths,
+                            reason: del_err,
+                            hard_da4: true,
+                        },
+                    };
+                }
+                Ok(Some(del_paths)) => {
+                    if !policy.allow_scoped_write {
+                        let reason = if vi {
+                            format!(
+                                "Đã chặn lệnh xóa tệp `{}` vì lượt hiện tại là chế độ chỉ-đọc ({}).",
+                                command_line.trim(),
+                                policy.context_label
+                            )
+                        } else {
+                            format!(
+                                "Blocked delete command `{}` during read-only turn ({}).",
+                                command_line.trim(),
+                                policy.context_label
+                            )
+                        };
+                        return AcpTier1PermissionDecision::Decline {
+                            reject_option_id: reject_opt,
+                            summary: reason.clone(),
+                            hard_da4: false,
+                            blocked_record: BlockedToolRequestRecord {
+                                request_id: String::new(),
+                                tool_label,
+                                action_class: "write_in_readonly_turn".into(),
+                                command_line,
+                                cwd,
+                                extracted_paths: del_paths,
+                                reason,
+                                hard_da4: false,
+                            },
+                        };
+                    }
+                    let approved_del = policy
+                        .dynamic_grants
+                        .lock()
+                        .map(|g| g.approved_delete_paths.clone())
+                        .unwrap_or_default();
+                    let norm_ws = normalize_workspace_path_canonical(&policy.workspace_path);
+                    if !approved_del.is_empty()
+                        && paths_match_prefixes(&policy.workspace_path, &norm_ws, &del_paths, &approved_del)
+                    {
+                        if let Err(bk_err) = backup_workspace_files_to_bridge_trash(
+                            &policy.workspace_path,
+                            &policy.task_id,
+                            &del_paths,
+                        ) {
+                            return AcpTier1PermissionDecision::Decline {
+                                reject_option_id: reject_opt,
+                                summary: bk_err.clone(),
+                                hard_da4: false,
+                                blocked_record: BlockedToolRequestRecord {
+                                    request_id: String::new(),
+                                    tool_label,
+                                    action_class: "delete_backup_failed".into(),
+                                    command_line,
+                                    cwd,
+                                    extracted_paths: del_paths,
+                                    reason: bk_err,
+                                    hard_da4: false,
+                                },
+                            };
+                        }
+                        let summary = if vi {
+                            format!(
+                                "Đã sao lưu vào .bridge/trash và cấp quyền lệnh xóa tệp lẻ (allow_once): `{}`",
+                                command_line.trim()
+                            )
+                        } else {
+                            format!(
+                                "Backed up to .bridge/trash and authorized single-file delete command (allow_once): `{}`",
+                                command_line.trim()
+                            )
+                        };
+                        return AcpTier1PermissionDecision::AllowOnce {
+                            option_id: allow_once_id,
+                            summary,
+                        };
+                    }
+                    if policy.allow_codex_da2_escalation {
+                        let ref_hashes = compute_referenced_workspace_file_sha256(
+                            &policy.workspace_path,
+                            &del_paths,
+                            &command_line,
+                        );
+                        let fp = build_permission_candidate_fingerprint(
+                            "delete_workspace_file",
+                            &command_line,
+                            &del_paths,
+                            &ref_hashes,
+                        );
+                        let req_id = format!("perm-{}", &Uuid::new_v4().simple().to_string()[..8]);
+                        return AcpTier1PermissionDecision::EscalateToCodexDa2 {
+                            allow_option_id: allow_once_id,
+                            reject_option_id: reject_opt,
+                            candidate: LivePermissionEscalationCandidate {
+                                request_id: req_id,
+                                method: method.to_string(),
+                                tool_label,
+                                action_class: "delete_workspace_file".into(),
+                                command_line,
+                                cwd,
+                                extracted_paths: del_paths,
+                                referenced_file_sha256: ref_hashes,
+                                fingerprint: fp,
+                            },
+                        };
+                    }
+                    let reason = if vi {
+                        format!(
+                            "Cần bạn (DA3) duyệt lệnh xóa tệp lẻ {} (sẽ tự sao lưu vào .bridge/trash trước khi xóa).",
+                            del_paths.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "Requires User (DA3) approval for single-file delete {} (backed up to .bridge/trash).",
+                            del_paths.join(", ")
+                        )
+                    };
+                    return AcpTier1PermissionDecision::Decline {
+                        reject_option_id: reject_opt,
+                        summary: reason.clone(),
+                        hard_da4: false,
+                        blocked_record: BlockedToolRequestRecord {
+                            request_id: String::new(),
+                            tool_label,
+                            action_class: "delete_workspace_file".into(),
+                            command_line,
+                            cwd,
+                            extracted_paths: del_paths,
+                            reason,
+                            hard_da4: false,
+                        },
+                    };
+                }
+                Ok(None) => {}
             }
 
             // 2. Dynamic task/turn command grant reuse (`BSD07` / `PDR05` SHA-256 verified!)

@@ -6547,6 +6547,7 @@ impl RuntimeManager {
         };
 
         let mut verified_extra_paths: Vec<String> = Vec::new();
+        let mut verified_delete_paths: Vec<String> = Vec::new();
         let mut verified_cmd_grants: Vec<ApprovedCommandGrant> = Vec::new();
         for req in &recorded {
             if req.hard_da4 {
@@ -6561,6 +6562,26 @@ impl RuntimeManager {
             )
             .is_some()
             {
+                continue;
+            }
+            if req.action_class == "delete_workspace_file" {
+                for p in &req.extracted_paths {
+                    let full = if Path::new(p).is_absolute() {
+                        PathBuf::from(p)
+                    } else {
+                        Path::new(&task.workspace_path).join(p)
+                    };
+                    if !is_protected_da4_path(p)
+                        && !full.is_dir()
+                        && crate::governance::paths_within_workspace(
+                            &task.workspace_path,
+                            std::slice::from_ref(p),
+                        )
+                        && !verified_delete_paths.contains(p)
+                    {
+                        verified_delete_paths.push(p.clone());
+                    }
+                }
                 continue;
             }
             for p in &req.extracted_paths {
@@ -6596,11 +6617,27 @@ impl RuntimeManager {
             }
         }
 
-        if !verified_extra_paths.is_empty() || !verified_cmd_grants.is_empty() {
+        if !verified_delete_paths.is_empty() {
+            crate::adapters::agy::backup_workspace_files_to_bridge_trash(
+                &task.workspace_path,
+                &task.task_id,
+                &verified_delete_paths,
+            )?;
+        }
+
+        if !verified_extra_paths.is_empty()
+            || !verified_delete_paths.is_empty()
+            || !verified_cmd_grants.is_empty()
+        {
             if let Ok(mut dg) = dyn_arc.lock() {
-                for p in verified_extra_paths {
-                    if !dg.extra_approved_write_paths.contains(&p) {
-                        dg.extra_approved_write_paths.push(p);
+                for p in &verified_extra_paths {
+                    if !dg.extra_approved_write_paths.contains(p) {
+                        dg.extra_approved_write_paths.push(p.clone());
+                    }
+                }
+                for p in &verified_delete_paths {
+                    if !dg.approved_delete_paths.contains(p) {
+                        dg.approved_delete_paths.push(p.clone());
                     }
                 }
                 for cg in verified_cmd_grants {
@@ -6612,6 +6649,35 @@ impl RuntimeManager {
                         dg.approved_command_patterns.push(cg);
                     }
                 }
+            }
+        }
+        if !verified_delete_paths.is_empty() {
+            let updated_task = {
+                let mut g = self.inner.lock().unwrap();
+                let cloned_opt = if let Some(t) = g.orchestration.task_mut(&task.task_id) {
+                    let mut changed = false;
+                    for p in &verified_delete_paths {
+                        if !t.target_paths.iter().any(|e| e == p) {
+                            t.target_paths.push(p.clone());
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        t.updated_at = Utc::now().to_rfc3339();
+                        Some(t.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if cloned_opt.is_some() {
+                    g.sync_orchestration_snapshot();
+                }
+                cloned_opt
+            };
+            if let Some(t) = updated_task {
+                let _ = self.store.upsert_orchestrated_task(&t);
             }
         }
 
@@ -9714,13 +9780,14 @@ impl OrchestrationRuntimeCtx {
             // acquisition have deterministically succeeded!) so an existing native CLI session never
             // self-censors due to stale `"user denied permission"` messages from an earlier turn.
             if attempt_index >= 2 {
-                let (extra_write_paths, approved_cmds) = g
+                let (extra_write_paths, approved_delete_paths, approved_cmds) = g
                     .task_dynamic_grants
                     .get(&task_snapshot.task_id)
                     .and_then(|arc| arc.lock().ok())
                     .map(|dg| {
                         (
                             dg.extra_approved_write_paths.clone(),
+                            dg.approved_delete_paths.clone(),
                             dg.approved_command_patterns
                                 .iter()
                                 .map(|c| c.normalized_command.clone())
@@ -9740,6 +9807,13 @@ impl OrchestrationRuntimeCtx {
                 {
                     prompt_text.push_str("\n\n");
                     prompt_text.push_str(&unlock_block);
+                }
+                if op_snapshot.kind.is_write_capable() && !approved_delete_paths.is_empty() {
+                    prompt_text.push_str(&format!(
+                        "\n- Newly unlocked single-file deletion path(s) (Product Authority DA3 approved; original file(s) already backed up safely to .bridge/trash/{}/): {}. You are authorized to delete ONLY these exact file(s) now (via delete_file or single-file Remove-Item) to complete the step objective.",
+                        task_snapshot.task_id,
+                        approved_delete_paths.join(", ")
+                    ));
                 }
             }
             let prompt_digest = sha256_bytes(prompt_text.as_bytes());
@@ -13889,6 +13963,33 @@ impl OrchestrationRuntimeCtx {
             };
         }
 
+        // 1b. Single-file deletion ALWAYS requires explicit User (DA3) confirmation on the Flowcard
+        //     with automatic `.bridge/trash/<task_id>/` backup — Codex (DA2) never auto-approves deletion!
+        if candidate.action_class == "delete_workspace_file" {
+            let file_list = candidate.extracted_paths.join(", ");
+            let reason = if vi {
+                format!(
+                    "[Chờ Người dùng DA3] {} xin phép xóa tệp lẻ: {}. Bản gốc sẽ được sao lưu tự động vào .bridge/trash/{}/ trước khi xóa.",
+                    acting_slot.display_name(),
+                    file_list,
+                    task.task_id
+                )
+            } else {
+                format!(
+                    "[Awaiting User DA3] {} requested deleting single file(s): {}. Original file(s) will be backed up to .bridge/trash/{}/ before deletion.",
+                    acting_slot.display_name(),
+                    file_list,
+                    task.task_id
+                )
+            };
+            self.record_parked_user_escalation(acting_slot, &task, op_id, candidate, &reason);
+            self.emit();
+            return LiveEscalationResolution::RejectOrEscalateUser {
+                reason,
+                park_for_user: true,
+            };
+        }
+
         // 2. If Codex is disconnected / busy / quota-exhausted, fall back cleanly to Tier 3 `ASK_USER`!
         if !codex_ready {
             let fallback_reason = if vi {
@@ -14396,7 +14497,21 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
             );
             g.pending_user_escalation_reasons
                 .insert(op_id.to_string(), reason.to_string());
+            g.in_turn_da3_escalated_ops.insert(op_id.to_string());
             let gen = g.snapshot.slot(acting_slot).session_generation;
+            let conditions = if !candidate.extracted_paths.is_empty()
+                || !candidate.command_line.is_empty()
+            {
+                vec![ApprovalCondition {
+                    condition_id: format!("cond-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    description: candidate.command_line.clone(),
+                    allowed_path_prefixes: candidate.extracted_paths.clone(),
+                    requires_independent_verification: true,
+                    satisfied: false,
+                }]
+            } else {
+                Vec::new()
+            };
             let rec = g.governance.create_approval_request(
                 &candidate.action_class,
                 acting_slot,
@@ -14406,7 +14521,7 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
                 gen,
                 ApprovalScope::Task,
                 reason,
-                Vec::new(),
+                conditions,
             );
             g.sync_governance_snapshot();
             rec
@@ -15348,6 +15463,71 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
                 .unwrap_or_default();
             (vi, reqs, last_msg)
         };
+
+        // Single-file deletion requests MUST stay parked for User DA3 confirmation on the Flowcard!
+        let pending_delete_paths: Vec<String> = blocked_reqs
+            .iter()
+            .filter(|r| r.action_class == "delete_workspace_file" && !r.hard_da4)
+            .flat_map(|r| r.extracted_paths.iter().cloned())
+            .collect();
+        if !pending_delete_paths.is_empty() {
+            let mut created_rec: Option<ApprovalRecord> = None;
+            {
+                let mut g = self.inner.lock().unwrap();
+                let already_pending = g.snapshot.governance.approvals.iter().any(|a| {
+                    a.action_kind == "delete_workspace_file"
+                        && a.task_id == task.task_id
+                        && a.status == ApprovalStatus::Pending
+                });
+                let msg = if vi {
+                    format!(
+                        "[Chờ Người dùng DA3] Bước {} xin phép xóa tệp lẻ: {}. Bản gốc sẽ tự động sao lưu vào .bridge/trash/{}/ trước khi xóa.",
+                        task.task_id,
+                        pending_delete_paths.join(", "),
+                        task.task_id
+                    )
+                } else {
+                    format!(
+                        "[Awaiting User DA3] Step {} requested deleting single file(s): {}. Backed up to .bridge/trash/{}/ first.",
+                        task.task_id,
+                        pending_delete_paths.join(", "),
+                        task.task_id
+                    )
+                };
+                if !already_pending {
+                    let gen = g.snapshot.slot(head_op.slot_id).session_generation;
+                    let rec = g.governance.create_approval_request(
+                        "delete_workspace_file",
+                        head_op.slot_id,
+                        &task.project_id,
+                        &task.workspace_path,
+                        &task.task_id,
+                        gen,
+                        ApprovalScope::Task,
+                        &msg,
+                        vec![ApprovalCondition {
+                            condition_id: format!(
+                                "cond-{}",
+                                &Uuid::new_v4().simple().to_string()[..8]
+                            ),
+                            description: String::new(),
+                            allowed_path_prefixes: pending_delete_paths.clone(),
+                            requires_independent_verification: true,
+                            satisfied: false,
+                        }],
+                    );
+                    g.sync_governance_snapshot();
+                    created_rec = Some(rec);
+                }
+                g.orchestration.control.last_feedback = msg.clone();
+                g.sync_orchestration_snapshot();
+            }
+            if let Some(rec) = created_rec {
+                let _ = self.store.upsert_governance_approval(&rec);
+            }
+            self.emit();
+            return Ok("Đã giữ yêu cầu xóa tệp lẻ chờ bạn duyệt (DA3) ngay trên Flowcard.".into());
+        }
 
         let target_disk_reports =
             inspect_target_files_on_disk_for_da2(&task.workspace_path, &task.target_paths);
