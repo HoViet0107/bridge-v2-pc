@@ -753,11 +753,29 @@ impl NotificationTracker {
         let mut milestone_events: Vec<AppNotificationEvent> = Vec::new();
         let mut next_task_map = HashMap::with_capacity(snap.orchestration.tasks.len());
         let mut next_wait_sigs: HashMap<String, String> = HashMap::new();
+        // When an active workflow is set, emit `detect_task_user_wait_signature` alerts ONLY for steps
+        // in that active workflow group so old parked historical tasks never spam `N3` banners!
+        let active_group_task_ids: Option<HashSet<String>> = {
+            let aid = snap.orchestration.control.active_task_id.trim();
+            if aid.is_empty() {
+                None
+            } else if let Some(anchor) = snap.orchestration.tasks.iter().find(|t| t.task_id == aid) {
+                let refs: Vec<&orchestration::OrchestratedTask> =
+                    snap.orchestration.tasks.iter().collect();
+                let grp = mobile_sync::dto::collect_viewed_plan_tasks(&refs, anchor, false);
+                Some(grp.into_iter().map(|t| t.task_id.clone()).collect())
+            } else {
+                None
+            }
+        };
 
         for t in &snap.orchestration.tasks {
             let prev_opt = self.prev_task_states.get(&t.task_id).copied();
             next_task_map.insert(t.task_id.clone(), t.state);
             let short_title = truncate_toast_line(&t.title, 72);
+            let is_active_wf_task = active_group_task_ids
+                .as_ref()
+                .is_none_or(|set| set.contains(&t.task_id));
 
             if prev_opt != Some(t.state) {
                 match t.state {
@@ -825,11 +843,20 @@ impl NotificationTracker {
             if let Some((sig, tone, title, body)) = detect_task_user_wait_signature(snap, t, vi) {
                 currently_waiting_tasks.insert(t.task_id.clone());
                 let prev_sig = self.prev_task_wait_sigs.get(&t.task_id);
-                if prev_sig != Some(&sig) {
+                if is_active_wf_task && prev_sig != Some(&sig) {
+                    let friendly_dt = mobile_sync::dto::format_task_created_short_label(&t.created_at);
+                    let display_title = if !friendly_dt.is_empty() && title.contains(&t.task_id) {
+                        title.replace(
+                            &t.task_id,
+                            &format!("{} · {}", friendly_dt, short_title),
+                        )
+                    } else {
+                        title
+                    };
                     milestone_fired_for_task.insert(t.task_id.clone());
                     milestone_events.push(AppNotificationEvent {
                         tone,
-                        title,
+                        title: display_title,
                         body,
                         target_page: 1,
                         target_slot: -1,
@@ -1924,8 +1951,18 @@ fn trigger_app_notification(
     if !settings.notifications_enabled {
         return;
     }
+    // Suppress redundant floating banner when user is ALREADY viewing the exact page on PC.
+    let active_page = ui.get_active_page();
+    let already_viewing = (ev.target_page == 1 && active_page == 1)
+        || (ev.target_page == 0 && active_page == 0 && ev.target_plan_uid.is_empty());
+    if already_viewing && !ev.allow_sound_and_lockscreen {
+        return;
+    }
     if should_play_notification_chime(settings, ev) {
         play_notification_chime(&ev.tone);
+    }
+    if already_viewing {
+        return;
     }
     {
         let gen = TOAST_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2358,7 +2395,13 @@ impl CoalescedUiSyncQueue {
             .get()
             .map(|rt| rt.snapshot_arc())
             .unwrap_or_else(|| Arc::new(emitted_snap));
-        let evs = self.notif_tracker.lock().unwrap().observe(&authoritative_snap);
+        let raw_evs = self.notif_tracker.lock().unwrap().observe(&authoritative_snap);
+        // Stop bell/WS notification spam for silent autonomous workflow progress & auto-retries
+        // (while keeping `NotificationTracker::observe()` itself intact for unit tests).
+        let evs: Vec<AppNotificationEvent> = raw_evs
+            .into_iter()
+            .filter(|e| !(!e.allow_sound_and_lockscreen && !e.target_task_id.is_empty() && e.tone != "green"))
+            .collect();
         if let Some(mc) = MOBILE_SYNC_CTRL.get() {
             let mobile_notifs: Vec<mobile_sync::dto::MobileNotificationDto> = evs
                 .iter()
@@ -2793,7 +2836,9 @@ fn build_group_chat_messages(snap: &RuntimeSnapshot) -> Vec<runtime::LiveMessage
     let mut merged = Vec::with_capacity(total_cap);
     for &sid in &SlotId::ALL {
         for m in &snap.slot(sid).messages {
-            if m.sender_kind == "bridge" {
+            if m.sender_kind == "bridge"
+                || mobile_sync::dto::is_internal_da2_audit_message(&m.message_uid, &m.meta, &m.body)
+            {
                 continue;
             }
             let mut item = m.clone();
@@ -5318,6 +5363,13 @@ fn sync_v31_projection(ui: &MainWindow, snap: &RuntimeSnapshot) {
     let sug = snap
         .v31
         .last_mode_suggestion
+        .filter(|m| {
+            !matches!(
+                m,
+                orchestration::v31_hardening::GeneralChatMode::AdjustPlan
+                    | orchestration::v31_hardening::GeneralChatMode::QualityCheck
+            )
+        })
         .map(|m| m.as_str().to_string())
         .unwrap_or_default();
     ui.set_interaction_mode_suggestion(SharedString::from(sug));
@@ -7522,6 +7574,17 @@ fn find_plan_proposal_by_uid(
     None
 }
 
+thread_local! {
+    static SELECTED_PERM_IDS: RefCell<std::collections::HashMap<String, std::collections::HashSet<String>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+fn sync_workflows_projection_selected_perm_clear(task_id: &str) {
+    SELECTED_PERM_IDS.with(|cell| {
+        cell.borrow_mut().remove(task_id);
+    });
+}
+
 fn sync_orchestration_projection(
     ui: &MainWindow,
     snap: &RuntimeSnapshot,
@@ -7771,6 +7834,7 @@ fn sync_orchestration_projection(
         static WF_EDGES_MODEL: RefCell<Option<Rc<VecModel<WorkflowEdgeModel>>>> = RefCell::new(None);
         static TURN_HISTORY_MODEL: RefCell<Option<Rc<VecModel<StepTurnHistoryUiItem>>>> = RefCell::new(None);
         static ATTACHMENTS_MODEL: RefCell<Option<Rc<VecModel<StepAttachmentUiItem>>>> = RefCell::new(None);
+        static PERM_ITEMS_MODEL: RefCell<Option<Rc<VecModel<StreamlinedPermUiItem>>>> = RefCell::new(None);
         static ATT_IMG_CACHE: RefCell<std::collections::HashMap<(String, String), slint::Image>> =
             RefCell::new(std::collections::HashMap::new());
     }
@@ -7791,25 +7855,35 @@ fn sync_orchestration_projection(
         }),
         disabled: false,
     }];
-    let make_task_opt = |t: &orchestration::OrchestratedTask| DropdownOptionModel {
-        id: SharedString::from(t.task_id.as_str()),
-        label: SharedString::from(format!("{}: {}", t.task_id, t.title)),
-        subtitle: SharedString::from(if vi {
-            format!(
-                "{} · Thực thi {} · Kiểm chứng {}",
-                localized_task_state_label(t.state, true),
-                t.executor_slot.display_name(),
-                t.verifier_slot.display_name()
-            )
+    let make_task_opt = |t: &orchestration::OrchestratedTask| {
+        let short_dt = mobile_sync::dto::format_task_created_short_label(&t.created_at);
+        let label = if short_dt.is_empty() {
+            format!("{}: {}", t.task_id, t.title)
         } else {
-            format!(
-                "{} · Exec {} · Verify {}",
-                t.state.label(),
-                t.executor_slot.display_name(),
-                t.verifier_slot.display_name()
-            )
-        }),
-        disabled: false,
+            format!("{} · {}", short_dt, t.title)
+        };
+        DropdownOptionModel {
+            id: SharedString::from(t.task_id.as_str()),
+            label: SharedString::from(label),
+            subtitle: SharedString::from(if vi {
+                format!(
+                    "{} · {} · Thực thi {} · Kiểm chứng {}",
+                    t.task_id,
+                    localized_task_state_label(t.state, true),
+                    t.executor_slot.display_name(),
+                    t.verifier_slot.display_name()
+                )
+            } else {
+                format!(
+                    "{} · {} · Exec {} · Verify {}",
+                    t.task_id,
+                    t.state.label(),
+                    t.executor_slot.display_name(),
+                    t.verifier_slot.display_name()
+                )
+            }),
+            disabled: false,
+        }
     };
     for t in &pending_tasks {
         wf_task_opts.push(make_task_opt(t));
@@ -7860,7 +7934,14 @@ fn sync_orchestration_projection(
     }
 
     let active_label = active_task
-        .map(|at| SharedString::from(format!("{}: {}", at.task_id, at.title)))
+        .map(|at| {
+            let clean = at
+                .title
+                .split_once(']')
+                .and_then(|(pre, rest)| if pre.contains('/') { Some(rest.trim()) } else { None })
+                .unwrap_or(at.title.trim());
+            SharedString::from(clean)
+        })
         .unwrap_or_else(|| {
             SharedString::from(if !project_tasks.is_empty() {
                 if vi {
@@ -7874,6 +7955,20 @@ fn sync_orchestration_projection(
                 "No active workflow"
             })
         });
+    ui.set_wf_created_subtitle(SharedString::from(
+        active_task
+            .map(|at| {
+                let full_dt = mobile_sync::dto::format_task_created_full_label(&at.created_at);
+                if full_dt.is_empty() {
+                    at.task_id.clone()
+                } else if vi {
+                    format!("Tạo lúc {} · {}", full_dt, at.task_id)
+                } else {
+                    format!("Created {} · {}", full_dt, at.task_id)
+                }
+            })
+            .unwrap_or_default(),
+    ));
 
     if wf_task_opts.is_empty() {
         WF_TASK_OPTS_MODEL.with(|cell| {
@@ -8438,6 +8533,46 @@ fn sync_orchestration_projection(
                 sp.codex_explanation_vi.as_str(),
             ));
             ui.set_streamlined_can_start_step(sp.can_start_step);
+            ui.set_streamlined_rejected_perm_summary(SharedString::from(
+                sp.rejected_permission_summary.as_str(),
+            ));
+            if let Some(ref sa) = sp.step_analysis {
+                ui.set_streamlined_step_analysis(StreamlinedAnalysisUiModel {
+                    has_value: true,
+                    status: SharedString::from(sa.status.as_str()),
+                    agent_label: SharedString::from(sa.agent_label.as_str()),
+                    text: SharedString::from(sa.analysis_vi.as_str()),
+                    updated_at: SharedString::from(sa.updated_at_label.as_str()),
+                });
+            } else {
+                ui.set_streamlined_step_analysis(StreamlinedAnalysisUiModel::default());
+            }
+            let perm_items: Vec<StreamlinedPermUiItem> = SELECTED_PERM_IDS.with(|sel_cell| {
+                let mut sel_map = sel_cell.borrow_mut();
+                let entry = sel_map
+                    .entry(sp.task_id.clone())
+                    .or_insert_with(|| {
+                        sp.pending_permission_items
+                            .iter()
+                            .filter(|p| p.selected_by_default)
+                            .map(|p| p.item_id.clone())
+                            .collect()
+                    });
+                sp.pending_permission_items
+                    .iter()
+                    .map(|p| StreamlinedPermUiItem {
+                        item_id: SharedString::from(p.item_id.as_str()),
+                        kind: SharedString::from(p.kind.as_str()),
+                        title: SharedString::from(p.title.as_str()),
+                        actor_label: SharedString::from(p.actor_label.as_str()),
+                        reason_vi: SharedString::from(p.reason_vi.as_str()),
+                        selected: entry.contains(&p.item_id),
+                    })
+                    .collect()
+            });
+            PERM_ITEMS_MODEL.with(|cell| {
+                sync_vec_model_in_place(cell, |m| ui.set_streamlined_perm_items(m), perm_items);
+            });
 
             let att_items: Vec<StepAttachmentUiItem> = sp
                 .attachments
@@ -8484,6 +8619,7 @@ fn sync_orchestration_projection(
                 .iter()
                 .rev()
                 .map(|t| StepTurnHistoryUiItem {
+                    turn_id: SharedString::from(t.turn_id.as_str()),
                     time_label: SharedString::from(t.time_label.as_str()),
                     actor_label: SharedString::from(t.slot_name.as_str()),
                     action_label: SharedString::from(t.action_label.as_str()),
@@ -8494,6 +8630,24 @@ fn sync_orchestration_projection(
                     } else {
                         t.headline.as_str()
                     }),
+                    analysis_status: SharedString::from(
+                        t.turn_analysis
+                            .as_ref()
+                            .map(|a| a.status.as_str())
+                            .unwrap_or(""),
+                    ),
+                    analysis_agent: SharedString::from(
+                        t.turn_analysis
+                            .as_ref()
+                            .map(|a| a.agent_label.as_str())
+                            .unwrap_or(""),
+                    ),
+                    analysis_text: SharedString::from(
+                        t.turn_analysis
+                            .as_ref()
+                            .map(|a| a.analysis_vi.as_str())
+                            .unwrap_or(""),
+                    ),
                 })
                 .collect();
             TURN_HISTORY_MODEL.with(|cell| {
@@ -8515,6 +8669,7 @@ fn sync_orchestration_projection(
                     .join("\n");
                 ui.set_streamlined_replan(StreamlinedReplanUiModel {
                     has_value: true,
+                    is_generating: sp.plan_adjustment_status == "loading",
                     task_id: SharedString::from(rp.anchor_task_id.as_str()),
                     from_step: rp.from_step_number as i32,
                     old_total: rp.old_total_steps as i32,
@@ -8522,6 +8677,12 @@ fn sync_orchestration_projection(
                     locked_steps_text: SharedString::from(locked_txt),
                     proposed_steps_text: SharedString::from(prop_txt),
                     reason_vi: SharedString::from(rp.reason_vi.as_str()),
+                });
+            } else if sp.plan_adjustment_status == "loading" {
+                ui.set_streamlined_replan(StreamlinedReplanUiModel {
+                    has_value: false,
+                    is_generating: true,
+                    ..Default::default()
                 });
             } else {
                 ui.set_streamlined_replan(StreamlinedReplanUiModel::default());
@@ -13371,13 +13532,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 let rt_bg = Arc::clone(&rt);
                 let ui_done = ui_weak.clone();
                 std::thread::spawn(move || {
-                    let res = rt_bg.streamlined_apply_forward_replan(&tid, None, true);
+                    let res = rt_bg.streamlined_apply_forward_replan(&tid, None, false);
                     BUSY.store(false, Ordering::SeqCst);
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = ui_done.upgrade() {
                             match res {
-                                Ok(msg) => show_action_toast(&ui, "success", "Đã áp dụng lộ trình mới", &msg),
-                                Err(err) => show_action_toast(&ui, "error", "Lỗi áp dụng lộ trình", &err),
+                                Ok(msg) => show_action_toast(&ui, "success", "Đã áp dụng kế hoạch mới", &msg),
+                                Err(err) => show_action_toast(&ui, "error", "Lỗi áp dụng kế hoạch", &err),
                             }
                         }
                     });
@@ -13391,6 +13552,149 @@ fn main() -> Result<(), slint::PlatformError> {
                 let Some(ui) = ui_weak.upgrade() else { return; };
                 let tid = resolve_selected_step_tid(&rt, &ui);
                 let _ = rt.streamlined_dismiss_forward_replan(&tid);
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_analyze_step(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                if let Err(err) = rt.streamlined_analyze_step(&tid) {
+                    show_action_toast(&ui, "error", "Không thể phân tích bước", &err);
+                }
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_analyze_turn(move |turn_id| {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                if let Err(err) = rt.streamlined_analyze_turn(&tid, turn_id.as_str()) {
+                    show_action_toast(&ui, "error", "Không thể phân tích lượt", &err);
+                }
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_toggle_perm_item(move |item_id| {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                let id_str = item_id.as_str().to_string();
+                let model = ui.get_streamlined_perm_items();
+                for i in 0..model.row_count() {
+                    if let Some(mut row) = model.row_data(i) {
+                        if row.item_id.as_str() == id_str {
+                            row.selected = !row.selected;
+                            let new_sel = row.selected;
+                            model.set_row_data(i, row);
+                            SELECTED_PERM_IDS.with(|sel_cell| {
+                                let mut sel_map = sel_cell.borrow_mut();
+                                let entry = sel_map.entry(tid.clone()).or_default();
+                                if new_sel {
+                                    entry.insert(id_str.clone());
+                                } else {
+                                    entry.remove(&id_str);
+                                }
+                            });
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_approve_selected_perms(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                sync_workflows_projection_selected_perm_clear(&tid);
+                let model = ui.get_streamlined_perm_items();
+                let mut sel_paths = Vec::new();
+                let mut sel_cmds = Vec::new();
+                for i in 0..model.row_count() {
+                    if let Some(row) = model.row_data(i) {
+                        if row.selected {
+                            if row.kind == "command" {
+                                sel_cmds.push(row.title.to_string());
+                            } else {
+                                sel_paths.push(row.title.to_string());
+                            }
+                        }
+                    }
+                }
+                let rt_bg = Arc::clone(&rt);
+                let ui_done = ui_weak.clone();
+                std::thread::spawn(move || {
+                    let res = rt_bg.streamlined_decide_permission_items(&tid, true, sel_paths, sel_cmds, true);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_done.upgrade() {
+                            match res {
+                                Ok(msg) => show_action_toast(&ui, "success", "Đã duyệt quyền đã chọn", &msg),
+                                Err(err) => show_action_toast(&ui, "error", "Không thể duyệt quyền", &err),
+                            }
+                        }
+                    });
+                });
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_reject_perms(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                sync_workflows_projection_selected_perm_clear(&tid);
+                let rt_bg = Arc::clone(&rt);
+                let ui_done = ui_weak.clone();
+                std::thread::spawn(move || {
+                    let res = rt_bg.streamlined_decide_permission_items(&tid, false, vec![], vec![], false);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_done.upgrade() {
+                            match res {
+                                Ok(msg) => show_action_toast(&ui, "info", "Đã từ chối quyền", &msg),
+                                Err(err) => show_action_toast(&ui, "error", "Lỗi từ chối quyền", &err),
+                            }
+                        }
+                    });
+                });
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_retry_without_rejected(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                let rt_bg = Arc::clone(&rt);
+                let ui_done = ui_weak.clone();
+                std::thread::spawn(move || {
+                    let res = rt_bg.streamlined_retry_without_rejected_permissions(&tid, true);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_done.upgrade() {
+                            match res {
+                                Ok(msg) => show_action_toast(&ui, "success", "Đang chạy lại trong phạm vi cũ", &msg),
+                                Err(err) => show_action_toast(&ui, "error", "Không thể chạy lại", &err),
+                            }
+                        }
+                    });
+                });
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_submit_plan_adjustment(move |user_req| {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                if let Err(err) = rt.streamlined_request_plan_adjustment(&tid, user_req.to_string(), true) {
+                    show_action_toast(&ui, "error", "Không thể điều chỉnh kế hoạch", &err);
+                } else {
+                    show_action_toast(&ui, "info", "Đang điều chỉnh kế hoạch", "Codex đang lập lộ trình mới dựa trên các bước đã đạt...");
+                }
             });
         }
         {

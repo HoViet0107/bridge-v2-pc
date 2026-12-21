@@ -42,6 +42,9 @@ import {
     BusinessBannerModel,
     StepAttachmentUiItem,
     StepTurnHistoryUiItem,
+    StreamlinedAnalysisUiModel,
+    StreamlinedCommitUiModel,
+    StreamlinedPermUiItem,
     StreamlinedReplanUiModel,
     StreamlinedCommitUiModel,
 } from "theme.slint";
@@ -297,6 +300,7 @@ export component MainWindow inherits Window {
     in-out property <[DropdownOptionModel]> wf-task-options;
     in-out property <int> wf-selected-task-index: 0;
     in-out property <string> wf-selected-task-label: "No active workflow";
+    in-out property <string> wf-created-subtitle: "";
     in-out property <[DropdownOptionModel]> execution-mode-options;
     in-out property <int> exec-mode-index: 1;
     in-out property <string> exec-mode-label: "Step-by-Step (Manual)";
@@ -350,6 +354,11 @@ export component MainWindow inherits Window {
     in-out property <[StepTurnHistoryUiItem]> streamlined-turn-history;
     in-out property <StreamlinedReplanUiModel> streamlined-replan;
     in-out property <StreamlinedCommitUiModel> streamlined-commit;
+    in-out property <[StreamlinedPermUiItem]> streamlined-perm-items;
+    in-out property <string> streamlined-rejected-perm-summary: "";
+    in-out property <StreamlinedAnalysisUiModel> streamlined-step-analysis;
+    in-out property <bool> streamlined-replan-composer-open: false;
+    in-out property <string> streamlined-replan-input: "";
     callback streamlined-start-step();
     callback streamlined-explain-permission();
     callback streamlined-approve-and-continue();
@@ -364,6 +373,13 @@ export component MainWindow inherits Window {
     callback streamlined-apply-gitignore();
     callback streamlined-dismiss-commit();
     callback streamlined-open-attachment(string, bool);
+    callback streamlined-analyze-step();
+    callback streamlined-analyze-turn(string);
+    callback streamlined-toggle-perm-item(string);
+    callback streamlined-approve-selected-perms();
+    callback streamlined-reject-perms();
+    callback streamlined-retry-without-rejected();
+    callback streamlined-submit-plan-adjustment(string);
 
     // Orchestration Control & Status
     in-out property <string> orch-control-label: "READY";
@@ -975,6 +991,7 @@ export component MainWindow inherits Window {
                         task-options: root.wf-task-options;
                         selected-task-index: root.wf-selected-task-index;
                         selected-task-label: root.wf-selected-task-label;
+                        workflow-created-subtitle: root.wf-created-subtitle;
                         task-state-label: root.orch-task-state-label;
                         task-state-tone: root.orch-task-state-tone;
                         has-active-task: root.orch-has-active-task;
@@ -1048,6 +1065,10 @@ export component MainWindow inherits Window {
                         banner-open-scope-modal => { root.open-scope-expansion-modal(); }
                         banner-run-repair-after-scope => {
                             root.run-repair-after-scope(root.scope-expansion.task-id, root.scope-expansion.approval-id);
+                        }
+                        open-plan-adjustment => {
+                            root.inspector-collapsed = false;
+                            root.streamlined-replan-composer-open = true;
                         }
                     }
 
@@ -1384,6 +1405,11 @@ export component MainWindow inherits Window {
                 streamlined-turn-history: root.streamlined-turn-history;
                 streamlined-replan: root.streamlined-replan;
                 streamlined-commit: root.streamlined-commit;
+                streamlined-perm-items: root.streamlined-perm-items;
+                streamlined-rejected-perm-summary: root.streamlined-rejected-perm-summary;
+                streamlined-step-analysis: root.streamlined-step-analysis;
+                streamlined-replan-composer-open <=> root.streamlined-replan-composer-open;
+                streamlined-replan-input <=> root.streamlined-replan-input;
                 streamlined-start-step => { root.streamlined-start-step(); }
                 streamlined-explain-permission => { root.streamlined-explain-permission(); }
                 streamlined-approve-and-continue => { root.streamlined-approve-and-continue(); }
@@ -1398,6 +1424,13 @@ export component MainWindow inherits Window {
                 streamlined-apply-gitignore => { root.streamlined-apply-gitignore(); }
                 streamlined-dismiss-commit => { root.streamlined-dismiss-commit(); }
                 streamlined-open-attachment(p, rev) => { root.streamlined-open-attachment(p, rev); }
+                streamlined-analyze-step => { root.streamlined-analyze-step(); }
+                streamlined-analyze-turn(tid) => { root.streamlined-analyze-turn(tid); }
+                streamlined-toggle-perm-item(id) => { root.streamlined-toggle-perm-item(id); }
+                streamlined-approve-selected-perms => { root.streamlined-approve-selected-perms(); }
+                streamlined-reject-perms => { root.streamlined-reject-perms(); }
+                streamlined-retry-without-rejected => { root.streamlined-retry-without-rejected(); }
+                streamlined-submit-plan-adjustment(req) => { root.streamlined-submit-plan-adjustment(req); }
             }
         }
 

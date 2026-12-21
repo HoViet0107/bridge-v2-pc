@@ -158,6 +158,10 @@ pub struct MobileMessageDto {
     pub report_verdict_label: String,
     #[serde(default)]
     pub report_verdict_tone: String,
+    #[serde(default)]
+    pub body_truncated: bool,
+    #[serde(default)]
+    pub full_body_bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,6 +264,12 @@ pub struct MobileTaskDto {
     pub completed_steps: usize,
     pub total_steps: usize,
     pub updated_at: String,
+    #[serde(default)]
+    pub created_at_label: String,
+    #[serde(default)]
+    pub created_at_full_label: String,
+    #[serde(default)]
+    pub display_title: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -354,6 +364,10 @@ pub struct MobileWorkflowTurnDto {
     pub routing_badge: String,
     pub routing_rationale: String,
     pub can_retry: bool,
+    #[serde(default)]
+    pub report_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_analysis: Option<crate::runtime::streamlined_wf::LightAnalysisDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -453,6 +467,14 @@ pub struct MobileOriginalStepDto {
     pub commit_suggestion: Option<crate::runtime::streamlined_wf::CommitSuggestionDto>,
     #[serde(default)]
     pub can_start_step: bool,
+    #[serde(default)]
+    pub pending_permission_items: Vec<crate::runtime::streamlined_wf::PermissionItemDto>,
+    #[serde(default)]
+    pub rejected_permission_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_analysis: Option<crate::runtime::streamlined_wf::LightAnalysisDto>,
+    #[serde(default)]
+    pub plan_adjustment_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -478,6 +500,10 @@ pub struct MobileWorkflowsDto {
     pub completed_steps: usize,
     pub total_steps: usize,
     pub workflow_group_title: String,
+    #[serde(default)]
+    pub created_at_label: String,
+    #[serde(default)]
+    pub created_at_full_label: String,
     pub passed_steps_count: usize,
     pub attention_steps_count: usize,
     pub reverify_steps_count: usize,
@@ -966,12 +992,31 @@ const MAX_MOBILE_PROJECT_TASKS: usize = 40;
 const MAX_MOBILE_FAVORITES: usize = 50;
 const MAX_MOBILE_SLOT_MESSAGES: usize = 16;
 const MAX_MOBILE_GROUP_MESSAGES: usize = 36;
-const INLINE_RECENT_CHAT_MSG_MAX_BYTES: usize = 8_192;
+const INLINE_RECENT_CHAT_MSG_MAX_BYTES: usize = 20_480;
+const INLINE_RECENT_SECONDARY_SLOT_MSG_MAX_BYTES: usize = 3_072;
 const INLINE_OLDER_CHAT_MSG_MAX_BYTES: usize = 768;
-const INLINE_STEP_EVIDENCE_MAX_BYTES: usize = 6_144;
-const INLINE_OLDER_STEP_EVIDENCE_MAX_BYTES: usize = 512;
+const INLINE_STEP_EVIDENCE_MAX_BYTES: usize = 8_192;
+const INLINE_OLDER_STEP_EVIDENCE_MAX_BYTES: usize = 1_024;
 const INLINE_ARTIFACT_LIST_SUMMARY_MAX_BYTES: usize = 800;
 const MAX_MOBILE_ARTIFACTS_LIST: usize = 40;
+
+pub fn is_internal_da2_audit_message(uid: &str, meta: &str, body: &str) -> bool {
+    uid.starts_with("da2-audit:")
+        || meta.starts_with("DA2 Permission Audit")
+        || body.trim_start().starts_with("**[DA2 Permission Review")
+}
+
+pub fn format_task_created_short_label(rfc3339: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(rfc3339.trim())
+        .map(|dt| dt.with_timezone(&Local).format("%d/%m %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+pub fn format_task_created_full_label(rfc3339: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(rfc3339.trim())
+        .map(|dt| dt.with_timezone(&Local).format("%d/%m/%Y %H:%M").to_string())
+        .unwrap_or_default()
+}
 
 fn truncate_utf8_preview(s: &str, max_bytes: usize) -> (String, bool) {
     if s.len() <= max_bytes {
@@ -980,6 +1025,13 @@ fn truncate_utf8_preview(s: &str, max_bytes: usize) -> (String, bool) {
     let mut end = max_bytes;
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
+    }
+    // Snap back to the last newline within the final 25% of the slice so Markdown tables & lines stay intact.
+    let floor = (end * 3) / 4;
+    if let Some(nl_pos) = s[..end].rfind('\n') {
+        if nl_pos >= floor {
+            end = nl_pos;
+        }
     }
     (s[..end].to_string(), true)
 }
@@ -1574,8 +1626,8 @@ fn build_observed_file_digest_timeline(
     map
 }
 
-const INLINE_TURN_REPORT_MAX_BYTES: usize = 8_192;
-const INLINE_OLDER_TURN_REPORT_MAX_BYTES: usize = 512;
+const INLINE_TURN_REPORT_MAX_BYTES: usize = 12_288;
+const INLINE_OLDER_TURN_REPORT_MAX_BYTES: usize = 768;
 const DISK_SHA_STREAM_CHUNK_BYTES: usize = 65_536;
 const DISK_SHA_CACHE_MAX_ENTRIES: usize = 8_192;
 const DISK_SHA_BACKGROUND_WORKERS: usize = 2;
@@ -2935,6 +2987,49 @@ fn compute_wf_group_cache_key(
     )
     .hash(&mut h);
     snap.v31.survey_target.hash(&mut h);
+    snap.streamlined.light_analyses.len().hash(&mut h);
+    order_indep_hash(
+        snap.streamlined
+            .light_analyses
+            .iter()
+            .map(|(k, v)| {
+                let mut kh = std::collections::hash_map::DefaultHasher::new();
+                k.hash(&mut kh);
+                v.status.hash(&mut kh);
+                v.analysis_vi.len().hash(&mut kh);
+                kh.finish()
+            })
+            .collect(),
+    )
+    .hash(&mut h);
+    snap.streamlined.rejected_permissions.len().hash(&mut h);
+    order_indep_hash(
+        snap.streamlined
+            .rejected_permissions
+            .iter()
+            .map(|(k, v)| {
+                let mut kh = std::collections::hash_map::DefaultHasher::new();
+                k.hash(&mut kh);
+                v.rejected_at_ms.hash(&mut kh);
+                kh.finish()
+            })
+            .collect(),
+    )
+    .hash(&mut h);
+    snap.streamlined.plan_adjustment_status.len().hash(&mut h);
+    order_indep_hash(
+        snap.streamlined
+            .plan_adjustment_status
+            .iter()
+            .map(|(k, v)| {
+                let mut kh = std::collections::hash_map::DefaultHasher::new();
+                k.hash(&mut kh);
+                v.hash(&mut kh);
+                kh.finish()
+            })
+            .collect(),
+    )
+    .hash(&mut h);
     snap.v31.recovery_sessions.len().hash(&mut h);
     for r in &snap.v31.recovery_sessions {
         r.recovery_session_id.hash(&mut h);
@@ -3196,7 +3291,7 @@ fn project_shared_workflow_group_uncached(
                         None
                     };
 
-                    let (has_report, report_text, missing_note) = match raw_att_report {
+                    let (has_report, report_text, report_truncated, missing_note) = match raw_att_report {
                         Some(txt) => {
                             let max_rep = if is_latest_attempt {
                                 INLINE_TURN_REPORT_MAX_BYTES
@@ -3204,20 +3299,12 @@ fn project_shared_workflow_group_uncached(
                                 INLINE_OLDER_TURN_REPORT_MAX_BYTES
                             };
                             let (bounded, was_trunc) = truncate_utf8_preview(&txt, max_rep);
-                            let final_txt = if was_trunc {
-                                if is_latest_attempt {
-                                    format!("{}\n\n[… Đã rút gọn phần đuôi báo cáo vượt 8 KB …]", bounded)
-                                } else {
-                                    format!("{}\n\n[… Đã rút gọn báo cáo lượt cũ để đồng bộ nhanh …]", bounded)
-                                }
-                            } else {
-                                bounded
-                            };
-                            (true, final_txt, String::new())
+                            (true, bounded, was_trunc, String::new())
                         }
                         None => (
                             false,
                             String::new(),
+                            false,
                             if total_atts > 1 {
                                 if vi {
                                     "Lượt chạy cũ trên cùng mã bước không lưu riêng nội dung báo cáo (không tự gắn báo cáo của lượt mới).".to_string()
@@ -3341,6 +3428,12 @@ fn project_shared_workflow_group_uncached(
                         routing_badge: routing_badge.clone(),
                         routing_rationale: op.routing_rationale.clone(),
                         can_retry: is_latest_attempt && can_retry_op,
+                        report_truncated,
+                        turn_analysis: snap
+                            .streamlined
+                            .light_analyses
+                            .get(&format!("turn:{}:{}", task.task_id, att.attempt_id))
+                            .cloned(),
                     });
                 }
             } else {
@@ -3369,20 +3462,16 @@ fn project_shared_workflow_group_uncached(
                     } else {
                         None
                     };
-                    let (has_report, report_text, missing_note) = match raw_rep {
+                    let (has_report, report_text, report_truncated, missing_note) = match raw_rep {
                         Some(txt) => {
                             let (bounded, was_trunc) =
                                 truncate_utf8_preview(&txt, INLINE_TURN_REPORT_MAX_BYTES);
-                            let final_txt = if was_trunc {
-                                format!("{}\n\n[… Đã rút gọn phần đuôi báo cáo vượt 8 KB …]", bounded)
-                            } else {
-                                bounded
-                            };
-                            (true, final_txt, String::new())
+                            (true, bounded, was_trunc, String::new())
                         }
                         None => (
                             false,
                             String::new(),
+                            false,
                             if op.state == OperationState::Cancelled {
                                 if vi {
                                     "Lượt này đã bị hủy trước khi thực thi nên không có báo cáo kết quả.".to_string()
@@ -3463,6 +3552,12 @@ fn project_shared_workflow_group_uncached(
                         routing_badge,
                         routing_rationale: op.routing_rationale.clone(),
                         can_retry: can_retry_op,
+                        report_truncated,
+                        turn_analysis: snap
+                            .streamlined
+                            .light_analyses
+                            .get(&format!("turn:{}:op:{}", task.task_id, op.operation_id))
+                            .cloned(),
                     });
                 }
             }
@@ -3532,6 +3627,8 @@ fn project_shared_workflow_group_uncached(
                 has_report: true,
                 missing_report_note: String::new(),
                 report_text: note,
+                report_truncated: false,
+                turn_analysis: None,
                 evidence_key: String::new(),
                 translated_report_vi: String::new(),
                 is_translating: false,
@@ -4300,22 +4397,43 @@ fn project_shared_workflow_group_uncached(
                 })
             } else if !matches!(task.state, TaskState::Completed | TaskState::Cancelled) {
                 // Historical blocked/revising task without an approval record yet: inspect latest
-                // verification/review report strictly for explicit edit proposals (zero disk I/O).
+                // verification/review OR blocked/failed implementation turn for explicit scope edit proposals (zero disk I/O).
                 let latest_rev_op = task_ops
                     .iter()
                     .rev()
                     .find(|o| {
-                        o.state == OperationState::Completed
+                        let txt_is_rev = crate::orchestration::plan::response_requests_revision(
+                            &o.evidence_summary,
+                        )
+                        .is_some()
+                            || o.evidence_summary.to_ascii_lowercase().contains("target scope")
+                            || o.evidence_summary.to_ascii_lowercase().contains("cần cấp thêm")
+                            || o.blocker_reason.to_ascii_lowercase().contains("target scope")
+                            || o.blocker_reason.to_ascii_lowercase().contains("cần cấp thêm");
+                        (o.state == OperationState::Completed
                             && matches!(
                                 o.kind,
                                 OperationKind::IndependentVerification | OperationKind::TechnicalReview
                             )
-                            && crate::orchestration::plan::response_requests_revision(&o.evidence_summary)
-                                .is_some()
+                            && txt_is_rev)
+                            || (matches!(
+                                o.state,
+                                OperationState::Blocked | OperationState::Failed | OperationState::Completed
+                            ) && matches!(
+                                o.kind,
+                                OperationKind::ImplementChange | OperationKind::ReviseImplementation
+                            ) && txt_is_rev)
                     });
                 latest_rev_op.and_then(|op| {
+                    let combined_txt = if op.evidence_summary.trim().is_empty() {
+                        op.blocker_reason.clone()
+                    } else if op.blocker_reason.trim().is_empty() {
+                        op.evidence_summary.clone()
+                    } else {
+                        format!("{}\n{}", op.blocker_reason, op.evidence_summary)
+                    };
                     let leg = crate::orchestration::plan::extract_legacy_scope_expansion_proposal(
-                        &op.evidence_summary,
+                        &combined_txt,
                         &task.target_paths,
                     )?;
                     let current_paths = task.target_paths.clone();
@@ -4592,7 +4710,115 @@ fn project_shared_workflow_group_uncached(
             };
 
         let activity_count = turns.len();
-        let has_pending_perm = !pending_delete_paths.is_empty()
+        // Build unified permission request checklist items across ALL sources so no escalation is hidden!
+        let mut pending_permission_items: Vec<crate::runtime::streamlined_wf::PermissionItemDto> =
+            Vec::new();
+        let mut seen_perm_keys: HashSet<(String, String)> = HashSet::new();
+        let mut push_perm_item =
+            |kind: &str, title: String, actor: String, reason: String| {
+                let clean_title = title.trim().to_string();
+                if clean_title.is_empty() {
+                    return;
+                }
+                let key = (kind.to_string(), clean_title.to_ascii_lowercase());
+                if seen_perm_keys.insert(key) {
+                    let idx = pending_permission_items.len();
+                    pending_permission_items.push(
+                        crate::runtime::streamlined_wf::PermissionItemDto {
+                            item_id: format!("{}-p-{}", task.task_id, idx),
+                            kind: kind.to_string(),
+                            title: clean_title,
+                            actor_label: actor,
+                            reason_vi: reason,
+                            selected_by_default: true,
+                        },
+                    );
+                }
+            };
+        if let Some(ref se) = scope_expansion {
+            if se.status == "pending" || se.status == "suggested" {
+                let paths = if !se.proposed_add_paths.is_empty() {
+                    &se.proposed_add_paths
+                } else {
+                    &se.candidate_paths
+                };
+                for p in paths {
+                    push_perm_item(
+                        "scope_file",
+                        p.clone(),
+                        se.proposer_label.clone(),
+                        se.failure_reason.clone(),
+                    );
+                }
+            }
+        }
+        for dp in &pending_delete_paths {
+            push_perm_item(
+                "file_delete",
+                dp.clone(),
+                format!("Bước {}", step_number),
+                format!("Xin phép xóa tệp lẻ (tự sao lưu vào .bridge/trash/{}/)", task.task_id),
+            );
+        }
+        for op in task_ops {
+            if let Some(reqs) = snap.blocked_tool_requests.get(&op.operation_id) {
+                let actor = format!("{} · {}", op.slot_id.display_name(), op.kind.short_label());
+                for req in reqs {
+                    if req.hard_da4 {
+                        continue;
+                    }
+                    if req.action_class == "delete_workspace_file" {
+                        for p in &req.extracted_paths {
+                            push_perm_item(
+                                "file_delete",
+                                p.clone(),
+                                actor.clone(),
+                                format!("Xin phép xóa tệp lẻ (sao lưu .bridge/trash/{}/)", task.task_id),
+                            );
+                        }
+                    } else if req.action_class == "write_auxiliary_workspace_path"
+                        || req.action_class == "modify_task_target_scope"
+                    {
+                        for p in &req.extracted_paths {
+                            push_perm_item(
+                                "scope_file",
+                                p.clone(),
+                                actor.clone(),
+                                format!("Cần ghi/sửa tệp nằm ngoài phạm vi hiện tại ({})", req.tool_label),
+                            );
+                        }
+                    } else if !req.command_line.trim().is_empty() {
+                        push_perm_item(
+                            "command",
+                            req.command_line.trim().to_string(),
+                            actor.clone(),
+                            format!("Xin chạy lệnh kiểm tra/build trong dự án ({})", req.tool_label),
+                        );
+                    } else {
+                        push_perm_item(
+                            "gui_or_tool",
+                            req.tool_label.clone(),
+                            actor.clone(),
+                            req.reason.clone(),
+                        );
+                    }
+                }
+            }
+        }
+        for pr in &snap.v31.permission_requests {
+            if pr.workflow_id == task.task_id && (pr.status == "pending" || pr.status == "needs_info") {
+                if !pr.file_scope.is_empty() {
+                    for f in &pr.file_scope {
+                        push_perm_item("scope_file", f.clone(), pr.orchestrator_agent.clone(), pr.reason.clone());
+                    }
+                } else if !pr.command_spec.trim().is_empty() {
+                    push_perm_item("command", pr.command_spec.clone(), pr.orchestrator_agent.clone(), pr.reason.clone());
+                } else {
+                    push_perm_item("gui_or_tool", pr.required_op.clone(), pr.orchestrator_agent.clone(), pr.reason.clone());
+                }
+            }
+        }
+        let has_pending_perm = !pending_permission_items.is_empty()
             || scope_expansion
                 .as_ref()
                 .is_some_and(|s| s.status == "pending" || s.status == "suggested")
@@ -4602,10 +4828,8 @@ fn project_shared_workflow_group_uncached(
                         || (a.task_id.is_empty()
                             && a.action_kind == "write_workspace_source"
                             && a.target_slot_id == task.executor_slot.id_str()))
-            })
-            || snap.v31.permission_requests.iter().any(|p| {
-                p.workflow_id == task.task_id && (p.status == "pending" || p.status == "needs_info")
             });
+        let rejected_perm = snap.streamlined.rejected_permissions.get(&task.task_id);
         let req_slot_disconnected = task_ops
             .iter()
             .find(|o| !matches!(o.state, OperationState::Completed | OperationState::Cancelled))
@@ -4613,19 +4837,40 @@ fn project_shared_workflow_group_uncached(
                 snap.slot(o.slot_id).connection_state
                     != crate::adapters::SlotConnectionState::Connected
             });
-        let blocker_case = if counts_as_passed || status_kind == "running" || status_kind == "pending" {
-            String::new()
-        } else if task.state == TaskState::SuspendedQuota
-            || (req_slot_disconnected && (needs_attention || status_kind == "turn_finished"))
-        {
-            "disconnected".to_string()
-        } else if has_pending_perm {
-            "permission".to_string()
-        } else if needs_attention || needs_reverify {
-            "verification_failed".to_string()
-        } else {
-            String::new()
-        };
+        let (status_kind, status_label, status_tone, needs_attention, blocker_case, rejected_permission_summary) =
+            if !counts_as_passed && status_kind != "running" {
+                if let Some(rp) = rejected_perm {
+                    (
+                        "needs_attention",
+                        if vi {
+                            "Đã từ chối quyền".to_string()
+                        } else {
+                            "Permission Rejected".to_string()
+                        },
+                        "amber",
+                        true,
+                        "permission_rejected".to_string(),
+                        rp.rejected_items_summary.clone(),
+                    )
+                } else {
+                    let bc = if status_kind == "pending" {
+                        String::new()
+                    } else if task.state == TaskState::SuspendedQuota {
+                        "disconnected".to_string()
+                    } else if has_pending_perm {
+                        "permission".to_string()
+                    } else if req_slot_disconnected && (needs_attention || status_kind == "turn_finished") {
+                        "disconnected".to_string()
+                    } else if needs_attention || needs_reverify {
+                        "verification_failed".to_string()
+                    } else {
+                        String::new()
+                    };
+                    (status_kind, status_label, status_tone, needs_attention, bc, String::new())
+                }
+            } else {
+                (status_kind, status_label, status_tone, needs_attention, String::new(), String::new())
+            };
         let codex_explanation_vi = snap
             .streamlined
             .codex_explanations
@@ -4656,19 +4901,17 @@ fn project_shared_workflow_group_uncached(
             || turns.iter().map(|t| t.report_text.clone()).collect(),
             &extra_rec_paths,
         );
-        // Keep full report preview (up to 12 KB) only for the latest 3 turns; compact older history
+        // Keep full report preview (up to 16 KB) only for the latest 2 turns; compact older history
         // so real-time mobile sync frames stay far below WebSocket payload limits.
         let total_turns = turns.len();
-        if total_turns > 4 {
+        if total_turns > 2 {
             for (t_idx, turn) in turns.iter_mut().enumerate() {
-                if t_idx + 3 < total_turns {
+                if t_idx + 2 < total_turns {
                     let (rep, r_trunc) =
                         truncate_utf8_preview(&turn.report_text, INLINE_OLDER_TURN_REPORT_MAX_BYTES);
                     if r_trunc {
-                        turn.report_text = format!(
-                            "{}\n\n[… Đã rút gọn báo cáo lượt cũ để đồng bộ nhanh …]",
-                            rep
-                        );
+                        turn.report_text = rep;
+                        turn.report_truncated = true;
                     }
                     if !turn.translated_report_vi.is_empty() {
                         let (tr, tr_trunc) = truncate_utf8_preview(
@@ -4676,10 +4919,8 @@ fn project_shared_workflow_group_uncached(
                             INLINE_OLDER_TURN_REPORT_MAX_BYTES,
                         );
                         if tr_trunc {
-                            turn.translated_report_vi = format!(
-                                "{}\n\n[… Đã rút gọn báo cáo lượt cũ để đồng bộ nhanh …]",
-                                tr
-                            );
+                            turn.translated_report_vi = tr;
+                            turn.report_truncated = true;
                         }
                     }
                     if !turn.prompt_text.is_empty() {
@@ -4736,6 +4977,19 @@ fn project_shared_workflow_group_uncached(
             forward_replan,
             commit_suggestion: None,
             can_start_step: false,
+            pending_permission_items,
+            rejected_permission_summary,
+            step_analysis: snap
+                .streamlined
+                .light_analyses
+                .get(&format!("step:{}", task.task_id))
+                .cloned(),
+            plan_adjustment_status: snap
+                .streamlined
+                .plan_adjustment_status
+                .get(&task.task_id)
+                .cloned()
+                .unwrap_or_default(),
         });
     }
 
@@ -5440,7 +5694,7 @@ fn project_message_dto(
     active_ws: &str,
     snap: &RuntimeSnapshot,
     plan_cache: &Mutex<MarkdownRenderCache>,
-    is_recent_tail: bool,
+    inline_cap_bytes: usize,
 ) -> MobileMessageDto {
     let slot_str = if m.slot_id.trim().is_empty() {
         fallback_slot.id_str()
@@ -5524,26 +5778,20 @@ fn project_message_dto(
     let has_unlinked_plan = plan_card
         .as_ref()
         .is_some_and(|p| p.linked_task_id.is_empty());
+    let full_body_bytes = clean_body.len();
+    let mut body_truncated = false;
     if !has_unlinked_plan && !m.streaming {
-        let cap = if is_recent_tail {
-            INLINE_RECENT_CHAT_MSG_MAX_BYTES
-        } else {
-            INLINE_OLDER_CHAT_MSG_MAX_BYTES
-        };
+        let cap = inline_cap_bytes;
         let (bounded_body, body_trunc) = truncate_utf8_preview(&clean_body, cap);
         if body_trunc {
-            clean_body = format!(
-                "{}\n\n[… Đã rút gọn nội dung dài để đồng bộ mượt …]",
-                bounded_body
-            );
+            clean_body = bounded_body;
+            body_truncated = true;
         }
         if !translated_vi.is_empty() {
             let (bounded_tr, tr_trunc) = truncate_utf8_preview(&translated_vi, cap);
             if tr_trunc {
-                translated_vi = format!(
-                    "{}\n\n[… Đã rút gọn nội dung dài để đồng bộ mượt …]",
-                    bounded_tr
-                );
+                translated_vi = bounded_tr;
+                body_truncated = true;
             }
         }
     }
@@ -5583,6 +5831,8 @@ fn project_message_dto(
         report_summary_action: report_sum.action,
         report_verdict_label: report_sum.verdict_label,
         report_verdict_tone: report_sum.verdict_tone,
+        body_truncated,
+        full_body_bytes,
     }
 }
 
@@ -5649,16 +5899,32 @@ fn project_slot_dto(
             }
         });
 
-    // Cap per-slot serialized messages so real-time sync payloads stay compact on cellular 5G / Cloudflare Tunnel
-    let start_idx = view.messages.len().saturating_sub(MAX_MOBILE_SLOT_MESSAGES);
-    let msg_slice = &view.messages[start_idx..];
+    // Cap per-slot serialized messages (hiding internal DA2 auto-audit logs from Codex chat)
+    let visible_msgs: Vec<&LiveMessage> = view
+        .messages
+        .iter()
+        .filter(|m| {
+            sid != SlotId::Codex || !is_internal_da2_audit_message(&m.message_uid, &m.meta, &m.body)
+        })
+        .collect();
+    let start_idx = visible_msgs.len().saturating_sub(MAX_MOBILE_SLOT_MESSAGES);
+    let msg_slice = &visible_msgs[start_idx..];
     let slice_len = msg_slice.len();
     let messages: Vec<MobileMessageDto> = msg_slice
         .iter()
         .enumerate()
         .map(|(i, m)| {
             let is_recent_tail = i + 2 >= slice_len;
-            project_message_dto(m, sid, active_ws, snap, plan_cache, is_recent_tail)
+            let cap = if is_recent_tail {
+                if sid == SlotId::Codex {
+                    INLINE_RECENT_CHAT_MSG_MAX_BYTES
+                } else {
+                    INLINE_RECENT_SECONDARY_SLOT_MSG_MAX_BYTES
+                }
+            } else {
+                INLINE_OLDER_CHAT_MSG_MAX_BYTES
+            };
+            project_message_dto(m, sid, active_ws, snap, plan_cache, cap)
         })
         .collect();
 
@@ -5896,11 +6162,13 @@ pub fn project_mobile_sync_state(
         refreshing: snap.quota_refreshing,
     };
 
-    // Unified 5-Agent Group Chat timeline (excluding raw `"bridge"` machine governance blobs)
+    // Unified Agent Group Chat timeline (excluding raw `"bridge"` machine blobs and internal DA2 audit cards)
     let mut raw_group: Vec<(SlotId, &LiveMessage)> = Vec::new();
     for &sid in &SlotId::ALL {
         for m in &snap.slot(sid).messages {
-            if m.sender_kind != "bridge" {
+            if m.sender_kind != "bridge"
+                && !is_internal_da2_audit_message(&m.message_uid, &m.meta, &m.body)
+            {
                 raw_group.push((sid, m));
             }
         }
@@ -5914,7 +6182,12 @@ pub fn project_mobile_sync_state(
         .enumerate()
         .map(|(i, (sid, m))| {
             let is_recent_tail = i + 2 >= grp_len;
-            project_message_dto(m, *sid, &selected_proj.workspace_path, snap, plan_cache, is_recent_tail)
+            let cap = if is_recent_tail {
+                INLINE_RECENT_CHAT_MSG_MAX_BYTES
+            } else {
+                INLINE_OLDER_CHAT_MSG_MAX_BYTES
+            };
+            project_message_dto(m, *sid, &selected_proj.workspace_path, snap, plan_cache, cap)
         })
         .collect();
 
@@ -6116,6 +6389,17 @@ pub fn project_mobile_sync_state(
                 completed_steps: single_proj.completed_steps,
                 total_steps: single_proj.total_steps,
                 updated_at: t.updated_at.clone(),
+                created_at_label: format_task_created_short_label(&t.created_at),
+                created_at_full_label: format_task_created_full_label(&t.created_at),
+                display_title: {
+                    let short_dt = format_task_created_short_label(&t.created_at);
+                    let clean_t = humanize_original_step_title(&t.title);
+                    if short_dt.is_empty() {
+                        clean_t
+                    } else {
+                        format!("{} · {}", short_dt, clean_t)
+                    }
+                },
             }
         })
         .collect();
@@ -7749,6 +8033,12 @@ pub fn project_mobile_sync_state(
         completed_steps,
         total_steps,
         workflow_group_title: shared_wf_group.workflow_group_title,
+        created_at_label: active_task
+            .map(|t| format_task_created_short_label(&t.created_at))
+            .unwrap_or_default(),
+        created_at_full_label: active_task
+            .map(|t| format_task_created_full_label(&t.created_at))
+            .unwrap_or_default(),
         passed_steps_count: shared_wf_group.passed_steps_count,
         attention_steps_count: shared_wf_group.attention_steps_count,
         reverify_steps_count: shared_wf_group.reverify_steps_count,
@@ -8095,6 +8385,13 @@ pub fn project_mobile_sync_state(
         v31_mode_suggestion: snap
             .v31
             .last_mode_suggestion
+            .filter(|m| {
+                !matches!(
+                    m,
+                    crate::orchestration::v31_hardening::GeneralChatMode::AdjustPlan
+                        | crate::orchestration::v31_hardening::GeneralChatMode::QualityCheck
+                )
+            })
             .map(|m| m.as_str().to_string())
             .unwrap_or_default(),
         v31_survey_target: if snap.v31.survey_target.trim().is_empty() {
@@ -8737,9 +9034,9 @@ mod item2a_disk_sha_tests {
             created_at_ms: base_ms,
         };
 
-        let dto1 = project_message_dto(&msg1, SlotId::Carbon, ".", &snap, &md_cache, true);
-        let dto2 = project_message_dto(&msg2, SlotId::Carbon, ".", &snap, &md_cache, true);
-        let dto_hist = project_message_dto(&msg_hist, SlotId::Codex, ".", &snap, &md_cache, true);
+        let dto1 = project_message_dto(&msg1, SlotId::Carbon, ".", &snap, &md_cache, INLINE_RECENT_CHAT_MSG_MAX_BYTES);
+        let dto2 = project_message_dto(&msg2, SlotId::Carbon, ".", &snap, &md_cache, INLINE_RECENT_CHAT_MSG_MAX_BYTES);
+        let dto_hist = project_message_dto(&msg_hist, SlotId::Codex, ".", &snap, &md_cache, INLINE_RECENT_CHAT_MSG_MAX_BYTES);
 
         assert_eq!(dto1.sent_time_label, "16/12/2026 · 23:59");
         assert_eq!(dto2.sent_time_label, "17/12/2026 · 00:01");

@@ -12,6 +12,7 @@ export component WorkflowsPage inherits VerticalLayout {
     in property <[DropdownOptionModel]> task-options;
     in property <int> selected-task-index: 0;
     in property <string> selected-task-label: "No active workflow";
+    in property <string> workflow-created-subtitle: "";
     in property <string> task-state-label: "No Active Workflow";
     in property <string> task-state-tone: "gray";
     in property <bool> has-active-task: false;
@@ -89,6 +90,7 @@ export component WorkflowsPage inherits VerticalLayout {
     callback banner-fast-accept-verified();
     callback banner-open-scope-modal();
     callback banner-run-repair-after-scope();
+    callback open-plan-adjustment();
 
     property <float> zoom-scale: root.zoom-percent / 100.0;
     spacing: 10px;
@@ -150,13 +152,15 @@ export component WorkflowsPage inherits VerticalLayout {
                             font-size: 14px;
                             font-weight: 700;
                             color: Theme.text-primary;
-                            overflow: elide;
+                            wrap: word-wrap;
                         }
 
                         Text {
-                            text: I18n.vi
-                                ? "Đổi quy trình tại thanh tiêu đề trên · Lập kế hoạch cùng Codex"
-                                : "Switch workflows from top header · Planned with Codex";
+                            text: root.workflow-created-subtitle != ""
+                                ? root.workflow-created-subtitle
+                                : (I18n.vi
+                                    ? "Đổi quy trình tại thanh tiêu đề trên · Lập kế hoạch cùng Codex"
+                                    : "Switch workflows from top header · Planned with Codex");
                             font-size: 11px;
                             color: Theme.text-muted;
                             overflow: elide;
@@ -218,6 +222,13 @@ export component WorkflowsPage inherits VerticalLayout {
                     height: 29px;
                     spacing: 7px;
                     horizontal-stretch: 0;
+
+                    if root.has-active-task: LightActionButton {
+                        icon: "sparkles";
+                        text: I18n.vi ? "Điều chỉnh kế hoạch" : "Adjust Plan";
+                        enabled: !root.action-busy;
+                        clicked => { root.open-plan-adjustment(); }
+                    }
 
                     SelectDropdown {
                         compact: true;

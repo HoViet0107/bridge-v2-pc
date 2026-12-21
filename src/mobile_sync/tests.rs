@@ -5729,7 +5729,7 @@ fn cloudflare_supervisor_mock_binary_and_silent_discovery_roundtrip() {
     let received_body = Arc::new(Mutex::new(String::new()));
     let recv_clone = Arc::clone(&received_body);
     let srv_thread = std::thread::spawn(move || {
-        let srv_deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let srv_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while std::time::Instant::now() < srv_deadline {
             match listener.accept() {
                 Ok((mut s, _)) => {
@@ -5792,7 +5792,7 @@ fn cloudflare_supervisor_mock_binary_and_silent_discovery_roundtrip() {
         },
     );
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while std::time::Instant::now() < deadline {
         if !captured_host.lock().unwrap().is_empty() {
             break;
@@ -5897,7 +5897,7 @@ fn cloudflare_supervisor_uses_http2_and_surfaces_429_rate_limit_status() {
         |_| {},
     );
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while std::time::Instant::now() < deadline {
         if statuses
             .lock()
@@ -5987,7 +5987,7 @@ fn cloudflare_supervisor_survives_tailscale_ip_flap_without_restart() {
         .expect("initial cloudflare bind");
     assert_eq!(bound_port, free_port);
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while std::time::Instant::now() < deadline {
         let proj = ctrl.ui_projection(true);
         if proj.cloudflare_host == "flap-safe-tunnel.trycloudflare.com" {

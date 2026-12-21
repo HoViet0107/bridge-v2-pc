@@ -596,16 +596,38 @@ export struct StepAttachmentUiItem {
 }
 
 export struct StepTurnHistoryUiItem {
+    turn-id: string,
     time-label: string,
     actor-label: string,
     action-label: string,
     outcome-label: string,
     outcome-tone: string,
     summary: string,
+    analysis-status: string,
+    analysis-agent: string,
+    analysis-text: string,
+}
+
+export struct StreamlinedPermUiItem {
+    item-id: string,
+    kind: string,
+    title: string,
+    actor-label: string,
+    reason-vi: string,
+    selected: bool,
+}
+
+export struct StreamlinedAnalysisUiModel {
+    has-value: bool,
+    status: string,
+    agent-label: string,
+    text: string,
+    updated-at: string,
 }
 
 export struct StreamlinedReplanUiModel {
     has-value: bool,
+    is-generating: bool,
     task-id: string,
     from-step: int,
     old-total: int,

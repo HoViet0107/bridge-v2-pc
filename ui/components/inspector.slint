@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
 import {
     I18n,
     Theme,
@@ -11,7 +11,9 @@ import {
     ScopePathItemModel,
     StepAttachmentUiItem,
     StepTurnHistoryUiItem,
+    StreamlinedAnalysisUiModel,
     StreamlinedCommitUiModel,
+    StreamlinedPermUiItem,
     StreamlinedReplanUiModel,
     V31DefectUiItem,
     V31EvidenceUiItem,
@@ -77,6 +79,11 @@ export component InspectorPanel inherits Rectangle {
     in property <[StepTurnHistoryUiItem]> streamlined-turn-history;
     in property <StreamlinedReplanUiModel> streamlined-replan;
     in property <StreamlinedCommitUiModel> streamlined-commit;
+    in property <[StreamlinedPermUiItem]> streamlined-perm-items;
+    in property <string> streamlined-rejected-perm-summary: "";
+    in property <StreamlinedAnalysisUiModel> streamlined-step-analysis;
+    in-out property <bool> streamlined-replan-composer-open: false;
+    in-out property <string> streamlined-replan-input: "";
 
     // Preserved bindings for app.slint compatibility
     in property <string> v31-business-status-label: "Chưa chạy";
@@ -171,6 +178,13 @@ export component InspectorPanel inherits Rectangle {
     callback streamlined-apply-gitignore();
     callback streamlined-dismiss-commit();
     callback streamlined-open-attachment(string, bool);
+    callback streamlined-analyze-step();
+    callback streamlined-analyze-turn(string);
+    callback streamlined-toggle-perm-item(string);
+    callback streamlined-approve-selected-perms();
+    callback streamlined-reject-perms();
+    callback streamlined-retry-without-rejected();
+    callback streamlined-submit-plan-adjustment(string);
 
     property <bool> show-full-report: false;
     property <bool> show-turn-history: false;
@@ -636,6 +650,51 @@ export component InspectorPanel inherits Rectangle {
                                         }
                                     }
 
+                                    // --- LIGHT READ-ONLY STEP ANALYSIS (Helium / Hydrogen, available on ALL step states!) ---
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        spacing: 6px;
+                                        LightActionButton {
+                                            icon: root.streamlined-step-analysis.status == "loading" ? "refresh" : "sparkles";
+                                            text: root.streamlined-step-analysis.status == "loading"
+                                                ? (I18n.vi ? "Đang phân tích (Helium/Hydrogen)..." : "Analyzing...")
+                                                : (I18n.vi ? "Phân tích bước" : "Analyze Step");
+                                            enabled: root.streamlined-step-analysis.status != "loading";
+                                            clicked => { root.streamlined-analyze-step(); }
+                                        }
+                                    }
+
+                                    if root.streamlined-step-analysis.has-value && root.streamlined-step-analysis.text != "": Rectangle {
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: Theme.accent-blue-border;
+                                        background: #f8fbff;
+                                        VerticalLayout {
+                                            padding: 9px;
+                                            spacing: 4px;
+                                            HorizontalLayout {
+                                                alignment: space-between;
+                                                Text {
+                                                    text: (I18n.vi ? "Phân tích nhanh · " : "Quick Analysis · ") + root.streamlined-step-analysis.agent-label;
+                                                    font-size: 10.5px;
+                                                    font-weight: 700;
+                                                    color: Theme.accent-blue;
+                                                }
+                                                if root.streamlined-step-analysis.updated-at != "": Text {
+                                                    text: root.streamlined-step-analysis.updated-at;
+                                                    font-size: 10px;
+                                                    color: Theme.text-muted;
+                                                }
+                                            }
+                                            Text {
+                                                text: root.streamlined-step-analysis.text;
+                                                font-size: 11px;
+                                                color: Theme.text-primary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
                                     // --- PENDING STEP: 1-click start button when preceding steps finished ---
                                     if root.streamlined-can-start-step && root.streamlined-blocker-case == "": VerticalLayout {
                                         spacing: 6px;
@@ -651,39 +710,146 @@ export component InspectorPanel inherits Rectangle {
                                         }
                                     }
 
-                                    // --- CASE A: Permission / Sensitive Scope Blocker (3 exact buttons, zero chat typing!) ---
+                                    // --- CASE A: Permission / Scope Request Checklist (Selective approve or reject!) ---
                                     if root.streamlined-blocker-case == "permission": VerticalLayout {
                                         spacing: 6px;
+
+                                        if root.streamlined-perm-items.length > 0: VerticalLayout {
+                                            spacing: 5px;
+                                            Text {
+                                                text: (I18n.vi ? "Yêu cầu quyền đang chờ (" : "Pending permissions (") + root.streamlined-perm-items.length + ")";
+                                                font-size: 11px;
+                                                font-weight: 700;
+                                                color: #92400e;
+                                            }
+                                            for pitem in root.streamlined-perm-items: Rectangle {
+                                                border-radius: 7px;
+                                                border-width: 1px;
+                                                border-color: pitem.selected ? Theme.accent-blue-border : Theme.border-subtle;
+                                                background: pitem.selected ? #f0f7ff : Theme.bg-subtle;
+
+                                                HorizontalLayout {
+                                                    padding: 8px;
+                                                    spacing: 8px;
+                                                    Rectangle {
+                                                        width: 16px;
+                                                        height: 16px;
+                                                        y: 2px;
+                                                        border-radius: 4px;
+                                                        border-width: 1.5px;
+                                                        border-color: pitem.selected ? Theme.accent-blue : Theme.border-strong;
+                                                        background: pitem.selected ? Theme.accent-blue : Theme.bg-surface;
+                                                        if pitem.selected: VectorIcon {
+                                                            kind: "check";
+                                                            icon-size: 11px;
+                                                            stroke-color: #ffffff;
+                                                            x: (parent.width - self.width) / 2;
+                                                            y: (parent.height - self.height) / 2;
+                                                        }
+                                                    }
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        min-width: 0px;
+                                                        spacing: 2px;
+                                                        Text {
+                                                            text: pitem.title;
+                                                            font-family: "Consolas";
+                                                            font-size: 10.5px;
+                                                            font-weight: 700;
+                                                            color: Theme.text-primary;
+                                                            wrap: word-wrap;
+                                                        }
+                                                        Text {
+                                                            text: (pitem.actor-label != "" ? (pitem.actor-label + " · ") : "") + pitem.reason-vi;
+                                                            font-size: 10px;
+                                                            color: Theme.text-secondary;
+                                                            wrap: word-wrap;
+                                                        }
+                                                    }
+                                                }
+                                                TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.streamlined-toggle-perm-item(pitem.item-id); }
+                                                }
+                                            }
+                                        }
 
                                         LightActionButton {
                                             wrap-text: true;
                                             icon: root.action-busy ? "refresh" : "check";
                                             text: root.action-busy
                                                 ? (I18n.vi ? "Đang cấp quyền & chạy tiếp..." : "Approving & continuing...")
-                                                : (I18n.vi ? "Cho phép & Chạy tiếp" : "Allow & Continue");
+                                                : (root.streamlined-perm-items.length > 0
+                                                    ? (I18n.vi ? "Phê duyệt mục đã chọn & Tiếp tục" : "Approve Selected & Continue")
+                                                    : (I18n.vi ? "Cho phép & Chạy tiếp" : "Allow & Continue"));
                                             primary: true;
                                             enabled: !root.action-busy;
-                                            clicked => { root.streamlined-approve-and-continue(); }
+                                            clicked => {
+                                                if (root.streamlined-perm-items.length > 0) {
+                                                    root.streamlined-approve-selected-perms();
+                                                } else {
+                                                    root.streamlined-approve-and-continue();
+                                                }
+                                            }
                                         }
 
-                                        HorizontalLayout {
-                                            spacing: 6px;
-                                            LightActionButton {
-                                                wrap-text: true;
-                                                icon: "codex";
-                                                text: I18n.vi ? "Nhờ Codex giải thích" : "Ask Codex to Explain";
-                                                enabled: !root.action-busy;
-                                                clicked => { root.streamlined-explain-permission(); }
-                                            }
-                                            LightActionButton {
-                                                text: I18n.vi ? "Tạm dừng" : "Pause";
-                                                enabled: !root.action-busy;
-                                                clicked => { root.streamlined-pause-step(); }
-                                            }
+                                        LightActionButton {
+                                            wrap-text: true;
+                                            text: I18n.vi ? "Từ chối" : "Reject";
+                                            enabled: !root.action-busy;
+                                            clicked => { root.streamlined-reject-perms(); }
                                         }
                                     }
 
-                                    // --- CASE B: Verification / Code Failure Blocker (Change approach / Force-pass to next step / Forward replan / Pause) ---
+                                    // --- CASE A2: Permission Rejected -> DO NOT auto-run! Show 3 explicit choices ---
+                                    if root.streamlined-blocker-case == "permission_rejected": VerticalLayout {
+                                        spacing: 6px;
+                                        Rectangle {
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: Theme.status-amber-border;
+                                            background: Theme.status-amber-bg;
+                                            VerticalLayout {
+                                                padding: 8px;
+                                                spacing: 3px;
+                                                Text {
+                                                    text: I18n.vi ? "Đã từ chối yêu cầu quyền — Chọn hướng tiếp tục:" : "Permission rejected — Choose next step:";
+                                                    font-size: 11px;
+                                                    font-weight: 700;
+                                                    color: #92400e;
+                                                }
+                                                if root.streamlined-rejected-perm-summary != "": Text {
+                                                    text: root.streamlined-rejected-perm-summary;
+                                                    font-size: 10.5px;
+                                                    color: #78350f;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+                                        LightActionButton {
+                                            wrap-text: true;
+                                            icon: "play";
+                                            text: I18n.vi ? "Bỏ qua bước này & Chạy bước tiếp theo" : "Skip & Run Next Step";
+                                            primary: true;
+                                            enabled: !root.action-busy;
+                                            clicked => { root.streamlined-force-pass(); }
+                                        }
+                                        LightActionButton {
+                                            wrap-text: true;
+                                            icon: "sparkles";
+                                            text: I18n.vi ? "Điều chỉnh kế hoạch" : "Adjust Plan";
+                                            enabled: !root.action-busy;
+                                            clicked => { root.streamlined-replan-composer-open = true; }
+                                        }
+                                        LightActionButton {
+                                            wrap-text: true;
+                                            text: I18n.vi ? "Chạy lại trong phạm vi cũ" : "Retry in Current Scope";
+                                            enabled: !root.action-busy;
+                                            clicked => { root.streamlined-retry-without-rejected(); }
+                                        }
+                                    }
+
+                                    // --- CASE B: Verification / Code Failure Blocker (Change approach / Force-pass / Adjust plan / Pause) ---
                                     if root.streamlined-blocker-case == "verification_failed": VerticalLayout {
                                         spacing: 6px;
 
@@ -710,9 +876,9 @@ export component InspectorPanel inherits Rectangle {
                                             spacing: 6px;
                                             if !root.streamlined-replan.has-value: LightActionButton {
                                                 wrap-text: true;
-                                                text: I18n.vi ? "Sửa lộ trình các bước sau" : "Replan Remaining Steps";
+                                                text: I18n.vi ? "Điều chỉnh kế hoạch" : "Adjust Plan";
                                                 enabled: !root.action-busy;
-                                                clicked => { root.streamlined-propose-replan(); }
+                                                clicked => { root.streamlined-replan-composer-open = true; }
                                             }
                                             LightActionButton {
                                                 text: I18n.vi ? "Tạm dừng" : "Pause";
@@ -832,8 +998,59 @@ export component InspectorPanel inherits Rectangle {
                                 }
                             }
 
-                            // 3. FORWARD-ONLY WORKFLOW REPLAN CARD (Locks completed steps 100%, rewrites only from current step onwards!)
-                            if root.streamlined-replan.has-value: Rectangle {
+                            // 3. IN-PLACE PLAN ADJUSTMENT COMPOSER & PROPOSAL CARD (`Điều chỉnh kế hoạch` directly in this workflow!)
+                            if root.streamlined-replan-composer-open && !root.streamlined-replan.has-value: Rectangle {
+                                border-radius: 10px;
+                                border-width: 1.5px;
+                                border-color: Theme.accent-blue-border;
+                                background: #f8fbff;
+
+                                VerticalLayout {
+                                    padding: 11px;
+                                    spacing: 7px;
+
+                                    Text {
+                                        text: I18n.vi ? "Điều chỉnh kế hoạch (trực tiếp trong quy trình này)" : "Adjust Plan In-Place";
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: I18n.vi
+                                            ? "Các bước đã đạt trước đó sẽ được giữ nguyên 100%. Nhập yêu cầu sửa đổi/bổ sung (hoặc để trống để Codex tự đề xuất):"
+                                            : "Completed steps remain locked. Enter changes or leave blank for Codex to propose:";
+                                        font-size: 10.5px;
+                                        color: Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+                                    LineEdit {
+                                        placeholder-text: I18n.vi ? "Ví dụ: bỏ qua tệp config, tách thành 2 bước nhỏ..." : "Describe adjustments...";
+                                        text <=> root.streamlined-replan-input;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LightActionButton {
+                                            icon: root.streamlined-replan.is-generating ? "refresh" : "sparkles";
+                                            text: root.streamlined-replan.is-generating
+                                                ? (I18n.vi ? "Codex đang lập lộ trình..." : "Generating...")
+                                                : (I18n.vi ? "Tạo đề xuất điều chỉnh" : "Generate Plan");
+                                            primary: true;
+                                            enabled: !root.streamlined-replan.is-generating && !root.action-busy;
+                                            clicked => {
+                                                root.streamlined-submit-plan-adjustment(root.streamlined-replan-input);
+                                                root.streamlined-replan-composer-open = false;
+                                            }
+                                        }
+                                        LightActionButton {
+                                            text: I18n.vi ? "Hủy" : "Cancel";
+                                            clicked => { root.streamlined-replan-composer-open = false; }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.streamlined-replan.has-value || root.streamlined-replan.is-generating: Rectangle {
                                 border-radius: 10px;
                                 border-width: 1.5px;
                                 border-color: Theme.accent-blue-border;
@@ -846,20 +1063,22 @@ export component InspectorPanel inherits Rectangle {
                                     HorizontalLayout {
                                         alignment: space-between;
                                         Text {
-                                            text: I18n.vi
-                                                ? ("Đề xuất sửa lộ trình từ Bước " + root.streamlined-replan.from-step)
-                                                : ("Replan from Step " + root.streamlined-replan.from-step);
+                                            text: root.streamlined-replan.is-generating
+                                                ? (I18n.vi ? "Codex đang điều chỉnh kế hoạch..." : "Adjusting plan...")
+                                                : (I18n.vi
+                                                    ? ("Điều chỉnh kế hoạch từ Bước " + root.streamlined-replan.from-step)
+                                                    : ("Adjust Plan from Step " + root.streamlined-replan.from-step));
                                             font-size: 12px;
                                             font-weight: 700;
                                             color: Theme.text-primary;
                                         }
-                                        PillBadge {
+                                        if root.streamlined-replan.has-value: PillBadge {
                                             text: root.streamlined-replan.old-total + " → " + root.streamlined-replan.new-total + (I18n.vi ? " bước" : " steps");
                                             tone: "blue";
                                         }
                                     }
 
-                                    Text {
+                                    if root.streamlined-replan.reason-vi != "": Text {
                                         text: root.streamlined-replan.reason-vi;
                                         font-size: 11px;
                                         color: Theme.text-primary;
@@ -889,7 +1108,7 @@ export component InspectorPanel inherits Rectangle {
                                         }
                                     }
 
-                                    Rectangle {
+                                    if root.streamlined-replan.has-value: Rectangle {
                                         border-radius: 7px;
                                         border-width: 1px;
                                         border-color: Theme.border-subtle;
@@ -912,17 +1131,17 @@ export component InspectorPanel inherits Rectangle {
                                         }
                                     }
 
-                                    LightActionButton {
+                                    if root.streamlined-replan.has-value: LightActionButton {
                                         wrap-text: true;
                                         icon: "check";
-                                        text: I18n.vi ? "Duyệt lộ trình mới & Chạy tiếp" : "Approve Replan & Continue";
+                                        text: I18n.vi ? "Áp dụng vào quy trình này" : "Apply to This Workflow";
                                         primary: true;
                                         enabled: !root.action-busy;
                                         clicked => { root.streamlined-apply-replan(); }
                                     }
 
                                     LightActionButton {
-                                        text: I18n.vi ? "Giữ lộ trình cũ" : "Keep Current Plan";
+                                        text: I18n.vi ? "Hủy" : "Cancel";
                                         enabled: !root.action-busy;
                                         clicked => { root.streamlined-dismiss-replan(); }
                                     }
@@ -1227,6 +1446,40 @@ export component InspectorPanel inherits Rectangle {
                                                 font-size: 10px;
                                                 color: Theme.text-secondary;
                                                 wrap: word-wrap;
+                                            }
+                                            if th.turn-id != "": HorizontalLayout {
+                                                alignment: start;
+                                                padding-top: 2px;
+                                                LightActionButton {
+                                                    icon: th.analysis-status == "loading" ? "refresh" : "sparkles";
+                                                    text: th.analysis-status == "loading"
+                                                        ? (I18n.vi ? "Đang phân tích..." : "Analyzing...")
+                                                        : (I18n.vi ? "Phân tích lượt" : "Analyze Turn");
+                                                    enabled: th.analysis-status != "loading";
+                                                    clicked => { root.streamlined-analyze-turn(th.turn-id); }
+                                                }
+                                            }
+                                            if th.analysis-text != "": Rectangle {
+                                                border-radius: 6px;
+                                                border-width: 1px;
+                                                border-color: Theme.accent-blue-border;
+                                                background: #f8fbff;
+                                                VerticalLayout {
+                                                    padding: 6px;
+                                                    spacing: 2px;
+                                                    Text {
+                                                        text: (I18n.vi ? "Phân tích · " : "Analysis · ") + th.analysis-agent;
+                                                        font-size: 9.5px;
+                                                        font-weight: 700;
+                                                        color: Theme.accent-blue;
+                                                    }
+                                                    Text {
+                                                        text: th.analysis-text;
+                                                        font-size: 10px;
+                                                        color: Theme.text-primary;
+                                                        wrap: word-wrap;
+                                                    }
+                                                }
                                             }
                                         }
                                     }

@@ -1306,7 +1306,11 @@ impl OrchestrationEngine {
         }
 
         let now = Utc::now().to_rfc3339();
-        let task_id = format!("TASK-{}", &Uuid::new_v4().to_string()[..6].to_uppercase());
+        let task_id = format!(
+            "TASK-{}-{}",
+            chrono::Local::now().format("%Y%m%d-%H%M"),
+            &Uuid::new_v4().simple().to_string()[..4].to_uppercase()
+        );
         let task = OrchestratedTask {
             task_id: task_id.clone(),
             title: clean_title,

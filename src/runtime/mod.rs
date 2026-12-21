@@ -13795,7 +13795,7 @@ impl OrchestrationRuntimeCtx {
         }
     }
 
-    async fn query_codex_da2_readonly(&self, prompt: &str) -> Result<String, String> {
+    pub(super) async fn query_codex_da2_readonly(&self, prompt: &str) -> Result<String, String> {
         #[cfg(test)]
         let maybe_mock = self.test_codex_da2_fn.lock().unwrap().clone();
         #[cfg(not(test))]

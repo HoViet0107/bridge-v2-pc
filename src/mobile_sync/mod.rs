@@ -59,7 +59,6 @@ pub const PAIRING_TTL_MS: i64 = 5 * 60 * 1_000;
 pub const MAX_PAIRING_FAILED_ATTEMPTS: u32 = 5;
 pub const RING_BUFFER_CAPACITY: usize = 512;
 pub const IDEMPOTENCY_CACHE_CAPACITY: usize = 512;
-pub const STREAMING_WS_COALESCE_MS: u64 = 1_200;
 
 fn current_probe_epochs() -> (u64, u64, u64, u64) {
     (
@@ -1335,44 +1334,8 @@ impl MobileSyncController {
             }
             h.last_probe_epochs = cur_epochs;
 
-            // Detect newly added translation errors so mobile users see an amber toast instead of silent failure (when in-app notifications are enabled)
-            let mut all_notifs: Vec<MobileNotificationDto> = notifications.to_vec();
-            if snap.app_settings.notifications_enabled {
-                for (tr_key, err_msg) in &snap.translation_errors {
-                    let is_new = h
-                        .seen_translation_errors
-                        .get(tr_key)
-                        .map(|prev| prev != err_msg)
-                        .unwrap_or(true);
-                    if is_new && !err_msg.trim().is_empty() {
-                        all_notifs.push(MobileNotificationDto {
-                            tone: "amber".to_string(),
-                            title: if vi {
-                                "Chưa dịch được nội dung sang Tiếng Việt".to_string()
-                            } else {
-                                "Vietnamese translation failed".to_string()
-                            },
-                            body: if vi {
-                                "Mở ứng dụng để xem chi tiết hoặc thử dịch lại sau.".to_string()
-                            } else {
-                                err_msg.clone()
-                            },
-                            target_page: if tr_key.starts_with("ev:") {
-                                1
-                            } else if tr_key.starts_with("art:") {
-                                3
-                            } else {
-                                0
-                            },
-                            target_slot: -1,
-                            target_task_id: String::new(),
-                            target_turn_id: String::new(),
-                            target_plan_uid: String::new(),
-                            allow_sound_and_lockscreen: false,
-                        });
-                    }
-                }
-            }
+            // Translation errors are shown inline on the translate button (never pushed as notification bell spam).
+            let all_notifs: Vec<MobileNotificationDto> = notifications.to_vec();
             h.seen_translation_errors = snap.translation_errors.clone();
             let codex_msgs = &snap.slot(SlotId::Codex).messages;
             let next_harvest_key = (
@@ -1386,8 +1349,22 @@ impl MobileSyncController {
             }
 
             let is_milestone = next_fp != h.milestone_fingerprint || !all_notifs.is_empty();
+            let is_active_flow = snap.orchestration.control.active_execution_op_id.is_some()
+                || SlotId::ALL.iter().any(|&sid| {
+                    matches!(
+                        snap.slot(sid).operation_state,
+                        crate::adapters::SlotOperationState::Sending
+                            | crate::adapters::SlotOperationState::Cancelling
+                    )
+                });
             h.milestone_fingerprint = next_fp;
             h.latest_snap = snap;
+
+            // Completion-driven (milestone-only) sync: during mid-stream token deltas with no milestone
+            // or notification, store the latest snapshot silently without bumping `seq_id` or waking WS.
+            if all_notifs.is_empty() && !is_milestone && !state_changed && is_active_flow {
+                return;
+            }
 
             if all_notifs.is_empty() {
                 // M-AUD-10: Zero-overhead lazy fast-path! Defer `project_mobile_sync_state` when Mobile Sync
@@ -1980,7 +1957,7 @@ impl MobileSyncController {
             return;
         }
 
-        // 3B. Authenticated Step Output / Media File Delivery (`GET /api/v1/step-file?task_id=<str>&idx=<usize>`)
+        // 3B. Authenticated Step Output / Media File Delivery (`GET /api/v1/step-file?task_id=<str>&idx=<usize>&rel=<opt>`)
         if req.method.eq_ignore_ascii_case("GET") && req.path == "/api/v1/step-file" {
             let tid = req
                 .query
@@ -1992,6 +1969,11 @@ impl MobileSyncController {
                 .get("idx")
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .unwrap_or(0);
+            let rel_param = req
+                .query
+                .get("rel")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
             let snap = self.runtime.snapshot();
             let Some(task) = snap.orchestration.tasks.iter().find(|t| t.task_id == tid) else {
                 let _ = write_http_json(
@@ -2002,13 +1984,89 @@ impl MobileSyncController {
                 );
                 return;
             };
-            let op_reports: Vec<&str> = snap
+            const MAX_SERVE_BYTES: u64 = 64 * 1024 * 1024;
+            // Fast path: resolve explicit workspace-relative `rel` (strict canonical workspace & media-extension guard!)
+            if let Some(rel) = rel_param {
+                let decoded_rel = rel.replace("%2F", "/").replace("%2f", "/").replace("%20", " ");
+                if !decoded_rel.contains("..") {
+                    if let Ok(canon_ws) = std::fs::canonicalize(&task.workspace_path) {
+                        let cand = PathBuf::from(&task.workspace_path).join(decoded_rel.trim_start_matches('/'));
+                        let fallback_name = Path::new(&decoded_rel)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        let durable_cand = if !fallback_name.is_empty() {
+                            Some(canon_ws.join(".bridge").join("evidence").join(tid).join(fallback_name))
+                        } else {
+                            None
+                        };
+                        let resolved = [Some(cand), durable_cand]
+                            .into_iter()
+                            .flatten()
+                            .find_map(|p| {
+                                let cf = std::fs::canonicalize(&p).ok()?;
+                                if cf.starts_with(&canon_ws) && cf.is_file() {
+                                    let ext = cf.extension()?.to_str()?.to_ascii_lowercase();
+                                    let mime = match ext.as_str() {
+                                        "png" => "image/png",
+                                        "jpg" | "jpeg" => "image/jpeg",
+                                        "webp" => "image/webp",
+                                        "gif" => "image/gif",
+                                        "bmp" => "image/bmp",
+                                        "wav" => "audio/wav",
+                                        "mp3" => "audio/mpeg",
+                                        "m4a" => "audio/mp4",
+                                        "ogg" => "audio/ogg",
+                                        "flac" => "audio/flac",
+                                        "mp4" => "video/mp4",
+                                        "mov" => "video/quicktime",
+                                        "webm" => "video/webm",
+                                        "pdf" => "application/pdf",
+                                        "zip" => "application/zip",
+                                        "csv" => "text/csv; charset=utf-8",
+                                        "log" | "txt" => "text/plain; charset=utf-8",
+                                        _ => return None,
+                                    };
+                                    Some((cf, mime))
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some((cf, mime)) = resolved {
+                            if let Ok(meta) = std::fs::metadata(&cf) {
+                                if meta.len() <= MAX_SERVE_BYTES {
+                                    if let Ok(bytes) = std::fs::read(&cf) {
+                                        let fname = cf.file_name().and_then(|n| n.to_str()).unwrap_or("evidence.bin");
+                                        let _ = write_http_binary(&mut stream, mime, fname, &bytes);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Fallback: aggregate operation evidence summaries, attempt summaries, and matching slot messages
+            let mut op_reports: Vec<String> = snap
                 .orchestration
                 .operations
                 .iter()
                 .filter(|o| o.task_id == tid)
-                .map(|o| o.evidence_summary.as_str())
+                .map(|o| o.evidence_summary.clone())
                 .collect();
+            let op_ids: std::collections::HashSet<&str> = snap
+                .orchestration
+                .operations
+                .iter()
+                .filter(|o| o.task_id == tid)
+                .map(|o| o.operation_id.as_str())
+                .collect();
+            for att in &snap.orchestration.attempts {
+                if op_ids.contains(att.operation_id.as_str()) && !att.outcome_summary.trim().is_empty() {
+                    op_reports.push(att.outcome_summary.clone());
+                }
+            }
+            let op_report_refs: Vec<&str> = op_reports.iter().map(String::as_str).collect();
             let extra_paths: Vec<String> = snap
                 .v31
                 .recovery_sessions
@@ -2019,7 +2077,7 @@ impl MobileSyncController {
             let atts = crate::runtime::streamlined_wf::collect_step_attachments(
                 &task.workspace_path,
                 tid,
-                op_reports,
+                op_report_refs,
                 &extra_paths,
             );
             let Some(att) = atts.get(idx) else {
@@ -2031,7 +2089,6 @@ impl MobileSyncController {
                 );
                 return;
             };
-            const MAX_SERVE_BYTES: u64 = 64 * 1024 * 1024;
             if att.size_bytes > MAX_SERVE_BYTES {
                 let _ = write_http_json(
                     &mut stream,
@@ -2467,7 +2524,6 @@ impl MobileSyncController {
         let push_dev = device_id.clone();
         let push_jh = std::thread::spawn(move || {
             let mut last_sent_seq = initial_seq;
-            let mut last_sent_at = Instant::now();
             let mut last_ping = Instant::now();
             while !push_sd.load(Ordering::SeqCst) && !push_closed.load(Ordering::SeqCst) {
                 if !push_ctrl.is_device_still_paired(&push_dev) {
@@ -2481,43 +2537,34 @@ impl MobileSyncController {
 
                 let should_push_now = {
                     let h = push_ctrl.hub.lock().unwrap();
-                    let wait_dur = if h.seq_id > last_sent_seq {
-                        let is_milestone = h.milestone_seq > last_sent_seq;
-                        let is_active_flow = h
-                            .latest_snap
-                            .orchestration
-                            .control
-                            .active_execution_op_id
-                            .is_some()
-                            || SlotId::ALL.iter().any(|&sid| {
-                                matches!(
-                                    h.latest_snap.slot(sid).operation_state,
-                                    crate::adapters::SlotOperationState::Sending
-                                        | crate::adapters::SlotOperationState::Cancelling
-                                )
-                            });
-                        if is_milestone || !is_active_flow {
-                            Duration::ZERO
-                        } else {
-                            Duration::from_millis(STREAMING_WS_COALESCE_MS)
-                                .saturating_sub(last_sent_at.elapsed())
-                        }
-                    } else {
-                        Duration::from_secs(1)
-                    };
-
-                    if wait_dur.is_zero() {
+                    let is_active_flow = h
+                        .latest_snap
+                        .orchestration
+                        .control
+                        .active_execution_op_id
+                        .is_some()
+                        || SlotId::ALL.iter().any(|&sid| {
+                            matches!(
+                                h.latest_snap.slot(sid).operation_state,
+                                crate::adapters::SlotOperationState::Sending
+                                    | crate::adapters::SlotOperationState::Cancelling
+                            )
+                        });
+                    let is_milestone = h.milestone_seq > last_sent_seq;
+                    // Completion-driven (milestone-only) WS sync: push immediately on milestones/completion
+                    // or idle state updates, never flood partial 1.2s snapshots while an agent is mid-stream!
+                    if h.seq_id > last_sent_seq && (is_milestone || !is_active_flow) {
                         true
                     } else {
                         let (g, _) = push_ctrl
                             .condvar
-                            .wait_timeout(h, wait_dur)
+                            .wait_timeout(h, Duration::from_secs(2))
                             .unwrap();
                         if g.seq_id <= last_sent_seq {
                             false
                         } else {
-                            let is_milestone = g.milestone_seq > last_sent_seq;
-                            let is_active_flow = g
+                            let is_ms = g.milestone_seq > last_sent_seq;
+                            let active = g
                                 .latest_snap
                                 .orchestration
                                 .control
@@ -2530,15 +2577,13 @@ impl MobileSyncController {
                                             | crate::adapters::SlotOperationState::Cancelling
                                     )
                                 });
-                            is_milestone
-                                || !is_active_flow
-                                || last_sent_at.elapsed() >= Duration::from_millis(STREAMING_WS_COALESCE_MS)
+                            is_ms || !active
                         }
                     }
                 };
 
                 if !should_push_now {
-                    if last_ping.elapsed() >= Duration::from_secs(15) {
+                    if last_ping.elapsed() >= Duration::from_secs(20) {
                         last_ping = Instant::now();
                         if let Ok(mut w) = push_writer.lock() {
                             if write_ws_ping(&mut *w, b"hb").is_err() {
@@ -2572,7 +2617,6 @@ impl MobileSyncController {
                     break;
                 }
                 last_sent_seq = cur_seq;
-                last_sent_at = Instant::now();
                 last_ping = Instant::now();
             }
         });
@@ -3759,19 +3803,231 @@ impl MobileSyncController {
                 let msg = rt.streamlined_reconnect_and_continue(&tid, live)?;
                 Ok((msg, Some(json!({"task_id": tid}))))
             }
+            "read_full_message" => {
+                let target_uid = payload
+                    .get("message_uid")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let target_id = payload
+                    .get("message_id")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let mut found: Option<(String, String, String)> = None;
+                for &sid in &SlotId::ALL {
+                    if let Some(m) = snap.slot(sid).messages.iter().find(|m| {
+                        (!target_uid.is_empty() && m.message_uid == target_uid)
+                            || (target_id > 0 && m.id == target_id)
+                    }) {
+                        let clean = if sid == SlotId::Codex && m.body.contains("bridge-plan") {
+                            crate::orchestration::plan::extract_plan_from_markdown(&m.body, &ws).0
+                        } else {
+                            m.body.clone()
+                        };
+                        let tr_key = if !m.message_uid.is_empty() {
+                            format!("msg:{}", m.message_uid)
+                        } else {
+                            format!("msg:{}:{}", sid.id_str(), m.id)
+                        };
+                        let tr = snap
+                            .translations
+                            .get(&tr_key)
+                            .map(|r| r.translated_vi.clone())
+                            .unwrap_or_default();
+                        found = Some((m.message_uid.clone(), clean, tr));
+                        break;
+                    }
+                }
+                if found.is_none() && !target_uid.is_empty() {
+                    for &sid in &SlotId::ALL {
+                        let sess_id = {
+                            let s = snap.slot(sid);
+                            if !s.active_session_id.is_empty() {
+                                &s.active_session_id
+                            } else {
+                                &s.selected_session_id
+                            }
+                        };
+                        if let Ok(rows) = self.store.load_conversation_messages(
+                            sid.default_provider().as_str(),
+                            sess_id,
+                            500,
+                        ) {
+                            if let Some(r) = rows.into_iter().find(|r| r.message_uid == target_uid) {
+                                found = Some((r.message_uid, r.content_md, String::new()));
+                                break;
+                            }
+                        }
+                    }
+                }
+                let Some((uid, body, tr_vi)) = found else {
+                    return Err("Không tìm thấy tin nhắn đầy đủ trong bộ nhớ hoặc lịch sử SQLite.".into());
+                };
+                Ok((
+                    "Đã tải đầy đủ nội dung tin nhắn.".into(),
+                    Some(json!({
+                        "message_uid": uid,
+                        "body": body,
+                        "translated_vi": tr_vi
+                    })),
+                ))
+            }
+            "read_full_turn_report" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let turn_id = payload
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let att_opt = snap
+                    .orchestration
+                    .attempts
+                    .iter()
+                    .find(|a| a.attempt_id == turn_id);
+                let op_lookup = att_opt
+                    .map(|a| a.operation_id.as_str())
+                    .unwrap_or_else(|| turn_id.strip_prefix("op:").unwrap_or(turn_id));
+                let op = snap
+                    .orchestration
+                    .operations
+                    .iter()
+                    .find(|o| o.operation_id == op_lookup || (o.task_id == tid && op_lookup.is_empty()))
+                    .ok_or_else(|| "Không tìm thấy lượt chạy cần mở đầy đủ.".to_string())?;
+                let report = att_opt
+                    .map(|a| {
+                        if !a.outcome_summary.trim().is_empty() {
+                            a.outcome_summary.clone()
+                        } else {
+                            a.error_detail.clone()
+                        }
+                    })
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if !op.evidence_summary.trim().is_empty() {
+                            op.evidence_summary.clone()
+                        } else {
+                            op.blocker_reason.clone()
+                        }
+                    });
+                let ev_key = att_opt
+                    .map(|a| format!("ev_att:{}", a.attempt_id))
+                    .unwrap_or_else(|| format!("ev:{}", op.operation_id));
+                let tr_vi = snap
+                    .translations
+                    .get(&ev_key)
+                    .or_else(|| snap.translations.get(&format!("ev:{}", op.operation_id)))
+                    .map(|r| r.translated_vi.clone())
+                    .unwrap_or_default();
+                Ok((
+                    "Đã tải đầy đủ báo cáo lượt chạy.".into(),
+                    Some(json!({
+                        "turn_id": turn_id,
+                        "report_text": report,
+                        "translated_report_vi": tr_vi,
+                        "prompt_text": op.dispatched_prompt
+                    })),
+                ))
+            }
+            "streamlined_request_plan_adjustment" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let user_req = payload
+                    .get("user_request")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let live = payload
+                    .get("spawn_live_codex")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!cfg!(test));
+                rt.streamlined_request_plan_adjustment(&tid, user_req, live)?;
+                Ok((
+                    "Đang nhờ Codex điều chỉnh kế hoạch dựa trên các bước đã đạt...".into(),
+                    Some(json!({"task_id": tid})),
+                ))
+            }
+            "streamlined_analyze_step" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                rt.streamlined_analyze_step(&tid)?;
+                Ok((
+                    "Đang phân tích bước bằng đặc vụ nhẹ (Helium / Hydrogen)...".into(),
+                    Some(json!({"task_id": tid})),
+                ))
+            }
+            "streamlined_analyze_turn" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let turn_id = payload
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                rt.streamlined_analyze_turn(&tid, &turn_id)?;
+                Ok((
+                    "Đang phân tích lượt chạy bằng đặc vụ nhẹ (Helium / Hydrogen)...".into(),
+                    Some(json!({"task_id": tid, "turn_id": turn_id})),
+                ))
+            }
+            "streamlined_decide_permission_items" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let approve = payload
+                    .get("approve")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let selected_paths: Vec<String> = payload
+                    .get("selected_paths")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let selected_commands: Vec<String> = payload
+                    .get("selected_commands")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let live = payload
+                    .get("spawn_live_turn")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!cfg!(test));
+                let msg = rt.streamlined_decide_permission_items(
+                    &tid,
+                    approve,
+                    selected_paths,
+                    selected_commands,
+                    live,
+                )?;
+                Ok((msg, Some(json!({"task_id": tid, "approved": approve}))))
+            }
+            "streamlined_retry_without_rejected" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let live = payload
+                    .get("spawn_live_turn")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!cfg!(test));
+                let msg = rt.streamlined_retry_without_rejected_permissions(&tid, live)?;
+                Ok((msg, Some(json!({"task_id": tid}))))
+            }
             "streamlined_propose_replan" => {
                 let tid = self.resolve_target_task_id(&snap, payload)?;
                 let dto = rt.streamlined_propose_forward_replan(&tid)?;
                 Ok((
-                    "Codex đã tạo đề xuất sửa lộ trình cho các bước tiếp theo.".into(),
+                    "Codex đã tạo đề xuất điều chỉnh kế hoạch cho các bước tiếp theo.".into(),
                     Some(serde_json::to_value(&dto).unwrap_or_else(|_| json!({}))),
                 ))
             }
             "streamlined_apply_replan" => {
                 let tid = self.resolve_target_task_id(&snap, payload)?;
                 let live = payload
-                    .get("spawn_live_turn")
+                    .get("auto_start")
                     .and_then(Value::as_bool)
+                    .or_else(|| payload.get("spawn_live_turn").and_then(Value::as_bool))
                     .unwrap_or(!cfg!(test));
                 let msg = rt.streamlined_apply_forward_replan(&tid, None, live)?;
                 Ok((msg, Some(json!({"task_id": tid}))))

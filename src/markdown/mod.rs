@@ -1316,12 +1316,12 @@ pub fn parse_markdown_blocks(input: &str) -> Vec<ParsedMdBlock> {
     }
 
     // Bound extreme block counts safely for UI responsiveness
-    if out.len() > 250 {
-        let extra = out.len() - 250;
-        out.truncate(250);
+    if out.len() > 1_500 {
+        let extra = out.len() - 1_500;
+        out.truncate(1_500);
         let mut note = ParsedMdBlock::new("quote");
         note.text = format!(
-            "Rendered first 250 formatted blocks ({} additional blocks truncated for responsiveness; full text preserved in storage).",
+            "Đã hiển thị 1.500 khối nội dung đầu tiên ({} khối còn lại được bảo toàn đầy đủ trong lịch sử).",
             extra
         );
         out.push(note);

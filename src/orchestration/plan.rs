@@ -1707,8 +1707,18 @@ fn is_likely_relative_source_path(candidate: &str) -> bool {
     {
         return false;
     }
+    let file_name = c.rsplit('/').next().unwrap_or(c);
+    let stem = file_name.split('.').next().unwrap_or(file_name);
     if !c.contains('/') {
-        return false;
+        // Allow root-level config/source files like `tsconfig.node.json`, `package.json`, `Cargo.toml`, `.eslintrc.cjs`
+        let bytes = file_name.as_bytes();
+        let starts_ok = bytes.first().is_some_and(|b| b.is_ascii_alphabetic())
+            || (bytes.first() == Some(&b'.') && bytes.get(1).is_some_and(|b| b.is_ascii_alphabetic()));
+        let has_alpha_stem = stem.bytes().any(|b| b.is_ascii_alphabetic())
+            || (file_name.starts_with('.') && file_name[1..].bytes().any(|b| b.is_ascii_alphabetic()));
+        if !starts_ok || !has_alpha_stem {
+            return false;
+        }
     }
     let lower = c.to_ascii_lowercase();
     const ALLOWED_EXTS: &[&str] = &[
@@ -1743,6 +1753,12 @@ fn line_has_explicit_scope_proposal_signal(lower: &str) -> bool {
         "cần sửa",
         "cần bổ sung",
         "cần mở rộng phạm vi",
+        "mở rộng target scope",
+        "target scope",
+        "cần cấp thêm",
+        "cấp thêm quyền",
+        "cấp thêm phạm vi",
+        "xin cấp thêm",
         "cần thêm vào phạm vi",
         "mở rộng phạm vi",
         "bổ sung vào phạm vi",

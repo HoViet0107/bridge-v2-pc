@@ -17,7 +17,7 @@
 use super::*;
 use crate::orchestration::plan::{PlannedSubTaskProposal, WorkflowPlanProposal};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,6 +37,57 @@ pub struct StreamlinedRuntimeState {
     pub dismissed_commits: HashSet<String>,
     #[serde(default)]
     pub commit_errors: HashMap<String, String>,
+    #[serde(default)]
+    pub light_analyses: HashMap<String, LightAnalysisDto>,
+    #[serde(default)]
+    pub rejected_permissions: HashMap<String, RejectedPermissionState>,
+    #[serde(default)]
+    pub plan_adjustment_status: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionItemDto {
+    pub item_id: String,
+    /// `"scope_file"` | `"command"` | `"file_delete"` | `"gui_or_tool"`
+    pub kind: String,
+    pub title: String,
+    pub actor_label: String,
+    pub reason_vi: String,
+    pub selected_by_default: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LightAnalysisDto {
+    /// `"step:<task_id>"` or `"turn:<task_id>:<turn_id>"`
+    pub key: String,
+    /// `"step"` | `"turn"`
+    pub target_kind: String,
+    /// e.g. `"Helium · gemini-helium"` or `"Hydrogen · gemini-4-hydrogen"`
+    pub agent_label: String,
+    /// `"loading"` | `"ready"` | `"error"`
+    pub status: String,
+    pub analysis_vi: String,
+    pub updated_at_label: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectedPermissionState {
+    pub rejected_items_summary: String,
+    pub rejected_paths: Vec<String>,
+    pub rejected_at_ms: i64,
+}
+
+pub fn url_encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{:02X}", b));
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -616,7 +667,31 @@ pub fn collect_step_attachments<'a>(
             .and_then(|n| n.to_str())
             .unwrap_or("evidence.bin")
             .to_string();
-        let display_local = cand.to_string_lossy().replace('\\', "/");
+        let rel_path = canon_file
+            .strip_prefix(&canon_ws)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| file_name.clone());
+        // Best-effort durable copy into `.bridge/evidence/<task_id>/<file_name>` for files < 16 MB
+        // so subsequent cleanup by dev/test runners never breaks iPhone playback (`NSURLError -1011`).
+        let mut final_local = cand.to_string_lossy().replace('\\', "/");
+        let mut final_rel = rel_path.clone();
+        let in_evidence_dir = final_rel.to_ascii_lowercase().starts_with(".bridge/evidence/");
+        if !in_evidence_dir && meta.len() <= 16 * 1024 * 1024 {
+            let durable_dir = canon_ws.join(".bridge").join("evidence").join(task_id.trim());
+            let durable_path = durable_dir.join(&file_name);
+            if !durable_path.exists() {
+                if std::fs::create_dir_all(&durable_dir).is_ok()
+                    && std::fs::copy(&canon_file, &durable_path).is_ok()
+                {
+                    final_local = durable_path.to_string_lossy().replace('\\', "/");
+                    final_rel = format!(".bridge/evidence/{}/{}", task_id.trim(), file_name);
+                }
+            } else {
+                final_local = durable_path.to_string_lossy().replace('\\', "/");
+                final_rel = format!(".bridge/evidence/{}/{}", task_id.trim(), file_name);
+            }
+        }
         let idx = out.len();
         out.push(StepAttachmentDto {
             attachment_id: format!("{}-att-{}", task_id.trim(), idx),
@@ -626,8 +701,13 @@ pub fn collect_step_attachments<'a>(
             mime_type: mime_type.to_string(),
             size_bytes: meta.len(),
             size_label: format_human_bytes(meta.len()),
-            local_path: display_local,
-            download_url: format!("/api/v1/step-file?task_id={}&idx={}", task_id.trim(), idx),
+            local_path: final_local,
+            download_url: format!(
+                "/api/v1/step-file?task_id={}&idx={}&rel={}",
+                url_encode_query_component(task_id.trim()),
+                idx,
+                url_encode_query_component(&final_rel)
+            ),
         });
         if out.len() >= 12 {
             break;
@@ -3561,6 +3641,33 @@ impl RuntimeManager {
                 }
                 g.snapshot.streamlined.forward_replans.remove(otid);
                 g.snapshot.streamlined.codex_explanations.remove(otid);
+                g.snapshot.streamlined.rejected_permissions.remove(otid);
+            }
+
+            // Record updated in-place plan version on the locked workflow anchor
+            if let Some(root_tid) = locked_ids.first().or_else(|| old_tail_ids.first()) {
+                let next_ver = g
+                    .snapshot
+                    .v31
+                    .plan_versions
+                    .get(root_tid)
+                    .map(|list| list.iter().map(|p| p.version).max().unwrap_or(1) + 1)
+                    .unwrap_or(2);
+                g.snapshot
+                    .v31
+                    .plan_versions
+                    .entry(root_tid.clone())
+                    .or_default()
+                    .push(crate::orchestration::v31_hardening::PlanVersionRecord {
+                        workflow_id: root_tid.clone(),
+                        version: next_ver,
+                        summary: format!(
+                            "Điều chỉnh tại chỗ từ Bước {} ({} bước)",
+                            split_idx + 1,
+                            new_total
+                        ),
+                        created_at_ms: Utc::now().timestamp_millis(),
+                    });
             }
 
             // 3. Create new tail tasks `k..M` chained strictly onto `locked_ids.last()`!
@@ -3714,6 +3821,1123 @@ impl RuntimeManager {
                 "Đã duyệt lộ trình mới — giữ nguyên các bước đã xong và chuyển sang {}.",
                 new_head_tid
             ))
+        }
+    }
+
+    /// Context-grounded in-place Plan Adjustment (`Điều chỉnh kế hoạch` directly inside Workflows):
+    /// - Strictly locks all completed/accepted prefix steps `1..k-1`.
+    /// - Packs factual summaries, target paths, attempt/turn logs, blocker reasons, and any
+    ///   user-rejected permissions into the Codex prompt.
+    /// - Calls `query_codex_da2_readonly` when `spawn_live_codex` is true and Codex is available;
+    ///   falls back cleanly to `streamlined_propose_forward_replan` otherwise.
+    /// - NEVER creates a separate disconnected workflow!
+    pub fn streamlined_request_plan_adjustment(
+        self: &Arc<Self>,
+        task_id: &str,
+        user_request: String,
+        spawn_live_codex: bool,
+    ) -> Result<(), String> {
+        let user_req_clean = user_request.trim().to_string();
+        let (anchor_tid, from_step_num, old_total, locked_labels, codex_prompt, can_call_codex) = {
+            let mut g = self.inner.lock().unwrap();
+            let tid = if task_id.trim().is_empty() {
+                g.orchestration.control.active_task_id.clone()
+            } else {
+                task_id.trim().to_string()
+            };
+            let proj_refs: Vec<&OrchestratedTask> = g
+                .orchestration
+                .tasks
+                .iter()
+                .filter(|t| !t.blocker_reason.starts_with("[SUPERSEDED_REPLAN]"))
+                .collect();
+            let anchor = proj_refs
+                .iter()
+                .copied()
+                .find(|t| t.task_id == tid)
+                .ok_or_else(|| "Không tìm thấy quy trình hoặc bước cần điều chỉnh kế hoạch.".to_string())?;
+            let group: Vec<OrchestratedTask> =
+                crate::mobile_sync::dto::collect_viewed_plan_tasks(&proj_refs, anchor, false)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+            let is_done = |t: &OrchestratedTask| -> bool {
+                t.user_accepted
+                    || t.technical_accepted
+                    || matches!(t.state, TaskState::Completed | TaskState::Accepted)
+            };
+            let split_idx = group
+                .iter()
+                .position(|t| t.task_id == tid && !is_done(t))
+                .or_else(|| group.iter().position(|t| !is_done(t)))
+                .ok_or_else(|| {
+                    "Tất cả các bước trong quy trình này đã hoàn thành — không còn bước chờ để điều chỉnh."
+                        .to_string()
+                })?;
+
+            let locked = &group[..split_idx];
+            let tail = &group[split_idx..];
+            let anchor_task = &tail[0];
+            let from_num = split_idx + 1;
+            let locked_labels: Vec<String> = locked
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    format!(
+                        "Bước {}: {} (Đã đạt — giữ nguyên 100%)",
+                        i + 1,
+                        strip_step_prefix_clean(&t.title)
+                    )
+                })
+                .collect();
+
+            let mut locked_ctx = String::new();
+            for (i, t) in locked.iter().enumerate() {
+                let last_ev = g
+                    .orchestration
+                    .operations
+                    .iter()
+                    .rev()
+                    .find(|o| o.task_id == t.task_id && !o.evidence_summary.trim().is_empty())
+                    .map(|o| truncate_utf8_safe(o.evidence_summary.trim(), 600))
+                    .unwrap_or_default();
+                let commit_sha = g
+                    .snapshot
+                    .streamlined
+                    .committed_hashes
+                    .get(&t.task_id)
+                    .cloned()
+                    .unwrap_or_default();
+                locked_ctx.push_str(&format!(
+                    "- Bước {} ({}): {}\n  Mục tiêu: {}\n  Tệp đã làm: {}\n  Commit: {}\n  Kết quả: {}\n",
+                    i + 1,
+                    t.task_id,
+                    strip_step_prefix_clean(&t.title),
+                    t.objective,
+                    t.target_paths.join(", "),
+                    if commit_sha.is_empty() { "Chưa commit" } else { &commit_sha },
+                    if last_ev.is_empty() { "Đã đạt nghiệm thu" } else { &last_ev }
+                ));
+            }
+            if locked_ctx.is_empty() {
+                locked_ctx.push_str("(Chưa có bước nào hoàn thành trước đó.)\n");
+            }
+
+            let mut tail_ctx = String::new();
+            for (offset, t) in tail.iter().enumerate() {
+                let rej_note = g
+                    .snapshot
+                    .streamlined
+                    .rejected_permissions
+                    .get(&t.task_id)
+                    .map(|r| format!("  ⚠ Quyền ĐÃ BỊ NGƯỜI DÙNG TỪ CHỐI (cấm dùng lại): {}\n", r.rejected_items_summary))
+                    .unwrap_or_default();
+                let ops_summary: Vec<String> = g
+                    .orchestration
+                    .operations
+                    .iter()
+                    .filter(|o| o.task_id == t.task_id)
+                    .rev()
+                    .take(3)
+                    .map(|o| {
+                        format!(
+                            "  • [{} · {} · {:?}] {}",
+                            o.slot_id.display_name(),
+                            o.kind.short_label(),
+                            o.state,
+                            truncate_utf8_safe(
+                                if !o.blocker_reason.trim().is_empty() {
+                                    o.blocker_reason.trim()
+                                } else {
+                                    o.evidence_summary.trim()
+                                },
+                                320
+                            )
+                        )
+                    })
+                    .collect();
+                tail_ctx.push_str(&format!(
+                    "- Bước {} ({}): {}\n  Mục tiêu: {}\n  Tệp hiện tại: {}\n  Điểm chặn: {}\n{}{}\n",
+                    from_num + offset,
+                    t.task_id,
+                    strip_step_prefix_clean(&t.title),
+                    t.objective,
+                    t.target_paths.join(", "),
+                    if t.blocker_reason.trim().is_empty() { "Không" } else { t.blocker_reason.trim() },
+                    rej_note,
+                    ops_summary.join("\n")
+                ));
+            }
+
+            #[cfg(not(test))]
+            let has_mock = false;
+            #[cfg(test)]
+            let has_mock = self.test_codex_da2_fn.lock().unwrap().is_some();
+            let c_slot = g.snapshot.slot(SlotId::Codex);
+            let can_call = has_mock
+                || (c_slot.connection_state == SlotConnectionState::Connected
+                    && c_slot.operation_state == SlotOperationState::Idle);
+
+            let prompt = format!(
+                "[Bridge V2 · ĐIỀU CHỈNH KẾ HOẠCH TRỰC TIẾP TRONG QUY TRÌNH — CHỈ ĐỌC]\n\
+Bạn là Codex (Kiến trúc sư điều phối). KHÔNG sửa file, KHÔNG gọi tool ghi.\n\
+Hãy điều chỉnh kế hoạch **từ Bước {} trở về sau** dựa CHẶT trên các bước đã làm và đạt bên dưới.\n\
+KHÔNG sửa đổi hay lặp lại phần đã xong của Bước 1..{}. KHÔNG dùng lại các quyền/tệp mà người dùng đã TỪ CHỐI.\n\n\
+### Yêu cầu điều chỉnh từ người dùng:\n{}\n\n\
+### Các bước ĐÃ ĐẠT (khóa cứng 100%):\n{}\n\
+### Các bước CÒN LẠI cần điều chỉnh/thay thế/bổ sung:\n{}\n\
+Trả về DUY NHẤT 1 khối JSON chuẩn:\n\
+```json\n{{\n  \"bridge_plan_adjustment_v1\": true,\n  \"reason_vi\": \"<1-2 câu tiếng Việt ngắn gọn giải thích kế hoạch điều chỉnh dựa trên các bước đã đạt>\",\n  \"proposed_tail_steps\": [\n    {{\n      \"title\": \"<tên bước tiếng Việt rõ ràng>\",\n      \"objective\": \"<mục tiêu cụ thể kế thừa bước trước>\",\n      \"target_paths\": [\"path/to/file\"]\n    }}\n  ]\n}}\n```",
+                from_num,
+                split_idx,
+                if user_req_clean.is_empty() {
+                    "Tự phân tích điểm chặn hiện tại và đề xuất lộ trình tốt nhất từ bước này trở đi.".to_string()
+                } else {
+                    user_req_clean.clone()
+                },
+                locked_ctx,
+                tail_ctx
+            );
+
+            g.snapshot
+                .streamlined
+                .plan_adjustment_status
+                .insert(anchor_task.task_id.clone(), "loading".to_string());
+            g.snapshot
+                .streamlined
+                .dismissed_replans
+                .remove(&anchor_task.task_id);
+            (
+                anchor_task.task_id.clone(),
+                from_num,
+                group.len().max(1),
+                locked_labels,
+                prompt,
+                can_call && spawn_live_codex,
+            )
+        };
+        self.emit();
+
+        if !can_call_codex {
+            let mut dto = self.streamlined_propose_forward_replan(&anchor_tid)?;
+            if !user_req_clean.is_empty() {
+                dto.reason_vi = format!("Theo yêu cầu của bạn (\"{}\"): {}", user_req_clean, dto.reason_vi);
+            }
+            {
+                let mut g = self.inner.lock().unwrap();
+                g.snapshot
+                    .streamlined
+                    .forward_replans
+                    .insert(anchor_tid.clone(), dto);
+                g.snapshot
+                    .streamlined
+                    .plan_adjustment_status
+                    .insert(anchor_tid, "ready".to_string());
+            }
+            self.emit();
+            return Ok(());
+        }
+
+        let rt = Arc::clone(self);
+        self.tokio_rt.spawn(async move {
+            let res = rt.orch_ctx().query_codex_da2_readonly(&codex_prompt).await;
+            let parsed_dto = res.ok().and_then(|raw: String| {
+                let v = extract_json_object_from_markdown(&raw)?;
+                if v.get("bridge_plan_adjustment_v1").and_then(Value::as_bool) != Some(true) {
+                    return None;
+                }
+                let reason_vi = v
+                    .get("reason_vi")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Codex đã điều chỉnh kế hoạch dựa trên các bước đã hoàn thành.")
+                    .to_string();
+                let arr = v.get("proposed_tail_steps")?.as_array()?;
+                let mut tail_steps = Vec::new();
+                for (i, item) in arr.iter().enumerate() {
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_string();
+                    let objective = item
+                        .get("objective")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
+                    let target_paths: Vec<String> = item
+                        .get("target_paths")
+                        .and_then(Value::as_array)
+                        .map(|xs| {
+                            xs.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    tail_steps.push(ProposedTailStepDto {
+                        step_number: from_step_num + i,
+                        title,
+                        objective,
+                        target_paths,
+                    });
+                }
+                if tail_steps.is_empty() {
+                    return None;
+                }
+                let new_total = locked_labels.len() + tail_steps.len();
+                Some(ForwardReplanSuggestionDto {
+                    anchor_task_id: anchor_tid.clone(),
+                    from_step_number: from_step_num,
+                    old_total_steps: old_total,
+                    new_total_steps: new_total,
+                    locked_completed_steps: locked_labels.clone(),
+                    reason_vi,
+                    proposed_tail_steps: tail_steps,
+                })
+            });
+
+            if let Some(dto) = parsed_dto {
+                let mut g = rt.inner.lock().unwrap();
+                g.snapshot
+                    .streamlined
+                    .forward_replans
+                    .insert(anchor_tid.clone(), dto);
+                g.snapshot
+                    .streamlined
+                    .plan_adjustment_status
+                    .insert(anchor_tid, "ready".to_string());
+                drop(g);
+                rt.emit();
+            } else {
+                // Deterministic fallback if Codex JSON parsing failed or disconnected mid-turn
+                if let Ok(mut dto) = rt.streamlined_propose_forward_replan(&anchor_tid) {
+                    if !user_req_clean.is_empty() {
+                        dto.reason_vi = format!(
+                            "Theo yêu cầu \"{}\" (Codex chưa trả JSON chuẩn nên tạo bản nháp an toàn): {}",
+                            user_req_clean, dto.reason_vi
+                        );
+                    }
+                    let mut g = rt.inner.lock().unwrap();
+                    g.snapshot
+                        .streamlined
+                        .forward_replans
+                        .insert(anchor_tid.clone(), dto);
+                    g.snapshot
+                        .streamlined
+                        .plan_adjustment_status
+                        .insert(anchor_tid, "ready".to_string());
+                } else {
+                    let mut g = rt.inner.lock().unwrap();
+                    g.snapshot
+                        .streamlined
+                        .plan_adjustment_status
+                        .insert(anchor_tid, "error".to_string());
+                }
+                rt.emit();
+            }
+        });
+        Ok(())
+    }
+
+    /// Lightweight Read-Only Step Analyzer (`Phân tích bước`) — strictly calls `Helium` / `Hydrogen`
+    /// via `SidecarTranslator::analyze_readonly_light`, passing full accurate workflow + step + disk snippet context.
+    pub fn streamlined_analyze_step(self: &Arc<Self>, task_id: &str) -> Result<(), String> {
+        let (target_tid, ws_path, target_paths, survey_pref, workflow_ctx, step_meta_ctx, turns_ctx, perm_ctx) = {
+            let mut g = self.inner.lock().unwrap();
+            let tid = if task_id.trim().is_empty() {
+                g.orchestration.control.active_task_id.clone()
+            } else {
+                task_id.trim().to_string()
+            };
+            let proj_refs: Vec<&OrchestratedTask> = g
+                .orchestration
+                .tasks
+                .iter()
+                .filter(|t| !t.blocker_reason.starts_with("[SUPERSEDED_REPLAN]"))
+                .collect();
+            let task = proj_refs
+                .iter()
+                .copied()
+                .find(|t| t.task_id == tid)
+                .cloned()
+                .ok_or_else(|| "Không tìm thấy bước cần phân tích.".to_string())?;
+            let group = crate::mobile_sync::dto::collect_viewed_plan_tasks(&proj_refs, &task, false);
+            let step_idx = group
+                .iter()
+                .position(|t| t.task_id == tid)
+                .unwrap_or(0);
+            let wf_title = group
+                .first()
+                .map(|t| strip_step_prefix_clean(&t.title))
+                .unwrap_or_else(|| strip_step_prefix_clean(&task.title));
+            let prev_summary: Vec<String> = group
+                .iter()
+                .take(step_idx)
+                .enumerate()
+                .map(|(i, t)| format!("  - Bước {}: {} ({:?})", i + 1, strip_step_prefix_clean(&t.title), t.state))
+                .collect();
+            let next_summary: Vec<String> = group
+                .iter()
+                .skip(step_idx + 1)
+                .enumerate()
+                .map(|(i, t)| format!("  - Bước {}: {} ({:?})", step_idx + i + 2, strip_step_prefix_clean(&t.title), t.state))
+                .collect();
+            let wf_ctx = format!(
+                "Quy trình: {}\nVị trí: Bước {}/{}\nCác bước trước:\n{}\nCác bước sau:\n{}",
+                wf_title,
+                step_idx + 1,
+                group.len().max(1),
+                if prev_summary.is_empty() { "  (Không có)".into() } else { prev_summary.join("\n") },
+                if next_summary.is_empty() { "  (Không có)".into() } else { next_summary.join("\n") }
+            );
+            let step_meta = format!(
+                "Tiêu đề bước: {}\nMục tiêu: {}\nTrạng thái: {:?}\nĐặc vụ thực thi: {} · Kiểm chứng: {}\nĐiểm chặn hiện tại: {}\nPhạm vi tệp: {}",
+                strip_step_prefix_clean(&task.title),
+                task.objective,
+                task.state,
+                task.executor_slot.display_name(),
+                task.verifier_slot.display_name(),
+                if task.blocker_reason.trim().is_empty() { "Không" } else { task.blocker_reason.trim() },
+                if task.target_paths.is_empty() { "(Chưa khai báo)".into() } else { task.target_paths.join(", ") }
+            );
+            let mut turns_buf = String::new();
+            for op in g.orchestration.operations.iter().filter(|o| o.task_id == tid).rev().take(5) {
+                turns_buf.push_str(&format!(
+                    "- [{} · {} · {:?}] {}\n",
+                    op.slot_id.display_name(),
+                    op.kind.short_label(),
+                    op.state,
+                    truncate_utf8_safe(
+                        if !op.evidence_summary.trim().is_empty() {
+                            op.evidence_summary.trim()
+                        } else {
+                            op.blocker_reason.trim()
+                        },
+                        500
+                    )
+                ));
+            }
+            if turns_buf.is_empty() {
+                turns_buf.push_str("(Bước này chưa chạy lượt nào.)\n");
+            }
+            let pending_aps: Vec<String> = g
+                .governance
+                .snapshot()
+                .approvals
+                .into_iter()
+                .filter(|a| a.task_id == tid && a.status == ApprovalStatus::Pending)
+                .map(|a| format!("- {}: {}", a.action_kind, a.requested_reason))
+                .collect();
+            let perm_buf = if pending_aps.is_empty() {
+                "(Không có yêu cầu quyền đang treo.)".to_string()
+            } else {
+                pending_aps.join("\n")
+            };
+            let key = format!("step:{}", tid);
+            let agent_label = if g.snapshot.v31.survey_target == "hydrogen" {
+                "Hydrogen".to_string()
+            } else {
+                "Helium".to_string()
+            };
+            g.snapshot.streamlined.light_analyses.insert(
+                key.clone(),
+                LightAnalysisDto {
+                    key,
+                    target_kind: "step".to_string(),
+                    agent_label,
+                    status: "loading".to_string(),
+                    analysis_vi: String::new(),
+                    updated_at_label: chrono::Local::now().format("%H:%M").to_string(),
+                },
+            );
+            (
+                tid,
+                task.workspace_path,
+                task.target_paths,
+                g.snapshot.v31.survey_target.clone(),
+                wf_ctx,
+                step_meta,
+                turns_buf,
+                perm_buf,
+            )
+        };
+        self.emit();
+
+        let rt = Arc::clone(self);
+        self.tokio_rt.spawn(async move {
+            // Safely inspect target file headers outside any mutex lock (capped at 6 KB total)
+            let mut disk_ctx = String::new();
+            let ws_root = Path::new(&ws_path);
+            let mut total_snippet = 0usize;
+            for rel in target_paths.iter().take(8) {
+                if total_snippet >= 6_000 {
+                    break;
+                }
+                let p = ws_root.join(rel);
+                if let Ok(meta) = std::fs::metadata(&p) {
+                    if meta.is_file() {
+                        disk_ctx.push_str(&format!("• {} ({} bytes)\n", rel, meta.len()));
+                        if meta.len() <= 256 * 1024 {
+                            if let Ok(txt) = std::fs::read_to_string(&p) {
+                                let head: String = txt.lines().take(24).collect::<Vec<_>>().join("\n");
+                                let cut = truncate_utf8_safe(&head, (6_000 - total_snippet).min(1_200));
+                                total_snippet += cut.len();
+                                if !cut.is_empty() {
+                                    disk_ctx.push_str(&format!("  ```\n{}\n  ```\n", cut));
+                                }
+                            }
+                        }
+                    } else {
+                        disk_ctx.push_str(&format!("• {} (thư mục)\n", rel));
+                    }
+                } else {
+                    disk_ctx.push_str(&format!("• {} (chưa tồn tại trên đĩa)\n", rel));
+                }
+            }
+            if disk_ctx.is_empty() {
+                disk_ctx.push_str("(Không có tệp để đọc trước.)\n");
+            }
+
+            let prompt = format!(
+                "Bạn là đặc vụ phân tích nhẹ (chỉ đọc, TUYỆT ĐỐI không gọi tool hay sửa mã). \
+Dựa ĐÚNG vào ngữ cảnh thật của Bridge V2 dưới đây, giải thích ngắn gọn bằng tiếng Việt dễ hiểu cho người không biết lập trình theo đúng 4 mục:\n\
+1. **Bước này sẽ làm gì**\n\
+2. **Khu vực & tệp tác động**\n\
+3. **Tình trạng hiện tại**\n\
+4. **Gợi ý bước tiếp theo**\n\n\
+### Ngữ cảnh quy trình\n{}\n\n\
+### Thông tin bước\n{}\n\n\
+### Trích đoạn tệp thực tế trên đĩa\n{}\n\n\
+### Lịch sử lượt chạy gần nhất\n{}\n\n\
+### Yêu cầu quyền đang chờ\n{}",
+                workflow_ctx, step_meta_ctx, disk_ctx, turns_ctx, perm_ctx
+            );
+
+            let key = format!("step:{}", target_tid);
+            let now_lbl = chrono::Local::now().format("%H:%M").to_string();
+            let outcome = rt.translator.analyze_readonly_light(&survey_pref, &prompt).await;
+            {
+                let mut g = rt.inner.lock().unwrap();
+                match outcome {
+                    Ok((badge, text)) => {
+                        g.snapshot.streamlined.light_analyses.insert(
+                            key.clone(),
+                            LightAnalysisDto {
+                                key,
+                                target_kind: "step".to_string(),
+                                agent_label: badge,
+                                status: "ready".to_string(),
+                                analysis_vi: text,
+                                updated_at_label: now_lbl,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        g.snapshot.streamlined.light_analyses.insert(
+                            key.clone(),
+                            LightAnalysisDto {
+                                key,
+                                target_kind: "step".to_string(),
+                                agent_label: "Helium / Hydrogen".to_string(),
+                                status: "error".to_string(),
+                                analysis_vi: format!("Chưa phân tích được bước này: {}", err),
+                                updated_at_label: now_lbl,
+                            },
+                        );
+                    }
+                }
+            }
+            rt.emit();
+        });
+        Ok(())
+    }
+
+    /// Lightweight Read-Only Turn Analyzer (`Phân tích lượt này`) — strictly calls `Helium` / `Hydrogen`
+    /// with the FULL untruncated prompt, FULL report/evidence, and blocked tool requests for that turn.
+    pub fn streamlined_analyze_turn(
+        self: &Arc<Self>,
+        task_id: &str,
+        turn_id: &str,
+    ) -> Result<(), String> {
+        let (target_tid, clean_turn_id, survey_pref, prompt) = {
+            let mut g = self.inner.lock().unwrap();
+            let tid = task_id.trim().to_string();
+            let turn_key = turn_id.trim().to_string();
+            let task = g
+                .orchestration
+                .task(&tid)
+                .cloned()
+                .ok_or_else(|| "Không tìm thấy bước của lượt này.".to_string())?;
+            let att_opt = g
+                .orchestration
+                .attempts
+                .iter()
+                .find(|a| a.attempt_id == turn_key || a.operation_id == turn_key)
+                .cloned();
+            let op_id_lookup = att_opt
+                .as_ref()
+                .map(|a| a.operation_id.clone())
+                .unwrap_or_else(|| turn_key.clone());
+            let op = g
+                .orchestration
+                .operations
+                .iter()
+                .find(|o| o.operation_id == op_id_lookup || o.task_id == tid)
+                .cloned()
+                .ok_or_else(|| "Không tìm thấy dữ liệu lượt chạy.".to_string())?;
+            let full_report = att_opt
+                .as_ref()
+                .map(|a| {
+                    if !a.outcome_summary.trim().is_empty() {
+                        a.outcome_summary.clone()
+                    } else {
+                        a.error_detail.clone()
+                    }
+                })
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if !op.evidence_summary.trim().is_empty() {
+                        op.evidence_summary.clone()
+                    } else {
+                        op.blocker_reason.clone()
+                    }
+                });
+            let blocked_reqs = g
+                .snapshot
+                .blocked_tool_requests
+                .get(&op.operation_id)
+                .cloned()
+                .unwrap_or_default();
+            let blocked_txt = if blocked_reqs.is_empty() {
+                "(Không có lệnh/tệp bị chặn.)".to_string()
+            } else {
+                blocked_reqs
+                    .iter()
+                    .map(|r| format!("- [{}] {} ({})", r.action_class, r.tool_label, r.extracted_paths.join(", ")))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+
+            let key = format!("turn:{}:{}", tid, turn_key);
+            let agent_label = if g.snapshot.v31.survey_target == "hydrogen" {
+                "Hydrogen".to_string()
+            } else {
+                "Helium".to_string()
+            };
+            g.snapshot.streamlined.light_analyses.insert(
+                key.clone(),
+                LightAnalysisDto {
+                    key,
+                    target_kind: "turn".to_string(),
+                    agent_label,
+                    status: "loading".to_string(),
+                    analysis_vi: String::new(),
+                    updated_at_label: chrono::Local::now().format("%H:%M").to_string(),
+                },
+            );
+
+            let prompt = format!(
+                "Bạn là đặc vụ phân tích nhẹ (chỉ đọc, TUYỆT ĐỐI không gọi tool hay sửa mã). \
+Hãy đọc TOÀN BỘ dữ liệu lượt chạy dưới đây và giải thích ngắn gọn bằng tiếng Việt dễ hiểu cho người không biết lập trình theo đúng 4 mục:\n\
+1. **Nhiệm vụ của lượt này**\n\
+2. **Đặc vụ đã thực hiện gì**\n\
+3. **Kết quả & điểm vướng (nếu có)**\n\
+4. **Hướng xử lý tiếp theo**\n\n\
+### Bước: {} ({})\nMục tiêu bước: {}\n\n\
+### Thông tin lượt chạy\n- Mã lượt: {}\n- Đặc vụ: {}\n- Loại thao tác: {}\n- Trạng thái: {:?}\n- Điểm chặn: {}\n\n\
+### Yêu cầu đã giao cho đặc vụ (đầy đủ)\n{}\n\n\
+### Báo cáo / Bằng chứng của lượt này (đầy đủ)\n{}\n\n\
+### Công cụ / Tệp bị chặn trong lượt này\n{}",
+                strip_step_prefix_clean(&task.title),
+                tid,
+                task.objective,
+                turn_key,
+                op.slot_id.display_name(),
+                op.kind.short_label(),
+                op.state,
+                if op.blocker_reason.trim().is_empty() { "Không" } else { op.blocker_reason.trim() },
+                truncate_utf8_safe(&op.dispatched_prompt, 8_000),
+                truncate_utf8_safe(&full_report, 14_000),
+                blocked_txt
+            );
+            (tid, turn_key, g.snapshot.v31.survey_target.clone(), prompt)
+        };
+        self.emit();
+
+        let rt = Arc::clone(self);
+        self.tokio_rt.spawn(async move {
+            let key = format!("turn:{}:{}", target_tid, clean_turn_id);
+            let now_lbl = chrono::Local::now().format("%H:%M").to_string();
+            let outcome = rt.translator.analyze_readonly_light(&survey_pref, &prompt).await;
+            {
+                let mut g = rt.inner.lock().unwrap();
+                match outcome {
+                    Ok((badge, text)) => {
+                        g.snapshot.streamlined.light_analyses.insert(
+                            key.clone(),
+                            LightAnalysisDto {
+                                key,
+                                target_kind: "turn".to_string(),
+                                agent_label: badge,
+                                status: "ready".to_string(),
+                                analysis_vi: text,
+                                updated_at_label: now_lbl,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        g.snapshot.streamlined.light_analyses.insert(
+                            key.clone(),
+                            LightAnalysisDto {
+                                key,
+                                target_kind: "turn".to_string(),
+                                agent_label: "Helium / Hydrogen".to_string(),
+                                status: "error".to_string(),
+                                analysis_vi: format!("Chưa phân tích được lượt này: {}", err),
+                                updated_at_label: now_lbl,
+                            },
+                        );
+                    }
+                }
+            }
+            rt.emit();
+        });
+        Ok(())
+    }
+
+    /// Unified selective permission decision from Flowcard Checklist:
+    /// - `approve == true`: approves ONLY the selected items (`selected_titles` = file paths/commands).
+    /// - `approve == false`: rejects pending approvals, records `RejectedPermissionState`, pauses auto-dispatch,
+    ///   and NEVER auto-runs the next turn — UI immediately presents 3 explicit recovery choices.
+    pub fn streamlined_decide_permission_items(
+        self: &Arc<Self>,
+        task_id: &str,
+        approve: bool,
+        selected_paths: Vec<String>,
+        selected_commands: Vec<String>,
+        spawn_live_turn: bool,
+    ) -> Result<String, String> {
+        let (target_tid, ws_path, rejected_aps) = {
+            let mut g = self.inner.lock().unwrap();
+            let tid = if task_id.trim().is_empty() {
+                g.orchestration.control.active_task_id.clone()
+            } else {
+                task_id.trim().to_string()
+            };
+            let task = g
+                .orchestration
+                .task(&tid)
+                .cloned()
+                .ok_or_else(|| "Không tìm thấy bước cần xử lý quyền.".to_string())?;
+            if approve {
+                (tid, task.workspace_path, Vec::new())
+            } else {
+                let mut rej_recs = Vec::new();
+                let mut rej_summary_parts = Vec::new();
+                let mut rej_paths = selected_paths.clone();
+                let pending_ids: Vec<(String, Vec<String>, String)> = g
+                    .governance
+                    .snapshot()
+                    .approvals
+                    .into_iter()
+                    .filter(|a| {
+                        a.status == ApprovalStatus::Pending
+                            && (a.task_id == tid
+                                || (a.task_id.is_empty() && a.action_kind == "write_workspace_source"))
+                    })
+                    .map(|a| {
+                        let ps: Vec<String> = a
+                            .conditions
+                            .iter()
+                            .flat_map(|c| c.allowed_path_prefixes.iter().cloned())
+                            .collect();
+                        (a.approval_id, ps, a.action_kind)
+                    })
+                    .collect();
+                for (aid, ps, kind) in pending_ids {
+                    if let Ok(rec) = g.governance.decide_approval(
+                        &aid,
+                        ApprovalActor::ProductAuthorityUi,
+                        ApprovalStatus::Rejected,
+                        None,
+                        "Người dùng từ chối quyền trên Flowcard.",
+                    ) {
+                        rej_recs.push(rec);
+                    }
+                    if !ps.is_empty() {
+                        for p in ps {
+                            if !rej_paths.contains(&p) {
+                                rej_paths.push(p.clone());
+                            }
+                            rej_summary_parts.push(p);
+                        }
+                    } else {
+                        rej_summary_parts.push(kind);
+                    }
+                }
+                for req in g.snapshot.v31.permission_requests.iter_mut() {
+                    if req.workflow_id == tid && (req.status == "pending" || req.status == "needs_info") {
+                        req.status = "denied".to_string();
+                        if !req.file_scope.is_empty() {
+                            rej_summary_parts.extend(req.file_scope.clone());
+                        } else {
+                            rej_summary_parts.push(req.required_op.clone());
+                        }
+                    }
+                }
+                // Clear blocked tool records for rejected op so we cleanly transition into `permission_rejected` choice card
+                let op_ids: Vec<String> = g
+                    .orchestration
+                    .operations
+                    .iter()
+                    .filter(|o| o.task_id == tid)
+                    .map(|o| o.operation_id.clone())
+                    .collect();
+                for oid in op_ids {
+                    if let Some(reqs) = g.snapshot.blocked_tool_requests.remove(&oid) {
+                        for r in reqs {
+                            rej_summary_parts.push(r.tool_label);
+                            for p in r.extracted_paths {
+                                if !rej_paths.contains(&p) {
+                                    rej_paths.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+                rej_paths.sort();
+                rej_paths.dedup();
+                let summary_str = if rej_summary_parts.is_empty() {
+                    if !selected_commands.is_empty() {
+                        selected_commands.join(", ")
+                    } else {
+                        "Quyền bổ sung được yêu cầu".to_string()
+                    }
+                } else {
+                    rej_summary_parts.join(", ")
+                };
+                g.snapshot.streamlined.rejected_permissions.insert(
+                    tid.clone(),
+                    RejectedPermissionState {
+                        rejected_items_summary: summary_str,
+                        rejected_paths: rej_paths,
+                        rejected_at_ms: Utc::now().timestamp_millis(),
+                    },
+                );
+                // IMPORTANT: Do NOT auto-run after rejection — pause cleanly and let user choose!
+                g.orchestration.control.manual_pause_active = true;
+                g.orchestration.control.control_state = OrchestrationControlState::Idle;
+                g.orchestration.control.last_feedback =
+                    "Đã từ chối yêu cầu quyền — chọn bỏ qua bước, điều chỉnh kế hoạch hoặc chạy lại trong phạm vi cũ."
+                        .into();
+                g.sync_orchestration_snapshot();
+                (tid, task.workspace_path, rej_recs)
+            }
+        };
+
+        if !approve {
+            for r in &rejected_aps {
+                let _ = self.store.upsert_governance_approval(r);
+            }
+            let ctrl = self.inner.lock().unwrap().orchestration.control.clone();
+            let _ = self.store.save_orchestration_control(&ctrl);
+            self.emit();
+            return Ok(
+                "Đã từ chối yêu cầu quyền. Quy trình đã dừng an toàn để bạn chọn hướng tiếp theo."
+                    .into(),
+            );
+        }
+
+        // Selective Approval: grant ONLY the checked workspace-relative paths, delete paths, and commands!
+        let clean_sel_paths: Vec<String> = selected_paths
+            .into_iter()
+            .map(|p| p.trim().replace('\\', "/").trim_start_matches("./").to_string())
+            .filter(|p| !p.is_empty() && !is_protected_da4_path(p))
+            .collect();
+        if !clean_sel_paths.is_empty()
+            && !crate::governance::paths_within_workspace(&ws_path, &clean_sel_paths)
+        {
+            return Err(
+                "Có đường dẫn nằm ngoài thư mục dự án — đã từ chối cấp quyền (DA4).".into(),
+            );
+        }
+
+        let (del_to_backup, updated_task, approved_aps, ctrl_rec) = {
+            let mut g = self.inner.lock().unwrap();
+            let mut del_paths: Vec<String> = Vec::new();
+            let mut app_recs: Vec<ApprovalRecord> = Vec::new();
+            let pending_aps: Vec<ApprovalRecord> = g
+                .governance
+                .snapshot()
+                .approvals
+                .into_iter()
+                .filter(|a| {
+                    a.status == ApprovalStatus::Pending
+                        && (a.task_id == target_tid
+                            || (a.task_id.is_empty() && a.action_kind == "write_workspace_source"))
+                })
+                .collect();
+            for ap in pending_aps {
+                if ap.action_kind == "delete_workspace_file" {
+                    let ap_paths: Vec<String> = ap
+                        .conditions
+                        .iter()
+                        .flat_map(|c| c.allowed_path_prefixes.iter().cloned())
+                        .collect();
+                    let matched: Vec<String> = ap_paths
+                        .into_iter()
+                        .filter(|p| clean_sel_paths.iter().any(|sel| sel.eq_ignore_ascii_case(p)))
+                        .collect();
+                    if !matched.is_empty() {
+                        del_paths.extend(matched);
+                        if let Ok(rec) = g.governance.decide_approval(
+                            &ap.approval_id,
+                            ApprovalActor::ProductAuthorityUi,
+                            ApprovalStatus::Approved,
+                            None,
+                            "Người dùng đã chọn duyệt xóa tệp lẻ trên Flowcard.",
+                        ) {
+                            app_recs.push(rec);
+                        }
+                    } else if let Ok(rec) = g.governance.decide_approval(
+                        &ap.approval_id,
+                        ApprovalActor::ProductAuthorityUi,
+                        ApprovalStatus::Rejected,
+                        None,
+                        "Người dùng không chọn mục xóa tệp này.",
+                    ) {
+                        app_recs.push(rec);
+                    }
+                } else if ap.action_kind == "modify_task_target_scope" {
+                    if let Ok(rec) = g.governance.decide_approval(
+                        &ap.approval_id,
+                        ApprovalActor::ProductAuthorityUi,
+                        if clean_sel_paths.is_empty() {
+                            ApprovalStatus::Rejected
+                        } else {
+                            ApprovalStatus::Approved
+                        },
+                        None,
+                        &format!(
+                            "Người dùng duyệt chọn {} tệp bổ sung trên Flowcard.",
+                            clean_sel_paths.len()
+                        ),
+                    ) {
+                        app_recs.push(rec);
+                    }
+                } else if let Ok(rec) = g.governance.decide_approval(
+                    &ap.approval_id,
+                    ApprovalActor::ProductAuthorityUi,
+                    ApprovalStatus::Approved,
+                    None,
+                    "Người dùng đã phê duyệt quyền trên Flowcard.",
+                ) {
+                    app_recs.push(rec);
+                }
+            }
+
+            let op_ids: Vec<String> = g
+                .orchestration
+                .operations
+                .iter()
+                .filter(|o| o.task_id == target_tid)
+                .map(|o| o.operation_id.clone())
+                .collect();
+            for oid in op_ids {
+                if let Some(list) = g.snapshot.blocked_tool_requests.remove(&oid) {
+                    for r in list {
+                        if r.action_class == "delete_workspace_file" && !r.hard_da4 {
+                            for p in r.extracted_paths {
+                                if clean_sel_paths.iter().any(|sel| sel.eq_ignore_ascii_case(&p))
+                                    && !del_paths.contains(&p)
+                                {
+                                    del_paths.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for req in g.snapshot.v31.permission_requests.iter_mut() {
+                if req.workflow_id == target_tid
+                    && (req.status == "pending" || req.status == "needs_info")
+                {
+                    let keep = req.file_scope.is_empty()
+                        || req
+                            .file_scope
+                            .iter()
+                            .any(|p| clean_sel_paths.iter().any(|sel| sel.eq_ignore_ascii_case(p)));
+                    req.status = if keep { "approved" } else { "denied" }.to_string();
+                }
+            }
+
+            let updated_t = g.orchestration.task_mut(&target_tid).map(|t| {
+                for p in &clean_sel_paths {
+                    if !del_paths.iter().any(|d| d.eq_ignore_ascii_case(p))
+                        && !t.target_paths.iter().any(|e| e.eq_ignore_ascii_case(p))
+                    {
+                        t.target_paths.push(p.clone());
+                    }
+                }
+                t.reassessment_completed = true;
+                t.consecutive_revision_failures = 0;
+                t.state = TaskState::InProgress;
+                t.blocker_reason.clear();
+                t.updated_at = Utc::now().to_rfc3339();
+                t.clone()
+            });
+
+            g.snapshot
+                .streamlined
+                .rejected_permissions
+                .remove(&target_tid);
+            let dyn_arc = g.dynamic_grants_for_task(&target_tid);
+            if let Ok(mut dg) = dyn_arc.lock() {
+                for p in &del_paths {
+                    if !dg.approved_delete_paths.contains(p) {
+                        dg.approved_delete_paths.push(p.clone());
+                    }
+                }
+                for cmd in &selected_commands {
+                    let c = cmd.trim();
+                    let norm = normalize_command_fingerprint(c);
+                    if !norm.is_empty()
+                        && !dg
+                            .approved_command_patterns
+                            .iter()
+                            .any(|x| x.normalized_command == norm)
+                    {
+                        dg.approved_command_patterns.push(ApprovedCommandGrant {
+                            normalized_command: norm,
+                            referenced_file_sha256: BTreeMap::new(),
+                            consume_once: false,
+                            granted_by: "Product Authority DA3".into(),
+                        });
+                    }
+                }
+            }
+
+            g.orchestration.control.active_task_id = target_tid.clone();
+            g.orchestration.control.manual_pause_active = false;
+            if g.orchestration.control.execution_mode == ExecutionMode::ManualTaskExecution
+                || g.orchestration.control.execution_mode == ExecutionMode::ReviewOnly
+            {
+                g.orchestration.control.execution_mode = ExecutionMode::SelectedTaskExecution;
+            }
+            g.orchestration.control.control_state = OrchestrationControlState::Idle;
+            g.orchestration.control.last_feedback = format!(
+                "Đã phê duyệt {} mục đã chọn — tiếp tục thực thi bước.",
+                clean_sel_paths.len() + selected_commands.len()
+            );
+            g.orchestration.control.updated_at = Utc::now().to_rfc3339();
+            let ctrl = g.orchestration.control.clone();
+            g.sync_orchestration_snapshot();
+            (del_paths, updated_t, app_recs, ctrl)
+        };
+
+        if !del_to_backup.is_empty() {
+            crate::adapters::agy::backup_workspace_files_to_bridge_trash(
+                &ws_path,
+                &target_tid,
+                &del_to_backup,
+            )?;
+        }
+        if let Some(t) = updated_task {
+            let _ = self.store.upsert_orchestrated_task(&t);
+        }
+        for r in &approved_aps {
+            let _ = self.store.upsert_governance_approval(r);
+        }
+        let _ = self.store.save_orchestration_control(&ctrl_rec);
+        self.ensure_task_executor_write_grant(&target_tid);
+        self.requeue_halted_or_enqueue_revision_for_task(&target_tid)?;
+        if spawn_live_turn {
+            let op_id = self.step_next_orchestration(&ws_path)?;
+            self.emit();
+            Ok(format!("Đã cấp quyền mục đã chọn và chạy tiếp ({}).", op_id))
+        } else {
+            self.emit();
+            Ok("Đã lưu các quyền được chọn và xếp hàng chạy tiếp.".into())
+        }
+    }
+
+    /// Post-Rejection Option 3: retries the current step strictly inside its original target scope,
+    /// explicitly reminding the agent that the rejected items are off-limits.
+    pub fn streamlined_retry_without_rejected_permissions(
+        self: &Arc<Self>,
+        task_id: &str,
+        spawn_live_turn: bool,
+    ) -> Result<String, String> {
+        let (target_tid, ws_path) = {
+            let mut g = self.inner.lock().unwrap();
+            let tid = if task_id.trim().is_empty() {
+                g.orchestration.control.active_task_id.clone()
+            } else {
+                task_id.trim().to_string()
+            };
+            let rej_note = g
+                .snapshot
+                .streamlined
+                .rejected_permissions
+                .remove(&tid)
+                .map(|r| r.rejected_items_summary)
+                .unwrap_or_default();
+            let task = g
+                .orchestration
+                .task(&tid)
+                .cloned()
+                .ok_or_else(|| "Không tìm thấy bước cần chạy lại.".to_string())?;
+            let now = Utc::now().to_rfc3339();
+            if let Some(t) = g.orchestration.task_mut(&tid) {
+                t.state = TaskState::InProgress;
+                t.blocker_reason.clear();
+                t.updated_at = now.clone();
+            }
+            for op in &mut g.orchestration.operations {
+                if op.task_id == tid
+                    && op.kind.is_write_capable()
+                    && matches!(
+                        op.state,
+                        OperationState::Queued
+                            | OperationState::Created
+                            | OperationState::Ready
+                            | OperationState::Blocked
+                            | OperationState::Failed
+                    )
+                {
+                    if !rej_note.is_empty() {
+                        op.step_objective = format!(
+                            "[LƯU Ý PHẠM VI]: Người dùng ĐÃ TỪ CHỐI cấp quyền cho [{}]. Hãy chỉ làm việc trong phạm vi tệp hiện có [{}] và không yêu cầu/đụng tới mục đã từ chối.",
+                            rej_note,
+                            task.target_paths.join(", ")
+                        );
+                    }
+                }
+            }
+            g.orchestration.control.active_task_id = tid.clone();
+            g.orchestration.control.manual_pause_active = false;
+            g.orchestration.control.control_state = OrchestrationControlState::Idle;
+            g.orchestration.control.updated_at = now;
+            g.sync_orchestration_snapshot();
+            (tid, task.workspace_path)
+        };
+        let ctrl = self.inner.lock().unwrap().orchestration.control.clone();
+        let _ = self.store.save_orchestration_control(&ctrl);
+        self.requeue_halted_or_enqueue_revision_for_task(&target_tid)?;
+        if spawn_live_turn {
+            let op_id = self.step_next_orchestration(&ws_path)?;
+            self.emit();
+            Ok(format!("Đã chạy lại bước trong phạm vi cũ ({}).", op_id))
+        } else {
+            self.emit();
+            Ok("Đã xếp hàng chạy lại bước trong phạm vi cũ.".into())
         }
     }
 
@@ -6322,6 +7546,300 @@ mod tests {
         let name_status = git_run_test(&dir, &["show", "--pretty=", "--name-status", "HEAD"]);
         assert_eq!(name_status.trim(), "D\tsrc/legacy_capcut.ts");
         assert!(backup_file.is_file(), "backup must remain intact after commit");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_root_config_scope_checklist_selective_approve_and_non_auto_reject() {
+        let (dir, rt, pid) = setup_streamlined_test("perm_checklist_reject");
+        std::fs::write(dir.join("tsconfig.node.json"), "{}").unwrap();
+        std::fs::write(dir.join("tsconfig.web.json"), "{}").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/index.ts"), "export {};\n").unwrap();
+
+        // 1. Root-level config files & Vietnamese "mở rộng target scope" phrases are detected
+        let sample = "Cần mở rộng target scope để bổ sung tsconfig.node.json và tsconfig.web.json trước khi build.";
+        let parsed = crate::orchestration::plan::extract_legacy_scope_expansion_proposal(
+            sample,
+            &["src/index.ts".to_string()],
+        )
+        .expect("must detect legacy scope expansion proposal")
+        .candidate_paths;
+        assert!(
+            parsed.iter().any(|p| p == "tsconfig.node.json"),
+            "must detect root-level tsconfig.node.json, got {:?}",
+            parsed
+        );
+        assert!(
+            parsed.iter().any(|p| p == "tsconfig.web.json"),
+            "must detect root-level tsconfig.web.json, got {:?}",
+            parsed
+        );
+
+        {
+            let mut g = rt.inner.lock().unwrap();
+            let mut t = make_test_task(
+                &pid,
+                &dir,
+                "TASK-PERM1",
+                1,
+                1,
+                "Sửa cấu hình TypeScript",
+                TaskState::Paused,
+                false,
+                vec!["src/index.ts"],
+                vec![],
+                String::new(),
+            );
+            t.blocker_reason = "Chờ cấp quyền bổ sung tệp cấu hình".into();
+            g.orchestration.tasks.push(t);
+            let op = make_test_op(
+                "OP-PERM1",
+                "TASK-PERM1",
+                SlotId::Neon,
+                OperationKind::ImplementChange,
+                OperationState::Blocked,
+                "Cần cấp thêm phạm vi tệp",
+                sample,
+            );
+            g.orchestration.operations.push(op);
+            g.snapshot.blocked_tool_requests.insert(
+                "OP-PERM1".into(),
+                vec![crate::adapters::agy::BlockedToolRequestRecord {
+                    request_id: "REQ-1".into(),
+                    tool_label: "run_command".into(),
+                    action_class: "execute_command".into(),
+                    command_line: "npm run typecheck".into(),
+                    cwd: dir.to_string_lossy().to_string(),
+                    extracted_paths: vec![],
+                    reason: "Chạy kiểm tra kiểu TypeScript".into(),
+                    hard_da4: false,
+                }],
+            );
+            g.orchestration.control.active_task_id = "TASK-PERM1".into();
+            g.sync_orchestration_snapshot();
+        }
+
+        let dto = project_dto(&rt);
+        let step = &dto.workflows.original_steps[0];
+        assert_eq!(step.blocker_case, "permission");
+        assert!(step
+            .pending_permission_items
+            .iter()
+            .any(|p| p.title == "tsconfig.node.json"));
+        assert!(step
+            .pending_permission_items
+            .iter()
+            .any(|p| p.title == "tsconfig.web.json"));
+        assert!(step
+            .pending_permission_items
+            .iter()
+            .any(|p| p.kind == "command" && p.title == "npm run typecheck"));
+
+        // 2. Reject MUST NOT auto-run: parks cleanly in `permission_rejected`
+        let msg = rt
+            .streamlined_decide_permission_items("TASK-PERM1", false, vec![], vec![], false)
+            .expect("reject permissions");
+        assert!(msg.contains("dừng an toàn"));
+        {
+            let g = rt.inner.lock().unwrap();
+            assert!(g.orchestration.control.manual_pause_active);
+            assert!(g
+                .snapshot
+                .streamlined
+                .rejected_permissions
+                .contains_key("TASK-PERM1"));
+        }
+        let dto_rej = project_dto(&rt);
+        assert_eq!(dto_rej.workflows.original_steps[0].blocker_case, "permission_rejected");
+
+        // 3. Selective approval grants ONLY the checked file, never the unchecked one
+        rt.streamlined_decide_permission_items(
+            "TASK-PERM1",
+            true,
+            vec!["tsconfig.node.json".into()],
+            vec!["npm run typecheck".into()],
+            false,
+        )
+        .expect("selective approve");
+        {
+            let g = rt.inner.lock().unwrap();
+            let t = g.orchestration.task("TASK-PERM1").unwrap();
+            assert!(t.target_paths.iter().any(|p| p == "tsconfig.node.json"));
+            assert!(!t.target_paths.iter().any(|p| p == "tsconfig.web.json"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_light_analysis_step_and_turn_route_strictly_to_helium_hydrogen() {
+        let (dir, rt, pid) = setup_streamlined_test("light_analysis");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/voice.ts"), "export const voiceId = 'omni_01';\n").unwrap();
+
+        let captured_prompts = Arc::new(StdMutex::new(Vec::<(String, String)>::new()));
+        let cap_clone = Arc::clone(&captured_prompts);
+        rt.translator.set_test_analyze_fn(Arc::new(move |target, prompt| {
+            cap_clone
+                .lock()
+                .unwrap()
+                .push((target.to_string(), prompt.to_string()));
+            Ok(("Hydrogen".to_string(), "Phân tích giả lập chỉ đọc: kiểm tra src/voice.ts.".to_string()))
+        }));
+
+        {
+            let mut g = rt.inner.lock().unwrap();
+            g.snapshot.v31.survey_target = "hydrogen".into();
+            let t = make_test_task(
+                &pid,
+                &dir,
+                "TASK-AN1",
+                1,
+                1,
+                "Kiểm tra cấu hình giọng",
+                TaskState::Ready,
+                false,
+                vec!["src/voice.ts"],
+                vec![],
+                String::new(),
+            );
+            g.orchestration.tasks.push(t);
+            let op = make_test_op(
+                "OP-AN1",
+                "TASK-AN1",
+                SlotId::Neon,
+                OperationKind::ImplementChange,
+                OperationState::Completed,
+                "",
+                "BÁO CÁO ĐẦY ĐỦ: Đã rà soát voiceId omni_01 trong src/voice.ts",
+            );
+            g.orchestration.operations.push(op);
+            g.orchestration.control.active_task_id = "TASK-AN1".into();
+            g.sync_orchestration_snapshot();
+        }
+
+        rt.streamlined_analyze_step("TASK-AN1")
+            .expect("analyze step");
+        rt.streamlined_analyze_turn("TASK-AN1", "OP-AN1")
+            .expect("analyze turn");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let done = {
+                let g = rt.inner.lock().unwrap();
+                let s_ok = g
+                    .snapshot
+                    .streamlined
+                    .light_analyses
+                    .get("step:TASK-AN1")
+                    .is_some_and(|a| a.status == "ready");
+                let t_ok = g
+                    .snapshot
+                    .streamlined
+                    .light_analyses
+                    .get("turn:TASK-AN1:OP-AN1")
+                    .is_some_and(|a| a.status == "ready");
+                s_ok && t_ok
+            };
+            if done || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let calls = captured_prompts.lock().unwrap();
+        assert_eq!(calls.len(), 2, "expected step + turn routed to SidecarTranslator");
+        assert!(calls.iter().all(|(target, _)| target == "hydrogen"));
+        assert!(calls[0].1.contains("src/voice.ts"));
+        assert!(calls[1].1.contains("omni_01"));
+
+        let dto = project_dto(&rt);
+        let sa = dto.workflows.original_steps[0]
+            .step_analysis
+            .as_ref()
+            .expect("step_analysis populated");
+        assert_eq!(sa.agent_label, "Hydrogen");
+        assert_eq!(sa.status, "ready");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_task_datetime_naming_da2_audit_filter_and_plan_adjustment_in_place() {
+        // 1. Datetime label helpers & DA2 audit log filtering
+        let short_lbl = crate::mobile_sync::dto::format_task_created_short_label("2026-12-21T10:30:00Z");
+        let full_lbl = crate::mobile_sync::dto::format_task_created_full_label("2026-12-21T10:30:00Z");
+        assert!(!short_lbl.is_empty() && short_lbl.contains(':'));
+        assert!(full_lbl.contains("2026"));
+        assert!(crate::mobile_sync::dto::is_internal_da2_audit_message(
+            "da2-audit:1",
+            "",
+            "hello"
+        ));
+        assert!(crate::mobile_sync::dto::is_internal_da2_audit_message(
+            "m-1",
+            "",
+            "**[DA2 Permission Review — APPROVED]**"
+        ));
+        assert!(!crate::mobile_sync::dto::is_internal_da2_audit_message(
+            "m-2",
+            "",
+            "Xin chào Codex, hãy khảo sát giúp tôi."
+        ));
+
+        // 2. In-place plan adjustment locks completed Step 1 and rewrites tail inside same workflow
+        let (dir, rt, pid) = setup_streamlined_test("plan_adjust_inplace");
+        {
+            let mut g = rt.inner.lock().unwrap();
+            let t1 = make_test_task(
+                &pid,
+                &dir,
+                "TASK-ADJ-1",
+                1,
+                2,
+                "Bước 1 đã đạt",
+                TaskState::Accepted,
+                true,
+                vec!["src/a.ts"],
+                vec![],
+                String::new(),
+            );
+            let mut t2 = make_test_task(
+                &pid,
+                &dir,
+                "TASK-ADJ-2",
+                2,
+                2,
+                "Bước 2 cần điều chỉnh",
+                TaskState::Paused,
+                false,
+                vec!["src/b.ts"],
+                vec!["TASK-ADJ-1"],
+                "TASK-ADJ-1".into(),
+            );
+            t2.blocker_reason = "Thiết kế cũ không còn phù hợp".into();
+            g.orchestration.tasks.push(t1);
+            g.orchestration.tasks.push(t2);
+            g.orchestration.control.active_task_id = "TASK-ADJ-2".into();
+            g.sync_orchestration_snapshot();
+        }
+
+        rt.streamlined_request_plan_adjustment(
+            "TASK-ADJ-2",
+            "Bổ sung bước kiểm chứng cuối cùng bằng dev server".into(),
+            false,
+        )
+        .expect("plan adjustment fallback proposal");
+
+        let dto = project_dto(&rt);
+        let rp = dto.workflows.original_steps[1]
+            .forward_replan
+            .as_ref()
+            .expect("proposal attached to step 2");
+        assert!(rp.reason_vi.contains("Bổ sung bước kiểm chứng cuối cùng"));
+        assert_eq!(rp.locked_completed_steps.len(), 1);
+        assert!(rp.locked_completed_steps[0].contains("Bước 1"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

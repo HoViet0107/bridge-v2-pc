@@ -2198,45 +2198,7 @@ export component InteractionPage inherits Rectangle {
                         }
                     }
 
-                    // 3. Kiểm tra chất lượng (chỉ đọc chất lượng & bảo mật)
-                    Rectangle {
-                        height: 25px;
-                        border-radius: 12.5px;
-                        border-width: 1px;
-                        border-color: root.chat-mode == "quality_check" ? Theme.accent-blue : Theme.border-strong;
-                        background: root.chat-mode == "quality_check"
-                            ? (mode-qc-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue)
-                            : (mode-qc-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle);
-
-                        HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 4px;
-                            VectorIcon {
-                                kind: "shield";
-                                icon-size: 11px;
-                                stroke-color: root.chat-mode == "quality_check" ? #ffffff : Theme.accent-blue;
-                                y: (parent.height - self.height) / 2;
-                            }
-                            Text {
-                                text: I18n.vi ? "Kiểm tra chất lượng" : "Quality Check";
-                                font-size: 11px;
-                                font-weight: 700;
-                                color: root.chat-mode == "quality_check" ? #ffffff : Theme.text-primary;
-                                vertical-alignment: center;
-                            }
-                        }
-                        mode-qc-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                root.chat-mode = "quality_check";
-                                root.ask-plan-mode = false;
-                                root.chat-mode-changed("quality_check");
-                            }
-                        }
-                    }
-
-                    // 4. Lập kế hoạch
+                    // 3. Lập kế hoạch (chế độ Kiểm tra chất lượng & Điều chỉnh kế hoạch đã chuyển sang trang Quy trình)
                     Rectangle {
                         height: 25px;
                         border-radius: 12.5px;
@@ -2270,37 +2232,6 @@ export component InteractionPage inherits Rectangle {
                                 root.chat-mode = "plan";
                                 root.ask-plan-mode = true;
                                 root.chat-mode-changed("plan");
-                            }
-                        }
-                    }
-
-                    // 4. Điều chỉnh kế hoạch
-                    Rectangle {
-                        height: 25px;
-                        border-radius: 12.5px;
-                        border-width: 1px;
-                        border-color: root.chat-mode == "adjust_plan" ? Theme.accent-blue : Theme.border-strong;
-                        background: root.chat-mode == "adjust_plan"
-                            ? (mode-adj-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue)
-                            : (mode-adj-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle);
-
-                        HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            Text {
-                                text: I18n.vi ? "Điều chỉnh kế hoạch" : "Adjust Plan";
-                                font-size: 11px;
-                                font-weight: 700;
-                                color: root.chat-mode == "adjust_plan" ? #ffffff : Theme.text-primary;
-                                vertical-alignment: center;
-                            }
-                        }
-                        mode-adj-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                root.chat-mode = "adjust_plan";
-                                root.ask-plan-mode = false;
-                                root.chat-mode-changed("adjust_plan");
                             }
                         }
                     }
@@ -2489,17 +2420,9 @@ export component InteractionPage inherits Rectangle {
                         ? (I18n.vi
                             ? "Chế độ Khảo sát: gửi thẳng tới Hydrogen / Helium (chỉ đọc); khi quay lại Codex lập kế hoạch sẽ tự kế thừa kết quả."
                             : "Survey mode: dispatches directly to Hydrogen / Helium (read-only); Codex automatically inherits findings afterward.")
-                        : root.chat-mode == "quality_check"
-                        ? (I18n.vi
-                            ? "Chế độ Kiểm tra chất lượng: chỉ đọc đối với mã sản phẩm, tạo báo cáo & đề xuất kế hoạch khi có phát hiện (không tự sửa mã)."
-                            : "Quality & Security Check mode: read-only audit, produces persistent report & plan proposal without editing code.")
-                        : root.chat-mode == "adjust_plan"
-                        ? (I18n.vi
-                            ? "Chế độ Điều chỉnh kế hoạch: đề xuất thay đổi cho kế hoạch hiện có (không tự chạy)."
-                            : "Adjust Plan mode: propose changes to an existing plan (no auto-execution).")
                         : (I18n.vi
-                            ? "Chế độ Trao đổi (mặc định): trò chuyện thường, không tự đổi chế độ hay tạo workflow."
-                            : "Exchange mode (default): plain chat, no auto mode-switch or workflow creation.");
+                            ? "Chế độ Trao đổi (mặc định): trò chuyện thường, không tự đổi chế độ hay tạo workflow. Điều chỉnh kế hoạch nằm trong trang Quy trình."
+                            : "Exchange mode (default): plain chat. Plan adjustment lives inside Workflows.");
                     font-size: 11px;
                     color: root.chat-mode == "plan" ? Theme.accent-blue : Theme.text-muted;
                     overflow: elide;
