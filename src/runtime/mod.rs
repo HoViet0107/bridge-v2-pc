@@ -8800,6 +8800,10 @@ impl RuntimeManager {
             ));
         }
 
+        let ws_mutex =
+            crate::runtime::streamlined_wf::workspace_commit_mutex(&task.workspace_path);
+        let _ws_guard = ws_mutex.lock().unwrap_or_else(|e| e.into_inner());
+
         let pre_staged = run_git_local(&task.workspace_path, &["diff", "--cached", "--name-only"])?;
         for line in pre_staged.lines().map(str::trim).filter(|l| !l.is_empty()) {
             if !git_rel_path_matches_targets(line, &task.target_paths) {
@@ -8818,12 +8822,38 @@ impl RuntimeManager {
             ));
         }
 
-        let mut add_args: Vec<String> = vec!["add".into(), "--".into()];
+        let mut index_rollback_guard =
+            crate::runtime::streamlined_wf::GitIndexRollbackGuard::capture(ws_dir)?;
+
+        let mut tracked_targets: Vec<String> = Vec::new();
+        let mut untracked_targets: Vec<String> = Vec::new();
         for tp in &task.target_paths {
-            add_args.push(tp.clone());
+            let norm = tp.trim().replace('\\', "/").trim_start_matches("./").to_string();
+            if norm.is_empty() {
+                continue;
+            }
+            if run_git_local(&task.workspace_path, &["ls-files", "--error-unmatch", "--", &norm])
+                .is_ok()
+            {
+                tracked_targets.push(norm);
+            } else if ws_dir.join(&norm).exists()
+                && run_git_local(&task.workspace_path, &["check-ignore", "-q", "--", &norm]).is_err()
+            {
+                untracked_targets.push(norm);
+            }
         }
-        let add_refs: Vec<&str> = add_args.iter().map(String::as_str).collect();
-        run_git_local(&task.workspace_path, &add_refs)?;
+        if !tracked_targets.is_empty() {
+            let mut add_u_args: Vec<String> = vec!["add".into(), "-u".into(), "--".into()];
+            add_u_args.extend(tracked_targets);
+            let add_u_refs: Vec<&str> = add_u_args.iter().map(String::as_str).collect();
+            run_git_local(&task.workspace_path, &add_u_refs)?;
+        }
+        if !untracked_targets.is_empty() {
+            let mut add_args: Vec<String> = vec!["add".into(), "--".into()];
+            add_args.extend(untracked_targets);
+            let add_refs: Vec<&str> = add_args.iter().map(String::as_str).collect();
+            run_git_local(&task.workspace_path, &add_refs)?;
+        }
 
         let staged_out = run_git_local(&task.workspace_path, &["diff", "--cached", "--name-only"])?;
         let staged_files: Vec<String> = staged_out
@@ -8840,12 +8870,6 @@ impl RuntimeManager {
         }
         for sf in &staged_files {
             if !git_rel_path_matches_targets(sf, &task.target_paths) {
-                let mut reset_args: Vec<String> = vec!["reset".into(), "HEAD".into(), "--".into()];
-                for tp in &task.target_paths {
-                    reset_args.push(tp.clone());
-                }
-                let reset_refs: Vec<&str> = reset_args.iter().map(String::as_str).collect();
-                let _ = run_git_local(&task.workspace_path, &reset_refs);
                 return Err(format!(
                     "VCP fail-closed: staged file '{}' lies outside approved task target_paths {:?}. Commit aborted without modifying working tree.",
                     sf, task.target_paths
@@ -8855,6 +8879,7 @@ impl RuntimeManager {
 
         let commit_msg = format!("vcp({}): {}", task.task_id, task.title);
         run_git_local(&task.workspace_path, &["commit", "-m", &commit_msg])?;
+        index_rollback_guard.mark_committed();
         let commit_hash = run_git_local(&task.workspace_path, &["rev-parse", "--short=12", "HEAD"])
             .unwrap_or_else(|_| "HEAD".into())
             .trim()

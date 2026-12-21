@@ -1559,10 +1559,104 @@ pub fn heal_ghost_index_entries_matching_head(repo: &Path) -> usize {
     ghosts.len()
 }
 
+fn resolve_git_index_path(repo: &Path) -> PathBuf {
+    if let Ok(out) = git_cmd_quiet(repo)
+        .args(["rev-parse", "--git-path", "index"])
+        .output()
+    {
+        if out.status.success() {
+            let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !rel.is_empty() {
+                let p = PathBuf::from(&rel);
+                return if p.is_absolute() { p } else { repo.join(p) };
+            }
+        }
+    }
+    repo.join(".git").join("index")
+}
+
+/// RAII transaction guard for the repository's Git index (`.git/index`).
+/// Snapshots exact index bytes before any staging/healing/hook mutation and restores them
+/// byte-for-byte on Drop unless `mark_committed()` is called after `git commit` succeeds.
+/// Never touches working-tree files on disk.
+pub(crate) struct GitIndexRollbackGuard {
+    index_path: PathBuf,
+    orig_bytes: Option<Vec<u8>>,
+    committed: bool,
+}
+
+impl GitIndexRollbackGuard {
+    pub(crate) fn capture(repo: &Path) -> Result<Self, String> {
+        let index_path = resolve_git_index_path(repo);
+        let orig_bytes = if index_path.exists() {
+            Some(std::fs::read(&index_path).map_err(|e| {
+                format!(
+                    "Không thể chụp bản sao lưu tạm Git index để bảo đảm rollback: {}",
+                    e
+                )
+            })?)
+        } else {
+            None
+        };
+        Ok(Self {
+            index_path,
+            orig_bytes,
+            committed: false,
+        })
+    }
+
+    pub(crate) fn index_dir(&self) -> PathBuf {
+        self.index_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".git"))
+    }
+
+    pub(crate) fn mark_committed(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for GitIndexRollbackGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        match &self.orig_bytes {
+            Some(bytes) => {
+                let tmp = self
+                    .index_path
+                    .with_extension(format!("bridge_rb_{}", Uuid::new_v4().simple()));
+                if std::fs::write(&tmp, bytes).is_ok() {
+                    if std::fs::rename(&tmp, &self.index_path).is_err() {
+                        let _ = std::fs::write(&self.index_path, bytes);
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                } else {
+                    let _ = std::fs::write(&self.index_path, bytes);
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(&self.index_path);
+            }
+        }
+    }
+}
+
+struct CleanDesignatedFile {
+    rel: String,
+    tracked_in_index: bool,
+    in_head: bool,
+}
+
 /// Executes local Git commit strictly for `designated_files` ONLY:
 /// - Never runs `git add .`, `git push`, `git pull`, or `git reset --hard`.
 /// - Automatically excludes generated build/cache junk (`target/`, `__pycache__/`, `node_modules/`, etc.)
 ///   and untracked `.gitignore`-matched paths (so `.future/...` in `target_paths` never triggers exit code 1).
+/// - Stages already-tracked files with `git add -u -- <rel>` so tracked files inside `.gitignore`-matched
+///   directories (e.g. `/scripts/`) commit cleanly without ever adding untracked ignored siblings.
+/// - Protects `.git/index` with `GitIndexRollbackGuard` so any staging/hook/commit failure atomically
+///   restores `.git/index` byte-for-byte while preserving 100% of working-tree source edits.
 /// - Heals ghost `MM` entries in `.git/index` whose working-tree bytes already match `HEAD`.
 /// - If a designated file is ALREADY in `staged` with zero unstaged working-tree edits,
 ///   it is NOT re-added ("nếu có sẵn trong staged thì không cần thêm vào").
@@ -1593,6 +1687,9 @@ pub fn execute_selective_designated_git_commit(
         return Err("Nội dung commit message không được để trống.".into());
     }
 
+    // Arm atomic `.git/index` rollback BEFORE healing ghost entries or touching staging!
+    let mut index_rollback_guard = GitIndexRollbackGuard::capture(repo)?;
+
     // First auto-heal any ghost `MM` index entries where working-tree bytes already match `HEAD`!
     let _ = heal_ghost_index_entries_matching_head(repo);
     let has_head = crate::runtime::commit_luna::git_head_sha(repo).is_ok();
@@ -1604,6 +1701,13 @@ pub fn execute_selective_designated_git_commit(
             .map(|o| o.status.success())
             .unwrap_or(false)
     };
+    let is_in_head = |rel: &str| -> bool {
+        git_cmd_quiet(repo)
+            .args(["ls-tree", "HEAD", "--", rel])
+            .output()
+            .map(|o| o.status.success() && !o.stdout.is_empty())
+            .unwrap_or(false)
+    };
     let is_git_ignored = |rel: &str| -> bool {
         git_cmd_quiet(repo)
             .args(["check-ignore", "-q", "--", rel])
@@ -1613,10 +1717,10 @@ pub fn execute_selective_designated_git_commit(
     };
 
     // Filter out untracked `.gitignore`-matched paths and tracked files that already equal `HEAD`
-    let mut clean_files: Vec<String> = Vec::new();
+    let mut clean_files: Vec<CleanDesignatedFile> = Vec::new();
     for rel in raw_candidates {
-        let tracked = is_tracked(&rel);
-        if !tracked {
+        let tracked_in_index = is_tracked(&rel);
+        if !tracked_in_index {
             if !repo.join(&rel).exists() || is_git_ignored(&rel) {
                 continue;
             }
@@ -1630,7 +1734,12 @@ pub fn execute_selective_designated_git_commit(
                 continue;
             }
         }
-        clean_files.push(rel);
+        let in_head = has_head && is_in_head(&rel);
+        clean_files.push(CleanDesignatedFile {
+            rel,
+            tracked_in_index,
+            in_head,
+        });
     }
     if clean_files.is_empty() {
         return Err(
@@ -1640,14 +1749,14 @@ pub fn execute_selective_designated_git_commit(
     }
 
     let all_staged = crate::runtime::commit_luna::git_staged_paths(repo)?;
-    let designated_set: HashSet<&str> = clean_files.iter().map(|s| s.as_str()).collect();
+    let designated_set: HashSet<&str> = clean_files.iter().map(|f| f.rel.as_str()).collect();
     let has_unrelated_staged = all_staged
         .iter()
         .any(|s| !designated_set.contains(s.as_str()));
 
-    let has_unstaged_diff = |rel: &str| -> bool {
+    let has_unstaged_diff = |rel: &str, tracked_in_index: bool| -> bool {
         let full = repo.join(rel);
-        if !is_tracked(rel) {
+        if !tracked_in_index {
             return full.exists();
         }
         !git_cmd_quiet(repo)
@@ -1659,16 +1768,21 @@ pub fn execute_selective_designated_git_commit(
 
     if !has_unrelated_staged {
         // Fast clean path: `.git/index` has zero unrelated staged files!
-        for rel in &clean_files {
+        for item in &clean_files {
+            let rel = item.rel.as_str();
             let is_in_staged = all_staged.iter().any(|s| s == rel);
-            if is_in_staged && !has_unstaged_diff(rel) {
+            if is_in_staged && !has_unstaged_diff(rel, item.tracked_in_index) {
                 // Already in staged and matches working tree -> DO NOT re-add!
                 continue;
             }
-            let add_out = git_cmd_quiet(repo)
-                .args(["add", "--", rel])
-                .output()
-                .map_err(|e| format!("Lỗi chạy git add cho '{}': {}", rel, e))?;
+            let add_out = if item.tracked_in_index {
+                // Use `-u` so already-tracked files inside `.gitignore`-matched dirs (e.g. `/scripts/`)
+                // stage cleanly without ever adding untracked ignored siblings.
+                git_cmd_quiet(repo).args(["add", "-u", "--", rel]).output()
+            } else {
+                git_cmd_quiet(repo).args(["add", "--", rel]).output()
+            }
+            .map_err(|e| format!("Lỗi chạy git add cho '{}': {}", rel, e))?;
             if !add_out.status.success() {
                 return Err(format_git_failure_clear_vi(
                     &format!("Không thể chuẩn bị tệp '{}'", rel),
@@ -1691,10 +1805,11 @@ pub fn execute_selective_designated_git_commit(
         if !commit_out.status.success() {
             return Err(format_git_failure_clear_vi("Commit thất bại", &commit_out));
         }
+        index_rollback_guard.mark_committed();
     } else {
         // Isolated temporary index path: preserves 100% of unrelated user-staged files in `.git/index`!
-        let tmp_index = repo
-            .join(".git")
+        let tmp_index = index_rollback_guard
+            .index_dir()
             .join(format!("bridge_designated_idx_{}", Uuid::new_v4().simple()));
         let _cleanup = TempFileDropGuard(tmp_index.clone());
 
@@ -1712,9 +1827,10 @@ pub fn execute_selective_designated_git_commit(
             }
         }
 
-        for rel in &clean_files {
+        for item in &clean_files {
+            let rel = item.rel.as_str();
             let is_in_staged = all_staged.iter().any(|s| s == rel);
-            if is_in_staged && !has_unstaged_diff(rel) {
+            if is_in_staged && !has_unstaged_diff(rel, item.tracked_in_index) {
                 // Copy the exact already-staged entry from real index without re-adding from disk!
                 let ls_out = git_cmd_quiet(repo)
                     .args(["ls-files", "--stage", "--", rel])
@@ -1746,11 +1862,39 @@ pub fn execute_selective_designated_git_commit(
                     .args(["update-index", "--force-remove", "--", rel])
                     .output();
             } else {
-                let add_out = git_cmd_quiet(repo)
-                    .env("GIT_INDEX_FILE", &tmp_index)
-                    .args(["add", "--", rel])
-                    .output()
-                    .map_err(|e| format!("Lỗi stage tệp chỉ định '{}': {}", rel, e))?;
+                let add_out = if item.in_head {
+                    // `tmp_index` is seeded from `HEAD`, so `git add -u` updates/deletes tracked files
+                    // even inside `.gitignore`-matched directories without adding untracked siblings.
+                    git_cmd_quiet(repo)
+                        .env("GIT_INDEX_FILE", &tmp_index)
+                        .args(["add", "-u", "--", rel])
+                        .output()
+                } else if item.tracked_in_index {
+                    // Rare `AM` case: brand-new file not yet in `HEAD` that was explicitly tracked in
+                    // real `.git/index` and has unstaged edits on disk.
+                    let full = repo.join(rel);
+                    let is_symlink = std::fs::symlink_metadata(&full)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if full.is_file() || is_symlink {
+                        git_cmd_quiet(repo)
+                            .env("GIT_INDEX_FILE", &tmp_index)
+                            .args(["add", "-f", "--", rel])
+                            .output()
+                    } else {
+                        let _ = git_cmd_quiet(repo)
+                            .env("GIT_INDEX_FILE", &tmp_index)
+                            .args(["update-index", "--force-remove", "--", rel])
+                            .output();
+                        continue;
+                    }
+                } else {
+                    git_cmd_quiet(repo)
+                        .env("GIT_INDEX_FILE", &tmp_index)
+                        .args(["add", "--", rel])
+                        .output()
+                }
+                .map_err(|e| format!("Lỗi stage tệp chỉ định '{}': {}", rel, e))?;
                 if !add_out.status.success() {
                     return Err(format_git_failure_clear_vi(
                         &format!("Không thể chuẩn bị tệp '{}'", rel),
@@ -1772,10 +1916,11 @@ pub fn execute_selective_designated_git_commit(
         // Sync real index ONLY for the committed designated files so unrelated user-staged files remain 100% staged!
         let mut sync_cmd = git_cmd_quiet(repo);
         sync_cmd.args(["reset", "-q", "HEAD", "--"]);
-        for rel in &clean_files {
-            sync_cmd.arg(rel);
+        for item in &clean_files {
+            sync_cmd.arg(&item.rel);
         }
         let _ = sync_cmd.output();
+        index_rollback_guard.mark_committed();
     }
 
     invalidate_commit_probe_cache();
@@ -3449,7 +3594,11 @@ impl RuntimeManager {
             &commit_msg,
         ) {
             Ok(sha) => sha,
-            Err(err) => return Err(self.record_streamlined_commit_error(&target_tid, err)),
+            Err(err) => {
+                drop(_ws_guard);
+                refresh_workspace_git_snapshot_now(&ws_path);
+                return Err(self.record_streamlined_commit_error(&target_tid, err));
+            }
         };
         let short_sha: String = commit_sha.chars().take(8).collect();
         drop(_ws_guard);
@@ -5332,6 +5481,247 @@ mod tests {
         );
         let st_409 = r_409.state.as_ref().expect("409 must include inline state");
         assert_eq!(st_409.domain_revisions.get("workflow"), Some(&rev1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_commit_tracked_file_inside_gitignored_dir_succeeds_without_staging_untracked_siblings() {
+        let (dir, rt, pid) = setup_streamlined_test("tracked_in_gitignored_dir");
+        git_run_test(&dir, &["init"]);
+        git_run_test(&dir, &["config", "user.email", "bridge-test@local"]);
+        git_run_test(&dir, &["config", "user.name", "Bridge Luna Test"]);
+
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        std::fs::write(
+            dir.join("scripts/check-windows-package-resources.mjs"),
+            "export const ok = true;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scripts/check-windows-package-resources.test.mjs"),
+            "export const testV = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/feature.ts"), "export const f = 1;\n").unwrap();
+        std::fs::write(dir.join("notes/personal.md"), "draft v1\n").unwrap();
+        git_run_test(&dir, &["add", "."]);
+        git_run_test(&dir, &["commit", "-m", "initial commit"]);
+
+        // Mirror auto-vidisub `.gitignore` rule `/scripts/`
+        std::fs::write(dir.join(".gitignore"), "state.sqlite*\n/scripts/\n").unwrap();
+        git_run_test(&dir, &["add", ".gitignore"]);
+        git_run_test(&dir, &["commit", "-m", "ignore scripts dir"]);
+
+        // Modify tracked file inside `/scripts/`, create untracked ignored sibling, and edit `src/feature.ts`
+        std::fs::write(
+            dir.join("scripts/check-windows-package-resources.test.mjs"),
+            "export const testV = 2;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scripts/untracked-gpu-pack.mjs"),
+            "export const shouldStayIgnored = true;\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/feature.ts"), "export const f = 2;\n").unwrap();
+
+        let targets = vec![
+            "scripts/check-windows-package-resources.test.mjs".to_string(),
+            "scripts/untracked-gpu-pack.mjs".to_string(),
+            "src/feature.ts".to_string(),
+        ];
+        let manifest = compute_target_files_digest_manifest(
+            &dir.to_string_lossy(),
+            &[
+                "scripts/check-windows-package-resources.test.mjs".to_string(),
+                "src/feature.ts".to_string(),
+            ],
+        )
+        .unwrap();
+        let digest_json = serde_json::to_string(&manifest).unwrap();
+
+        {
+            let mut g = rt.inner.lock().unwrap();
+            let t = make_test_task(
+                &pid,
+                &dir,
+                "TASK-IGN1",
+                1,
+                1,
+                "Cập nhật kiểm thử scripts",
+                TaskState::Completed,
+                true,
+                targets.iter().map(|s| s.as_str()).collect(),
+                vec![],
+                digest_json,
+            );
+            g.orchestration.tasks.push(t);
+            g.orchestration.control.active_task_id = "TASK-IGN1".into();
+            g.sync_orchestration_snapshot();
+        }
+
+        // Case 1: `!has_unrelated_staged` fast path
+        let sha1 = rt
+            .streamlined_execute_designated_commit("TASK-IGN1", Some("fix: tracked script test".into()))
+            .expect("tracked file inside /scripts/ must commit cleanly via git add -u");
+        assert_eq!(sha1, git_run_test(&dir, &["rev-parse", "HEAD"]));
+        let committed1 = git_run_test(&dir, &["show", "--pretty=", "--name-only", "HEAD"]);
+        let mut c1_lines: Vec<&str> = committed1
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        c1_lines.sort();
+        assert_eq!(
+            c1_lines,
+            vec![
+                "scripts/check-windows-package-resources.test.mjs",
+                "src/feature.ts",
+            ]
+        );
+        assert!(dir.join("scripts/untracked-gpu-pack.mjs").exists());
+
+        // Case 2: `has_unrelated_staged` isolated `tmp_index` path
+        std::fs::write(dir.join("notes/personal.md"), "my staged personal note\n").unwrap();
+        git_run_test(&dir, &["add", "notes/personal.md"]);
+        std::fs::write(
+            dir.join("scripts/check-windows-package-resources.test.mjs"),
+            "export const testV = 3;\n",
+        )
+        .unwrap();
+
+        let sha2 = execute_selective_designated_git_commit(
+            &dir,
+            &[
+                "scripts/check-windows-package-resources.test.mjs".to_string(),
+                "scripts/untracked-gpu-pack.mjs".to_string(),
+            ],
+            "fix: update tracked test in ignored scripts dir",
+        )
+        .expect("isolated tmp_index path must commit tracked file inside /scripts/ via git add -u");
+        assert_eq!(sha2, git_run_test(&dir, &["rev-parse", "HEAD"]));
+        let committed2 = git_run_test(&dir, &["show", "--pretty=", "--name-only", "HEAD"]);
+        assert_eq!(
+            committed2.trim(),
+            "scripts/check-windows-package-resources.test.mjs"
+        );
+        // Unrelated user-staged file remains staged!
+        let remaining_staged = git_run_test(&dir, &["diff", "--cached", "--name-only"]);
+        assert_eq!(remaining_staged.trim(), "notes/personal.md");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_commit_failure_rolls_back_git_index_atomically_preserving_working_tree_and_user_staged() {
+        let (dir, _rt, _pid) = setup_streamlined_test("atomic_index_rollback");
+        git_run_test(&dir, &["init"]);
+        git_run_test(&dir, &["config", "user.email", "bridge-test@local"]);
+        git_run_test(&dir, &["config", "user.name", "Bridge Luna Test"]);
+
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        std::fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(dir.join("src/b.ts"), "export const b = 1;\n").unwrap();
+        std::fs::write(dir.join("notes/user_staged.md"), "note v1\n").unwrap();
+        git_run_test(&dir, &["add", "."]);
+        git_run_test(&dir, &["commit", "-m", "initial commit"]);
+
+        // Make unstaged edit + new untracked file (do NOT touch working tree on rollback!)
+        std::fs::write(dir.join("src/a.ts"), "export const a = 2;\n").unwrap();
+        std::fs::write(dir.join("src/b.ts"), "export const b = 2;\n").unwrap();
+        std::fs::write(dir.join("src/new_c.ts"), "export const c = 1;\n").unwrap();
+
+        let head_before = git_run_test(&dir, &["rev-parse", "HEAD"]);
+        let index_path = dir.join(".git/index");
+
+        // Subcase A: `!has_unrelated_staged` fast path where pre-commit hook mutates index and exits 1
+        let clean_index_bytes = std::fs::read(&index_path).unwrap();
+        let hook_path = dir.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook_path,
+            "#!/bin/sh\ngit add src/b.ts\necho 'pre-commit failed intentionally' >&2\nexit 1\n",
+        )
+        .unwrap();
+
+        let err_a = execute_selective_designated_git_commit(
+            &dir,
+            &["src/a.ts".to_string(), "src/new_c.ts".to_string()],
+            "feat: should rollback cleanly",
+        )
+        .expect_err("failing pre-commit hook must return Err");
+        assert!(err_a.contains("pre-commit failed intentionally"));
+        assert_eq!(
+            git_run_test(&dir, &["diff", "--cached", "--name-only"]).trim(),
+            "",
+            "no designated or hook-touched file may remain staged after rollback"
+        );
+        assert_eq!(
+            std::fs::read(&index_path).unwrap(),
+            clean_index_bytes,
+            ".git/index must be restored byte-for-byte after fast-path commit failure"
+        );
+        assert_eq!(git_run_test(&dir, &["rev-parse", "HEAD"]), head_before);
+        // Working tree edits remain 100% intact!
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/a.ts")).unwrap(),
+            "export const a = 2;\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/new_c.ts")).unwrap(),
+            "export const c = 1;\n"
+        );
+
+        // Subcase B: `has_unrelated_staged` isolated `tmp_index` path with failing pre-commit hook
+        std::fs::write(dir.join("notes/user_staged.md"), "user staged v2\n").unwrap();
+        git_run_test(&dir, &["add", "notes/user_staged.md"]);
+        let user_staged_index_bytes = std::fs::read(&index_path).unwrap();
+
+        let err_b = execute_selective_designated_git_commit(
+            &dir,
+            &["src/a.ts".to_string(), "src/new_c.ts".to_string()],
+            "feat: should rollback preserving user staged",
+        )
+        .expect_err("failing pre-commit hook must return Err on isolated index path");
+        assert!(err_b.contains("pre-commit failed intentionally"));
+        assert_eq!(
+            std::fs::read(&index_path).unwrap(),
+            user_staged_index_bytes,
+            ".git/index must be restored byte-for-byte preserving user staged entries"
+        );
+        assert_eq!(
+            git_run_test(&dir, &["diff", "--cached", "--name-only"]).trim(),
+            "notes/user_staged.md"
+        );
+
+        // Remove failing hook -> retry succeeds and commits ONLY `src/a.ts` + `src/new_c.ts`
+        std::fs::remove_file(&hook_path).unwrap();
+        let sha_ok = execute_selective_designated_git_commit(
+            &dir,
+            &["src/a.ts".to_string(), "src/new_c.ts".to_string()],
+            "feat: commit after fixing hook",
+        )
+        .expect("retry after removing failing hook must succeed");
+        assert_eq!(sha_ok, git_run_test(&dir, &["rev-parse", "HEAD"]));
+        let committed = git_run_test(&dir, &["show", "--pretty=", "--name-only", "HEAD"]);
+        let mut c_lines: Vec<&str> = committed
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        c_lines.sort();
+        assert_eq!(c_lines, vec!["src/a.ts", "src/new_c.ts"]);
+        assert_eq!(
+            git_run_test(&dir, &["diff", "--cached", "--name-only"]).trim(),
+            "notes/user_staged.md"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/b.ts")).unwrap(),
+            "export const b = 2;\n"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
