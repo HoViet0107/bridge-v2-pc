@@ -8741,6 +8741,79 @@ fn sync_orchestration_projection(
                 ui.set_streamlined_commit(StreamlinedCommitUiModel::default());
             }
 
+            if !shared_group.steps.is_empty() {
+                let root_tid = shared_group.steps[0].task_id.clone();
+                let group_refs: Vec<&orchestration::OrchestratedTask> = shared_group
+                    .steps
+                    .iter()
+                    .filter_map(|s| orch.tasks.iter().find(|t| t.task_id == s.task_id))
+                    .collect();
+                let base_acc = snap
+                    .streamlined
+                    .workflow_acceptances
+                    .get(&root_tid)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        runtime::streamlined_wf::build_default_acceptance_state("", "", &group_refs)
+                    });
+                let all_terminal_accepted = !group_refs.is_empty()
+                    && group_refs.iter().all(|t| {
+                        matches!(
+                            t.state,
+                            orchestration::TaskState::Accepted | orchestration::TaskState::Completed
+                        )
+                    });
+                let has_started_acceptance = !base_acc.status.is_empty() && base_acc.status != "idle";
+                let all_done = shared_group.total_steps > 0
+                    && shared_group.attention_steps_count == 0
+                    && shared_group.reverify_steps_count == 0
+                    && (shared_group.passed_steps_count >= shared_group.total_steps
+                        || all_terminal_accepted
+                        || has_started_acceptance);
+                let all_user_acc = !shared_group.steps.is_empty()
+                    && shared_group.steps.iter().all(|s| {
+                        orch.tasks
+                            .iter()
+                            .find(|t| t.task_id == s.task_id)
+                            .is_some_and(|t| t.user_accepted)
+                    });
+                let slot_lbl = if base_acc.active_slot_id == "carbon_orchestrator" {
+                    "Carbon Orchestrator"
+                } else {
+                    "Carbon"
+                };
+                ui.set_workflow_acceptance(WorkflowAcceptanceUiModel {
+                    visible: all_done,
+                    acceptance_mode: SharedString::from(if base_acc.acceptance_mode.is_empty() {
+                        "no_dev"
+                    } else {
+                        base_acc.acceptance_mode.as_str()
+                    }),
+                    scenario_vi: SharedString::from(base_acc.scenario_vi.as_str()),
+                    selected_video_id: SharedString::from(if base_acc.selected_video_id.is_empty() {
+                        runtime::streamlined_wf::ACCEPTANCE_VIDEO_0_ID
+                    } else {
+                        base_acc.selected_video_id.as_str()
+                    }),
+                    video0_label: SharedString::from(runtime::streamlined_wf::ACCEPTANCE_VIDEO_0_LABEL),
+                    video1_label: SharedString::from(runtime::streamlined_wf::ACCEPTANCE_VIDEO_1_LABEL),
+                    status: SharedString::from(if base_acc.status.is_empty() {
+                        "idle"
+                    } else {
+                        base_acc.status.as_str()
+                    }),
+                    active_slot_label: SharedString::from(slot_lbl),
+                    progress_line: SharedString::from(base_acc.progress_line.as_str()),
+                    report_markdown: SharedString::from(base_acc.report_markdown.as_str()),
+                    verdict_summary_vi: SharedString::from(base_acc.verdict_summary_vi.as_str()),
+                    evidence_files_count: base_acc.evidence_files_count as i32,
+                    updated_at: SharedString::from(base_acc.updated_at_label.as_str()),
+                    user_accepted: all_user_acc,
+                });
+            } else {
+                ui.set_workflow_acceptance(WorkflowAcceptanceUiModel::default());
+            }
+
             ui.set_inspector_step_targets(SharedString::from(if sp.target_paths.is_empty() {
                 "—".to_string()
             } else {
@@ -8909,6 +8982,7 @@ fn sync_orchestration_projection(
             ui.set_streamlined_turn_history(ModelRc::new(VecModel::from(Vec::<StepTurnHistoryUiItem>::new())));
             ui.set_streamlined_replan(StreamlinedReplanUiModel::default());
             ui.set_streamlined_commit(StreamlinedCommitUiModel::default());
+            ui.set_workflow_acceptance(WorkflowAcceptanceUiModel::default());
         }
         WF_NODES_MODEL.with(|cell| {
             sync_vec_model_in_place(cell, |m| ui.set_workflow_nodes(m), wf_nodes);
@@ -9410,6 +9484,7 @@ fn sync_orchestration_projection(
         ui.set_streamlined_turn_history(ModelRc::new(VecModel::from(Vec::<StepTurnHistoryUiItem>::new())));
         ui.set_streamlined_replan(StreamlinedReplanUiModel::default());
         ui.set_streamlined_commit(StreamlinedCommitUiModel::default());
+        ui.set_workflow_acceptance(WorkflowAcceptanceUiModel::default());
         ui.set_selected_node(empty_workflow_node());
         ui.set_inspector_step_heading(SharedString::from(if vi {
             "Bước đang chọn"
@@ -12678,8 +12753,14 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
-        ui.on_chat_mode_changed(move |_mode| {
+        ui.on_chat_mode_changed(move |mode| {
+            if mode.as_str() == "survey" {
+                rt.v31_set_survey_target("auto");
+            }
             if let Some(ui) = ui_weak.upgrade() {
+                if mode.as_str() == "survey" {
+                    ui.set_interaction_survey_target(SharedString::from("auto"));
+                }
                 let snap = rt.snapshot();
                 sync_interaction_projection_after_mode_or_target(&ui, &snap);
             }
@@ -12688,9 +12769,15 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
-        ui.on_accept_mode_suggestion(move |_m| {
+        ui.on_accept_mode_suggestion(move |m| {
             rt.v31_clear_mode_suggestion();
+            if m.as_str() == "survey" {
+                rt.v31_set_survey_target("auto");
+            }
             if let Some(ui) = ui_weak.upgrade() {
+                if m.as_str() == "survey" {
+                    ui.set_interaction_survey_target(SharedString::from("auto"));
+                }
                 let snap = rt.snapshot();
                 sync_v31_projection(&ui, &snap);
                 sync_interaction_projection_after_mode_or_target(&ui, &snap);
@@ -13694,6 +13781,47 @@ fn main() -> Result<(), slint::PlatformError> {
                     show_action_toast(&ui, "error", "Không thể điều chỉnh kế hoạch", &err);
                 } else {
                     show_action_toast(&ui, "info", "Đang điều chỉnh kế hoạch", "Codex đang lập lộ trình mới dựa trên các bước đã đạt...");
+                }
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_select_acceptance_video(move |vid| {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                if let Err(err) = rt.streamlined_select_acceptance_video(&tid, vid.as_str()) {
+                    show_action_toast(&ui, "error", "Không thể chọn video mẫu", &err);
+                }
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_run_carbon_acceptance(move |force_dev_video| {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                let vid = ui.get_workflow_acceptance().selected_video_id.to_string();
+                let ov = if vid.trim().is_empty() {
+                    None
+                } else {
+                    Some(vid.as_str())
+                };
+                match rt.streamlined_run_carbon_acceptance_test(&tid, ov, force_dev_video) {
+                    Ok(msg) => show_action_toast(&ui, "info", "Carbon đang kiểm thử nghiệm thu", &msg),
+                    Err(err) => show_action_toast(&ui, "error", "Không thể chạy kiểm thử", &err),
+                }
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_confirm_workflow_acceptance(move || {
+                let Some(ui) = ui_weak.upgrade() else { return; };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                match rt.streamlined_confirm_workflow_acceptance(&tid) {
+                    Ok(msg) => show_action_toast(&ui, "success", "Đã nghiệm thu quy trình", &msg),
+                    Err(err) => show_action_toast(&ui, "error", "Chưa thể nghiệm thu", &err),
                 }
             });
         }

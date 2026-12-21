@@ -13,6 +13,7 @@ import {
     StepTurnHistoryUiItem,
     StreamlinedAnalysisUiModel,
     StreamlinedCommitUiModel,
+    WorkflowAcceptanceUiModel,
     StreamlinedPermUiItem,
     StreamlinedReplanUiModel,
     V31DefectUiItem,
@@ -82,6 +83,7 @@ export component InspectorPanel inherits Rectangle {
     in property <[StreamlinedPermUiItem]> streamlined-perm-items;
     in property <string> streamlined-rejected-perm-summary: "";
     in property <StreamlinedAnalysisUiModel> streamlined-step-analysis;
+    in property <WorkflowAcceptanceUiModel> workflow-acceptance;
     in-out property <bool> streamlined-replan-composer-open: false;
     in-out property <string> streamlined-replan-input: "";
 
@@ -185,8 +187,12 @@ export component InspectorPanel inherits Rectangle {
     callback streamlined-reject-perms();
     callback streamlined-retry-without-rejected();
     callback streamlined-submit-plan-adjustment(string);
+    callback streamlined-select-acceptance-video(string);
+    callback streamlined-run-carbon-acceptance(bool);
+    callback streamlined-confirm-workflow-acceptance();
 
     property <bool> show-full-report: false;
+    property <bool> show-acceptance-report: false;
     property <bool> show-turn-history: false;
     property <bool> show-tech-details: false;
 
@@ -1144,6 +1150,191 @@ export component InspectorPanel inherits Rectangle {
                                         text: I18n.vi ? "Hủy" : "Cancel";
                                         enabled: !root.action-busy;
                                         clicked => { root.streamlined-dismiss-replan(); }
+                                    }
+                                }
+                            }
+
+                            // 3b. CODEX-PLANNED WORKFLOW ACCEPTANCE & REAL CARBON DEV VERIFICATION
+                            if root.workflow-acceptance.visible: Rectangle {
+                                border-radius: 10px;
+                                border-width: 1.5px;
+                                border-color: root.workflow-acceptance.user-accepted || root.workflow-acceptance.status == "passed"
+                                    ? Theme.status-green-border
+                                    : root.workflow-acceptance.status == "failed"
+                                        ? Theme.status-red-border
+                                        : Theme.accent-blue-border;
+                                background: root.workflow-acceptance.user-accepted || root.workflow-acceptance.status == "passed"
+                                    ? Theme.status-green-bg
+                                    : root.workflow-acceptance.status == "failed"
+                                        ? Theme.status-red-bg
+                                        : #f8fbff;
+
+                                VerticalLayout {
+                                    padding: 11px;
+                                    spacing: 7px;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: 6px;
+                                        Text {
+                                            text: I18n.vi ? "Nghiệm thu & Kiểm thử (Carbon)" : "Acceptance & Carbon Check";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text-primary;
+                                            horizontal-stretch: 1;
+                                            wrap: word-wrap;
+                                        }
+                                        PillBadge {
+                                            text: root.workflow-acceptance.user-accepted
+                                                ? (I18n.vi ? "Đã nghiệm thu" : "Accepted")
+                                                : root.workflow-acceptance.status == "running"
+                                                    ? (I18n.vi ? "Đang kiểm thử..." : "Testing...")
+                                                    : root.workflow-acceptance.status == "passed"
+                                                        ? (I18n.vi ? "Đạt kiểm thử" : "Passed")
+                                                        : root.workflow-acceptance.status == "failed"
+                                                            ? (I18n.vi ? "Chưa đạt" : "Failed")
+                                                            : root.workflow-acceptance.status == "needs_review"
+                                                                ? (I18n.vi ? "Cần xem lại" : "Needs Review")
+                                                                : (I18n.vi ? "Chờ nghiệm thu" : "Pending");
+                                            tone: root.workflow-acceptance.user-accepted || root.workflow-acceptance.status == "passed"
+                                                ? "green"
+                                                : root.workflow-acceptance.status == "failed"
+                                                    ? "red"
+                                                    : root.workflow-acceptance.status == "running"
+                                                        ? "blue"
+                                                        : "amber";
+                                            show-dot: true;
+                                        }
+                                    }
+
+                                    if root.workflow-acceptance.scenario-vi != "": Text {
+                                        text: root.workflow-acceptance.scenario-vi;
+                                        font-size: 11px;
+                                        color: Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.workflow-acceptance.acceptance-mode == "dev_video": VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: I18n.vi ? "Video mẫu nhẹ CPU để Carbon kiểm thử:" : "Sample video for Carbon test:";
+                                            font-size: 10.5px;
+                                            font-weight: 700;
+                                            color: Theme.text-primary;
+                                        }
+                                        Rectangle {
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: root.workflow-acceptance.selected-video-id != "v1_spring_corridor" ? Theme.accent-blue-border : Theme.border-subtle;
+                                            background: root.workflow-acceptance.selected-video-id != "v1_spring_corridor" ? Theme.accent-blue-soft : Theme.bg-surface;
+                                            HorizontalLayout {
+                                                padding: 7px;
+                                                spacing: 6px;
+                                                Text {
+                                                    text: (root.workflow-acceptance.selected-video-id != "v1_spring_corridor" ? "● " : "○ ") + root.workflow-acceptance.video0-label;
+                                                    font-size: 10.5px;
+                                                    font-weight: root.workflow-acceptance.selected-video-id != "v1_spring_corridor" ? 700 : 500;
+                                                    color: Theme.text-primary;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                enabled: root.workflow-acceptance.status != "running";
+                                                clicked => { root.streamlined-select-acceptance-video("v0_0000"); }
+                                            }
+                                        }
+                                        Rectangle {
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: root.workflow-acceptance.selected-video-id == "v1_spring_corridor" ? Theme.accent-blue-border : Theme.border-subtle;
+                                            background: root.workflow-acceptance.selected-video-id == "v1_spring_corridor" ? Theme.accent-blue-soft : Theme.bg-surface;
+                                            HorizontalLayout {
+                                                padding: 7px;
+                                                spacing: 6px;
+                                                Text {
+                                                    text: (root.workflow-acceptance.selected-video-id == "v1_spring_corridor" ? "● " : "○ ") + root.workflow-acceptance.video1-label;
+                                                    font-size: 10.5px;
+                                                    font-weight: root.workflow-acceptance.selected-video-id == "v1_spring_corridor" ? 700 : 500;
+                                                    color: Theme.text-primary;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                enabled: root.workflow-acceptance.status != "running";
+                                                clicked => { root.streamlined-select-acceptance-video("v1_spring_corridor"); }
+                                            }
+                                        }
+                                    }
+
+                                    if root.workflow-acceptance.status == "running" && root.workflow-acceptance.progress-line != "": Text {
+                                        text: root.workflow-acceptance.progress-line;
+                                        font-size: 10.5px;
+                                        color: Theme.accent-blue;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.workflow-acceptance.verdict-summary-vi != "": Text {
+                                        text: root.workflow-acceptance.verdict-summary-vi;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: root.workflow-acceptance.status == "passed" ? #166534
+                                             : root.workflow-acceptance.status == "failed" ? #991b1b
+                                             : #92400e;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.workflow-acceptance.report-markdown != "": VerticalLayout {
+                                        spacing: 4px;
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            LightActionButton {
+                                                text: root.show-acceptance-report
+                                                    ? (I18n.vi ? "Ẩn báo cáo Carbon" : "Hide Report")
+                                                    : (I18n.vi ? "Xem báo cáo kiểm thử thật" : "View Report");
+                                                clicked => { root.show-acceptance-report = !root.show-acceptance-report; }
+                                            }
+                                            LightActionButton {
+                                                text: I18n.vi ? "Chép" : "Copy";
+                                                clicked => { root.copy-artifact-content(root.workflow-acceptance.report-markdown); }
+                                            }
+                                        }
+                                        if root.show-acceptance-report: Rectangle {
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            background: Theme.bg-surface;
+                                            VerticalLayout {
+                                                padding: 8px;
+                                                Text {
+                                                    text: root.workflow-acceptance.report-markdown;
+                                                    font-size: 10.5px;
+                                                    color: Theme.text-primary;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if root.workflow-acceptance.status != "running": VerticalLayout {
+                                        spacing: 5px;
+                                        LightActionButton {
+                                            wrap-text: true;
+                                            icon: "play";
+                                            text: root.workflow-acceptance.acceptance-mode == "no_dev"
+                                                ? (I18n.vi ? "Chạy Carbon kiểm thử bổ sung" : "Run Extra Carbon Check")
+                                                : (I18n.vi ? "Chạy kiểm thử nghiệm thu (Carbon)" : "Run Carbon Acceptance Test");
+                                            primary: root.workflow-acceptance.acceptance-mode != "no_dev" && !root.workflow-acceptance.user-accepted && root.workflow-acceptance.status != "passed";
+                                            clicked => { root.streamlined-run-carbon-acceptance(root.workflow-acceptance.acceptance-mode == "dev_video"); }
+                                        }
+                                        if !root.workflow-acceptance.user-accepted: LightActionButton {
+                                            wrap-text: true;
+                                            icon: "check";
+                                            text: I18n.vi ? "Xác nhận Nghiệm thu quy trình" : "Confirm Workflow Acceptance";
+                                            primary: root.workflow-acceptance.acceptance-mode == "no_dev" || root.workflow-acceptance.status == "passed";
+                                            clicked => { root.streamlined-confirm-workflow-acceptance(); }
+                                        }
                                     }
                                 }
                             }

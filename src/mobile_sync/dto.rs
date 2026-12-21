@@ -102,6 +102,10 @@ pub struct MobilePlanCardDto {
     pub linked_task_id: String,
     pub is_approving: bool,
     pub raw_plan_markdown: String,
+    #[serde(default)]
+    pub acceptance_mode: String,
+    #[serde(default)]
+    pub acceptance_scenario_vi: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -561,6 +565,35 @@ pub struct MobileWorkflowsDto {
     pub v31_luna_runtime_available: bool,
     #[serde(default)]
     pub v31_workflow_commit_eligible: bool,
+    #[serde(default)]
+    pub workflow_acceptance: Option<MobileWorkflowAcceptanceDto>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MobileAcceptanceVideoOptionDto {
+    pub video_id: String,
+    pub label: String,
+    pub path_hint: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MobileWorkflowAcceptanceDto {
+    pub visible: bool,
+    pub root_task_id: String,
+    pub last_step_task_id: String,
+    pub acceptance_mode: String,
+    pub scenario_vi: String,
+    pub selected_video_id: String,
+    pub video_options: Vec<MobileAcceptanceVideoOptionDto>,
+    pub status: String,
+    pub active_slot_label: String,
+    pub progress_line: String,
+    pub report_markdown: String,
+    pub verdict_summary_vi: String,
+    pub evidence_files_count: usize,
+    pub tested_video_label: String,
+    pub updated_at_label: String,
+    pub user_accepted: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -3011,6 +3044,23 @@ fn compute_wf_group_cache_key(
                 let mut kh = std::collections::hash_map::DefaultHasher::new();
                 k.hash(&mut kh);
                 v.rejected_at_ms.hash(&mut kh);
+                kh.finish()
+            })
+            .collect(),
+    )
+    .hash(&mut h);
+    snap.streamlined.workflow_acceptances.len().hash(&mut h);
+    order_indep_hash(
+        snap.streamlined
+            .workflow_acceptances
+            .iter()
+            .map(|(k, v)| {
+                let mut kh = std::collections::hash_map::DefaultHasher::new();
+                k.hash(&mut kh);
+                v.status.hash(&mut kh);
+                v.selected_video_id.hash(&mut kh);
+                v.report_markdown.len().hash(&mut kh);
+                v.evidence_files_count.hash(&mut kh);
                 kh.finish()
             })
             .collect(),
@@ -5760,6 +5810,8 @@ fn project_message_dto(
             } else {
                 String::new()
             },
+            acceptance_mode: p.acceptance_mode,
+            acceptance_scenario_vi: p.acceptance_scenario_vi,
         }
     });
 
@@ -8011,6 +8063,92 @@ pub fn project_mobile_sync_state(
                 })
         });
 
+    let workflow_acceptance: Option<MobileWorkflowAcceptanceDto> =
+        if !shared_wf_group.steps.is_empty() {
+            let root_tid = shared_wf_group.steps[0].task_id.clone();
+            let last_step_tid = shared_wf_group
+                .steps
+                .last()
+                .map(|s| s.task_id.clone())
+                .unwrap_or_else(|| root_tid.clone());
+            let group_tasks_ref: Vec<&OrchestratedTask> = shared_wf_group
+                .steps
+                .iter()
+                .filter_map(|s| snap.orchestration.tasks.iter().find(|t| t.task_id == s.task_id))
+                .collect();
+            let base = snap
+                .streamlined
+                .workflow_acceptances
+                .get(&root_tid)
+                .cloned()
+                .unwrap_or_else(|| {
+                    crate::runtime::streamlined_wf::build_default_acceptance_state(
+                        "",
+                        "",
+                        &group_tasks_ref,
+                    )
+                });
+            let all_terminal_accepted = !group_tasks_ref.is_empty()
+                && group_tasks_ref
+                    .iter()
+                    .all(|t| matches!(t.state, TaskState::Accepted | TaskState::Completed));
+            let has_started_acceptance = !base.status.is_empty() && base.status != "idle";
+            let visible = shared_wf_group.total_steps > 0
+                && shared_wf_group.attention_steps_count == 0
+                && shared_wf_group.reverify_steps_count == 0
+                && (shared_wf_group.passed_steps_count >= shared_wf_group.total_steps
+                    || all_terminal_accepted
+                    || has_started_acceptance);
+            let active_slot_label = match base.active_slot_id.as_str() {
+                "carbon_orchestrator" => "Carbon Orchestrator".to_string(),
+                "carbon" => "Carbon".to_string(),
+                _ => "Carbon".to_string(),
+            };
+            Some(MobileWorkflowAcceptanceDto {
+                visible,
+                root_task_id: root_tid,
+                last_step_task_id: last_step_tid,
+                acceptance_mode: if base.acceptance_mode.is_empty() {
+                    "no_dev".to_string()
+                } else {
+                    base.acceptance_mode
+                },
+                scenario_vi: base.scenario_vi,
+                selected_video_id: if base.selected_video_id.is_empty() {
+                    crate::runtime::streamlined_wf::ACCEPTANCE_VIDEO_0_ID.to_string()
+                } else {
+                    base.selected_video_id
+                },
+                video_options: vec![
+                    MobileAcceptanceVideoOptionDto {
+                        video_id: crate::runtime::streamlined_wf::ACCEPTANCE_VIDEO_0_ID.to_string(),
+                        label: crate::runtime::streamlined_wf::ACCEPTANCE_VIDEO_0_LABEL.to_string(),
+                        path_hint: "0000.mp4".to_string(),
+                    },
+                    MobileAcceptanceVideoOptionDto {
+                        video_id: crate::runtime::streamlined_wf::ACCEPTANCE_VIDEO_1_ID.to_string(),
+                        label: crate::runtime::streamlined_wf::ACCEPTANCE_VIDEO_1_LABEL.to_string(),
+                        path_hint: "春日走廊 1.21.1.mp4".to_string(),
+                    },
+                ],
+                status: if base.status.is_empty() {
+                    "idle".to_string()
+                } else {
+                    base.status
+                },
+                active_slot_label,
+                progress_line: base.progress_line,
+                report_markdown: base.report_markdown,
+                verdict_summary_vi: base.verdict_summary_vi,
+                evidence_files_count: base.evidence_files_count,
+                tested_video_label: base.tested_video_label,
+                updated_at_label: base.updated_at_label,
+                user_accepted: all_group_user_accepted,
+            })
+        } else {
+            None
+        };
+
     let workflows = MobileWorkflowsDto {
         control_state: format!("{:?}", ctrl.control_state).to_ascii_lowercase(),
         control_label: control_label.to_string(),
@@ -8077,6 +8215,7 @@ pub fn project_mobile_sync_state(
         v31_quality_reports,
         v31_luna_runtime_available,
         v31_workflow_commit_eligible,
+        workflow_acceptance,
     };
 
     // Governance rules, approvals & ownerships

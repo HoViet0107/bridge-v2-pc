@@ -651,3 +651,20 @@ export struct StreamlinedCommitUiModel {
     ignore-note: string,
     ignore-rules-count: int,
 }
+
+export struct WorkflowAcceptanceUiModel {
+    visible: bool,
+    acceptance-mode: string,
+    scenario-vi: string,
+    selected-video-id: string,
+    video0-label: string,
+    video1-label: string,
+    status: string,
+    active-slot-label: string,
+    progress-line: string,
+    report-markdown: string,
+    verdict-summary-vi: string,
+    evidence-files-count: int,
+    updated-at: string,
+    user-accepted: bool,
+}

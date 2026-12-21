@@ -62,8 +62,21 @@ pub struct WorkflowPlanProposal {
     pub verifier_model_tier: String,
     #[serde(default)]
     pub tasks: Vec<PlannedSubTaskProposal>,
+    #[serde(default)]
+    pub acceptance_mode: String,
+    #[serde(default)]
+    pub acceptance_scenario_vi: String,
     pub is_valid: bool,
     pub validation_warning: String,
+}
+
+pub fn normalize_acceptance_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dev_video" | "video" | "dev_video_e2e" => "dev_video",
+        "dev_only" | "dev" | "npm_run_dev" => "dev_only",
+        "no_dev" | "cli" | "unit" | "none" => "no_dev",
+        _ => "",
+    }
 }
 
 fn default_complexity() -> String {
@@ -140,6 +153,10 @@ struct RawPlanJson {
     verifier_model_tier: String,
     #[serde(default)]
     tasks: Vec<RawSubTaskJson>,
+    #[serde(default)]
+    acceptance_mode: String,
+    #[serde(default)]
+    acceptance_scenario_vi: String,
 }
 
 /// Normalizes complexity tier (`CX1`..`CX4`, defaulting safely to `CX2`, `II.6`).
@@ -549,11 +566,16 @@ pub fn append_plan_mode_instruction_with_docs(
     format!(
         "{trimmed}\n\n[Bridge V2 Plan Mode — Project: {project_name} ({workspace_path})]\n\
 Analyze this request in read-only mode, classify complexity (`CX1` trivial | `CX2` standard | `CX3` complex | `CX4` architectural) and risk (`RK1..RK4`), explain your recommended technical plan concisely, and end your reply with a ```bridge-plan fenced JSON object:\n\
+- CRITICAL `target_paths` RULE: `target_paths` (and every sub-task's `target_paths` inside `tasks`) MUST NEVER be empty (`[]`). List concrete workspace-relative source/config paths (never `\".\"` or `..`). NEVER add a dummy sub-task with empty `target_paths` solely for final acceptance testing.\n\
+- Final Acceptance Planning (`acceptance_mode` + `acceptance_scenario_vi`): Choose accurately based on what this workflow actually touches (do NOT force `npm run dev` onto unrelated scripts/backend work):\n\
+  * `\"dev_video\"`: ONLY when changes affect app UI / Electron runtime involving video playback, subtitles/captions, OCR, TTS/audio timeline, or export (Carbon tests on real dev runtime with the user's short local sample video).\n\
+  * `\"dev_only\"`: ONLY when changes affect live app UI (`npm run dev`) without video processing.\n\
+  * `\"no_dev\"`: When changes are backend/CLI/packaging/script/config only and should be verified by targeted tests/scripts without launching `npm run dev`.\n\
 - Executor Routing (`RT-R18`): prefer `\"executor_slot\":\"hydrogen\"` (`Junior Executor · low`) for simple/local `CX1` tasks, and `\"executor_slot\":\"neon\"` for standard/complex `CX2–CX4` tasks (`\"verifier_slot\":\"carbon\"` for independent Blind-First verification).\n\
 - Minimum Sufficient Decomposition: use single-task JSON for 1-unit work; ONLY add `\"tasks\":[{{\"id\":\"T01\",...}},{{\"id\":\"T02\",\"depends_on\":[\"T01\"],...}}]` with 2..4 sequential tasks when `CX3/CX4` work requires ordered stages.\n\
 - Workspace Plan Storage Hygiene: Bridge automatically archives multi-plan records under `{clean_docs_folder}/plans/` & `{clean_docs_folder}/notes/` (`{clean_docs_folder}/INDEX.md`, git-ignored); keep `target_paths` focused on real project source/config files and touch official `docs/` ONLY when the user explicitly requests official project documentation.{lang_directive}\n\
 ```bridge-plan\n\
-{{\"title\":\"Short workflow title\",\"objective\":\"Clear bounded implementation & verification objective\",\"target_paths\":[\"relative/path1.rs\"],\"include_survey\":false,\"complexity\":\"CX1|CX2|CX3|CX4\",\"risk_level\":\"RK1|RK2|RK3|RK4\",\"executor_slot\":\"hydrogen|neon\",\"executor_effort\":\"low|medium|high\",\"verifier_slot\":\"carbon\",\"verifier_effort\":\"low|medium|high\",\"steps_summary\":[\"Executor implements bounded changes\",\"Carbon performs independent verification\",\"Codex performs final technical review\"]}}\n\
+{{\"title\":\"Short workflow title\",\"objective\":\"Clear bounded implementation & verification objective\",\"target_paths\":[\"relative/path1.rs\"],\"include_survey\":false,\"complexity\":\"CX1|CX2|CX3|CX4\",\"risk_level\":\"RK1|RK2|RK3|RK4\",\"executor_slot\":\"hydrogen|neon\",\"executor_effort\":\"low|medium|high\",\"verifier_slot\":\"carbon\",\"verifier_effort\":\"low|medium|high\",\"acceptance_mode\":\"dev_video|dev_only|no_dev\",\"acceptance_scenario_vi\":\"Concrete Vietnamese acceptance test scenario for Carbon (or reason why npm run dev is not needed)\",\"steps_summary\":[\"Executor implements bounded changes\",\"Carbon performs independent verification\",\"Codex performs final technical review\"]}}\n\
 ```"
     )
 }
@@ -738,6 +760,8 @@ pub fn extract_plan_from_markdown(
                     executor_model_tier: "standard".into(),
                     verifier_model_tier: "strong".into(),
                     tasks: vec![],
+                    acceptance_mode: String::new(),
+                    acceptance_scenario_vi: String::new(),
                     is_valid: false,
                     validation_warning: format!("Invalid bridge-plan JSON: {}", err),
                 }),
@@ -785,6 +809,9 @@ pub fn extract_plan_from_markdown(
         (out, dot_root)
     };
 
+    let (top_paths, had_dot_root) = normalize_rel_paths(&parsed.target_paths);
+    let cleaned_preview = strip_line_range(&lines, start_line, end_line);
+
     // Multi-task decomposition parsing & cycle-free DAG validation (`III.5`, `III.7`, `X.9`)
     let mut sub_tasks: Vec<PlannedSubTaskProposal> = Vec::new();
     let mut union_paths: Vec<String> = Vec::new();
@@ -815,7 +842,19 @@ pub fn extract_plan_from_markdown(
                 is_valid = false;
                 warnings.push(format!("Sub-task '{}' title cannot be empty.", sym_id));
             }
-            let (st_paths, st_dot) = normalize_rel_paths(&rt.target_paths);
+            let (mut st_paths, st_dot) = normalize_rel_paths(&rt.target_paths);
+            if st_paths.is_empty() && !st_dot {
+                if !top_paths.is_empty() {
+                    st_paths = top_paths.clone();
+                } else if !union_paths.is_empty() {
+                    st_paths = union_paths.clone();
+                } else {
+                    st_paths = extract_existing_workspace_paths_from_text(
+                        &format!("{} {}", rt.title, rt.objective),
+                        workspace_path,
+                    );
+                }
+            }
             if st_paths.is_empty() {
                 is_valid = false;
                 if st_dot {
@@ -978,10 +1017,16 @@ pub fn extract_plan_from_markdown(
         }
     }
 
-    // Normalize top-level target_paths (or derive union from multi-task plan)
-    let (mut normalized_paths, had_dot_root) = normalize_rel_paths(&parsed.target_paths);
+    // Normalize top-level target_paths (or derive union from multi-task plan / prose fallback)
+    let mut normalized_paths = top_paths;
     if normalized_paths.is_empty() && !union_paths.is_empty() {
         normalized_paths = union_paths;
+    }
+    if normalized_paths.is_empty() && !had_dot_root {
+        normalized_paths = extract_existing_workspace_paths_from_text(
+            &format!("{} {}\n{}", title, parsed.objective, cleaned_preview),
+            workspace_path,
+        );
     }
 
     if normalized_paths.is_empty() && sub_tasks.is_empty() {
@@ -1123,7 +1168,7 @@ pub fn extract_plan_from_markdown(
     );
     let plan_uid = format!("plan-{}", &sha256_bytes(uid_material.as_bytes())[..16]);
 
-    let cleaned = strip_line_range(&lines, start_line, end_line);
+    let cleaned = cleaned_preview;
     let proposal = WorkflowPlanProposal {
         plan_uid,
         title: if title.is_empty() {
@@ -1145,6 +1190,8 @@ pub fn extract_plan_from_markdown(
         executor_model_tier,
         verifier_model_tier,
         tasks: sub_tasks,
+        acceptance_mode: normalize_acceptance_mode(&parsed.acceptance_mode).to_string(),
+        acceptance_scenario_vi: parsed.acceptance_scenario_vi.trim().to_string(),
         is_valid,
         validation_warning: warnings.join(" "),
     };
@@ -1692,6 +1739,49 @@ pub fn extract_partial_test_score(markdown: &str) -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+fn extract_existing_workspace_paths_from_text(
+    text: &str,
+    workspace_path: &str,
+) -> Vec<String> {
+    let ws = workspace_path.trim();
+    if ws.is_empty() {
+        return Vec::new();
+    }
+    let ws_root = std::path::Path::new(ws);
+    if !ws_root.exists() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '<' | '>'
+            )
+    }) {
+        let mut tok = raw.trim().trim_end_matches(|c| matches!(c, '.' | ':' | '!' | '?'));
+        while let Some(rest) = tok.strip_prefix("./").or_else(|| tok.strip_prefix(".\\")) {
+            tok = rest;
+        }
+        let norm = tok.replace('\\', "/");
+        if norm.is_empty()
+            || !is_likely_relative_source_path(&norm)
+            || norm.contains("..")
+            || !paths_within_workspace(ws, std::slice::from_ref(&norm))
+        {
+            continue;
+        }
+        let candidate = ws_root.join(&norm);
+        if candidate.exists() && !out.contains(&norm) {
+            out.push(norm);
+            if out.len() >= 12 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn is_likely_relative_source_path(candidate: &str) -> bool {

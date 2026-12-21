@@ -8616,6 +8616,16 @@ impl RuntimeManager {
             g.snapshot
                 .plan_task_links
                 .insert(proposal.plan_uid.clone(), head_task_id.clone());
+            let chain_refs: Vec<&OrchestratedTask> = chain.iter().map(|(t, _)| t).collect();
+            let acc_state = crate::runtime::streamlined_wf::build_default_acceptance_state(
+                &adapted_proposal.acceptance_mode,
+                &adapted_proposal.acceptance_scenario_vi,
+                &chain_refs,
+            );
+            g.snapshot
+                .streamlined
+                .workflow_acceptances
+                .insert(head_task_id.clone(), acc_state);
 
             let now_art = Utc::now().to_rfc3339();
             let mut plan_arts = Vec::with_capacity(chain.len());

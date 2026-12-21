@@ -4014,6 +4014,33 @@ impl MobileSyncController {
                 let msg = rt.streamlined_retry_without_rejected_permissions(&tid, live)?;
                 Ok((msg, Some(json!({"task_id": tid}))))
             }
+            "streamlined_select_acceptance_video" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let vid = payload
+                    .get("video_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("v0_0000");
+                rt.streamlined_select_acceptance_video(&tid, vid)?;
+                Ok((
+                    "Đã chọn video mẫu cho bước nghiệm thu.".into(),
+                    Some(json!({"task_id": tid, "video_id": vid})),
+                ))
+            }
+            "streamlined_run_carbon_acceptance" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let vid = payload.get("video_id").and_then(Value::as_str);
+                let force_dev = payload
+                    .get("force_dev_video")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let msg = rt.streamlined_run_carbon_acceptance_test(&tid, vid, force_dev)?;
+                Ok((msg, Some(json!({"task_id": tid}))))
+            }
+            "streamlined_confirm_workflow_acceptance" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let msg = rt.streamlined_confirm_workflow_acceptance(&tid)?;
+                Ok((msg, Some(json!({"task_id": tid}))))
+            }
             "streamlined_propose_replan" => {
                 let tid = self.resolve_target_task_id(&snap, payload)?;
                 let dto = rt.streamlined_propose_forward_replan(&tid)?;

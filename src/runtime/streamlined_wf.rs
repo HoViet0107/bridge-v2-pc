@@ -43,6 +43,175 @@ pub struct StreamlinedRuntimeState {
     pub rejected_permissions: HashMap<String, RejectedPermissionState>,
     #[serde(default)]
     pub plan_adjustment_status: HashMap<String, String>,
+    #[serde(default)]
+    pub workflow_acceptances: HashMap<String, WorkflowAcceptanceState>,
+}
+
+pub const ACCEPTANCE_VIDEO_0_ID: &str = "v0_0000";
+pub const ACCEPTANCE_VIDEO_0_LABEL: &str = "0000.mp4 (Ngắn · 2.7 MB — Nhẹ CPU)";
+pub const ACCEPTANCE_VIDEO_0_PATH: &str = r"C:\Users\ADMIN\Videos\VidiSub\videos\oi\0000.mp4";
+pub const ACCEPTANCE_VIDEO_1_ID: &str = "v1_spring_corridor";
+pub const ACCEPTANCE_VIDEO_1_LABEL: &str = "春日走廊 1.21.1.mp4 (16 MB)";
+pub const ACCEPTANCE_VIDEO_1_PATH: &str = r"C:\Users\ADMIN\Videos\VidiSub\videos\oi\【我的世界建筑教程】春日走廊 游戏版本：1.21.1 光影：photon 材质包：stay_true #我的世界 #我的世界建筑 #我的世界建筑教程 #抖音精选 #用我的世界打开地球ol.mp4";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowAcceptanceState {
+    pub acceptance_mode: String,   // "dev_video" | "dev_only" | "no_dev"
+    pub scenario_vi: String,
+    pub selected_video_id: String, // "v0_0000" | "v1_spring_corridor"
+    pub status: String,            // "idle" | "running" | "passed" | "failed" | "needs_review"
+    pub active_slot_id: String,    // "carbon_orchestrator" | "carbon"
+    pub progress_line: String,
+    pub report_markdown: String,
+    pub verdict_summary_vi: String,
+    pub evidence_files_count: usize,
+    pub tested_video_label: String,
+    pub updated_at_label: String,
+}
+
+pub fn resolve_acceptance_video_info(video_id: &str) -> (&'static str, &'static str, &'static str) {
+    match video_id.trim() {
+        ACCEPTANCE_VIDEO_1_ID => (
+            ACCEPTANCE_VIDEO_1_ID,
+            ACCEPTANCE_VIDEO_1_LABEL,
+            ACCEPTANCE_VIDEO_1_PATH,
+        ),
+        _ => (
+            ACCEPTANCE_VIDEO_0_ID,
+            ACCEPTANCE_VIDEO_0_LABEL,
+            ACCEPTANCE_VIDEO_0_PATH,
+        ),
+    }
+}
+
+pub fn infer_workflow_acceptance_plan(group: &[&OrchestratedTask]) -> (String, String) {
+    let mut blob = String::new();
+    let mut touches_ui = false;
+    for t in group {
+        blob.push(' ');
+        blob.push_str(&t.title.to_ascii_lowercase());
+        blob.push(' ');
+        blob.push_str(&t.objective.to_ascii_lowercase());
+        for p in &t.target_paths {
+            let low = p.replace('\\', "/").to_ascii_lowercase();
+            blob.push(' ');
+            blob.push_str(&low);
+            if low.contains("src/renderer")
+                || low.ends_with(".tsx")
+                || low.ends_with(".jsx")
+                || low.ends_with(".slint")
+                || low.ends_with(".swift")
+                || low.starts_with("ui/")
+                || low.contains("/ui/")
+            {
+                touches_ui = true;
+            }
+        }
+    }
+    let media_keywords = [
+        "tts", "voice", "omnivoice", "ocr", "subtitle", "caption", "timeline", "video",
+        "player", "export", "ffmpeg", "mp4", "wav", "audio", "gpu",
+    ];
+    let touches_media = media_keywords.iter().any(|k| blob.contains(k));
+    let touches_app_runtime = touches_ui
+        || blob.contains("src/main")
+        || blob.contains("src/preload")
+        || blob.contains("electron");
+    if touches_media && touches_app_runtime {
+        (
+            "dev_video".to_string(),
+            "Khởi chạy môi trường dev thực tế (npm run dev), nạp video mẫu đã chọn, thao tác kiểm chứng trực tiếp tính năng vừa hoàn thiện và lưu bằng chứng (ảnh chụp/âm thanh/log) vào thư mục bằng chứng.".to_string(),
+        )
+    } else if touches_ui {
+        (
+            "dev_only".to_string(),
+            "Khởi chạy môi trường dev thực tế để kiểm chứng giao diện và luồng tương tác vừa thay đổi (không bắt buộc nạp video).".to_string(),
+        )
+    } else {
+        (
+            "no_dev".to_string(),
+            "Quy trình này tác động tới mã nguồn/cấu hình/script kỹ thuật không cần chạy giao diện npm run dev; đã được kiểm chứng bằng test/lệnh chuyên biệt.".to_string(),
+        )
+    }
+}
+
+pub fn build_default_acceptance_state(
+    mode_raw: &str,
+    scenario_raw: &str,
+    group: &[&OrchestratedTask],
+) -> WorkflowAcceptanceState {
+    let norm_mode = crate::orchestration::plan::normalize_acceptance_mode(mode_raw);
+    let (inferred_mode, inferred_scenario) = infer_workflow_acceptance_plan(group);
+    let mode = if norm_mode.is_empty() {
+        inferred_mode
+    } else {
+        norm_mode.to_string()
+    };
+    let scenario_vi = if scenario_raw.trim().is_empty() {
+        inferred_scenario
+    } else {
+        scenario_raw.trim().to_string()
+    };
+    WorkflowAcceptanceState {
+        acceptance_mode: mode,
+        scenario_vi,
+        selected_video_id: ACCEPTANCE_VIDEO_0_ID.to_string(),
+        status: "idle".to_string(),
+        ..Default::default()
+    }
+}
+
+fn parse_carbon_acceptance_verdict(report_text: &str) -> Option<&'static str> {
+    for line in report_text.lines().rev() {
+        let clean = line
+            .trim()
+            .trim_matches(|c| matches!(c, '*' | '`' | '#' | '-' | '>'))
+            .trim()
+            .to_ascii_uppercase();
+        if clean.starts_with("VERDICT:") {
+            let rest = clean.trim_start_matches("VERDICT:").trim();
+            if rest.starts_with("PASS") {
+                return Some("passed");
+            } else if rest.starts_with("FAIL") || rest.starts_with("BLOCKED") {
+                return Some("failed");
+            }
+        }
+    }
+    None
+}
+
+fn is_substantive_acceptance_report(report_text: &str) -> bool {
+    let trimmed = report_text.trim();
+    if trimmed.len() < 180 {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let has_env_or_cmd = low.contains("### 1")
+        || low.contains("môi trường")
+        || low.contains("lệnh")
+        || low.contains("npm ")
+        || low.contains("node ")
+        || low.contains("cargo ")
+        || low.contains("exit");
+    let has_result_or_evidence = low.contains("### 3")
+        || low.contains("### 4")
+        || low.contains("kết quả")
+        || low.contains("bằng chứng")
+        || low.contains(".png")
+        || low.contains(".wav")
+        || low.contains(".mp4")
+        || low.contains(".txt")
+        || low.contains(".log");
+    has_env_or_cmd && has_result_or_evidence
+}
+
+fn count_files_in_dir(dir: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.filter_map(Result::ok)
+        .filter(|e| e.path().is_file())
+        .count()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -3720,6 +3889,8 @@ impl RuntimeManager {
                 verifier_model_tier: String::new(),
                 steps_summary: Vec::new(),
                 tasks: sub_tasks,
+                acceptance_mode: String::new(),
+                acceptance_scenario_vi: String::new(),
                 is_valid: true,
                 validation_warning: String::new(),
             };
@@ -4939,6 +5110,607 @@ Hãy đọc TOÀN BỘ dữ liệu lượt chạy dưới đây và giải thíc
             self.emit();
             Ok("Đã xếp hàng chạy lại bước trong phạm vi cũ.".into())
         }
+    }
+
+    pub fn streamlined_select_acceptance_video(
+        &self,
+        task_id: &str,
+        video_id: &str,
+    ) -> Result<(), String> {
+        let (vid_id, _, _) = resolve_acceptance_video_info(video_id);
+        let mut g = self.inner.lock().unwrap();
+        let tid = if task_id.trim().is_empty() {
+            g.orchestration.control.active_task_id.clone()
+        } else {
+            task_id.trim().to_string()
+        };
+        let proj_refs: Vec<&OrchestratedTask> = g
+            .orchestration
+            .tasks
+            .iter()
+            .filter(|t| !t.blocker_reason.starts_with("[SUPERSEDED_REPLAN]"))
+            .collect();
+        let anchor = proj_refs
+            .iter()
+            .copied()
+            .find(|t| t.task_id == tid)
+            .ok_or_else(|| "Không tìm thấy quy trình để chọn video kiểm thử.".to_string())?;
+        let group = crate::mobile_sync::dto::collect_viewed_plan_tasks(&proj_refs, anchor, false);
+        let root_tid = group
+            .first()
+            .map(|t| t.task_id.clone())
+            .unwrap_or_else(|| tid.clone());
+        let default_state = build_default_acceptance_state("", "", &group);
+        let entry = g
+            .snapshot
+            .streamlined
+            .workflow_acceptances
+            .entry(root_tid)
+            .or_insert(default_state);
+        entry.selected_video_id = vid_id.to_string();
+        drop(g);
+        self.emit();
+        Ok(())
+    }
+
+    pub fn streamlined_run_carbon_acceptance_test(
+        self: &Arc<Self>,
+        task_id: &str,
+        video_id_override: Option<&str>,
+        force_dev_video: bool,
+    ) -> Result<String, String> {
+        #[cfg(test)]
+        let test_turn_fn = self.test_live_turn_fn.lock().unwrap().clone();
+        #[cfg(test)]
+        let has_mock_turn = test_turn_fn.is_some();
+        #[cfg(not(test))]
+        let has_mock_turn = false;
+
+        let (
+            root_tid,
+            last_step_tid,
+            ws_path,
+            wf_title,
+            target_slot,
+            effective_mode,
+            scenario_vi,
+            video_label,
+            video_path,
+            steps_summary,
+            all_targets,
+            lang_vi,
+            asst_msg_id,
+        ) = {
+            let mut g = self.inner.lock().unwrap();
+            let tid = if task_id.trim().is_empty() {
+                g.orchestration.control.active_task_id.clone()
+            } else {
+                task_id.trim().to_string()
+            };
+            let proj_refs: Vec<&OrchestratedTask> = g
+                .orchestration
+                .tasks
+                .iter()
+                .filter(|t| !t.blocker_reason.starts_with("[SUPERSEDED_REPLAN]"))
+                .collect();
+            let anchor = proj_refs
+                .iter()
+                .copied()
+                .find(|t| t.task_id == tid)
+                .ok_or_else(|| "Không tìm thấy quy trình cần kiểm thử nghiệm thu.".to_string())?;
+            let group = crate::mobile_sync::dto::collect_viewed_plan_tasks(&proj_refs, anchor, false);
+            if group.is_empty() {
+                return Err("Quy trình chưa có bước nào để kiểm thử nghiệm thu.".into());
+            }
+            let root_tid = group[0].task_id.clone();
+            let last_step_tid = group[group.len() - 1].task_id.clone();
+            let ws_path = group[0].workspace_path.clone();
+            let wf_title = strip_step_prefix_clean(&group[0].title);
+            let mut all_targets: Vec<String> = Vec::new();
+            let mut steps_summary: Vec<String> = Vec::new();
+            for (i, t) in group.iter().enumerate() {
+                steps_summary.push(format!(
+                    "- Bước {}: {} ({:?}) — tệp: {}",
+                    i + 1,
+                    strip_step_prefix_clean(&t.title),
+                    t.state,
+                    if t.target_paths.is_empty() {
+                        "(không giới hạn)".to_string()
+                    } else {
+                        t.target_paths.join(", ")
+                    }
+                ));
+                for p in &t.target_paths {
+                    if !all_targets.contains(p) {
+                        all_targets.push(p.clone());
+                    }
+                }
+            }
+
+            let target_slot = {
+                let candidates = [SlotId::CarbonOrchestrator, SlotId::Carbon];
+                candidates
+                    .into_iter()
+                    .find(|&sid| {
+                        let s = g.snapshot.slot(sid);
+                        s.connection_state == SlotConnectionState::Connected
+                            && s.operation_state == SlotOperationState::Idle
+                    })
+                    .or_else(|| {
+                        if has_mock_turn {
+                            Some(SlotId::Carbon)
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| {
+                        if candidates
+                            .iter()
+                            .any(|&sid| g.snapshot.slot(sid).operation_state == SlotOperationState::Sending)
+                        {
+                            "Carbon đang thực hiện một lượt khác. Vui lòng chờ lượt hiện tại kết thúc rồi bấm kiểm thử nghiệm thu.".to_string()
+                        } else {
+                            "Carbon / Carbon Orchestrator chưa kết nối. Vui lòng mở trang Đặc vụ để kết nối Carbon trước khi chạy kiểm thử nghiệm thu.".to_string()
+                        }
+                    })?
+            };
+
+            let default_state = build_default_acceptance_state("", "", &group);
+            let acc = g
+                .snapshot
+                .streamlined
+                .workflow_acceptances
+                .entry(root_tid.clone())
+                .or_insert(default_state);
+            if acc.status == "running" {
+                return Err("Carbon đang chạy kiểm thử nghiệm thu cho quy trình này.".into());
+            }
+            if let Some(ov) = video_id_override {
+                if !ov.trim().is_empty() {
+                    acc.selected_video_id = resolve_acceptance_video_info(ov).0.to_string();
+                }
+            }
+            let effective_mode = if force_dev_video {
+                "dev_video".to_string()
+            } else if acc.acceptance_mode.trim().is_empty() {
+                "no_dev".to_string()
+            } else {
+                acc.acceptance_mode.clone()
+            };
+            let (_, v_label, v_path) = resolve_acceptance_video_info(&acc.selected_video_id);
+            let now_lbl = chrono::Local::now().format("%H:%M").to_string();
+            acc.status = "running".to_string();
+            acc.active_slot_id = target_slot.id_str().to_string();
+            acc.progress_line = format!("{} đang khởi chạy kiểm thử nghiệm thu thực tế...", target_slot.display_name());
+            acc.verdict_summary_vi.clear();
+            acc.tested_video_label = if effective_mode == "dev_video" {
+                v_label.to_string()
+            } else {
+                String::new()
+            };
+            acc.updated_at_label = now_lbl;
+            let scenario_vi = acc.scenario_vi.clone();
+
+            let lang_vi = !g.snapshot.app_settings.language.trim().eq_ignore_ascii_case("en");
+            let next_id = g.next_msg_id;
+            g.next_msg_id += 2;
+            let sv = g.snapshot.slot_mut(target_slot);
+            sv.operation_state = SlotOperationState::Sending;
+            sv.current_assignment = format!("Kiểm thử nghiệm thu · {}", root_tid);
+            let now_ms = Utc::now().timestamp_millis();
+            sv.messages.push(LiveMessage {
+                id: next_id,
+                message_uid: format!("accept-prompt:{}:{}", root_tid, now_ms),
+                native_turn_id: String::new(),
+                native_item_id: String::new(),
+                slot_id: target_slot.id_str().to_string(),
+                sender_kind: "bridge".to_string(),
+                author: "Bridge V2 · Nghiệm thu".to_string(),
+                model_badge: String::new(),
+                meta: format!("WF={}", root_tid),
+                body: format!(
+                    "Bắt đầu kiểm thử nghiệm thu thực tế cho quy trình '{}' ({}, chế độ: {}).",
+                    wf_title, root_tid, effective_mode
+                ),
+                provenance: "live".to_string(),
+                status: "completed".to_string(),
+                status_text: String::new(),
+                streaming: false,
+                seq_order: now_ms,
+                created_at_ms: now_ms,
+            });
+            sv.messages.push(LiveMessage {
+                id: next_id + 1,
+                message_uid: format!("accept-reply:{}:{}", root_tid, now_ms),
+                native_turn_id: String::new(),
+                native_item_id: String::new(),
+                slot_id: target_slot.id_str().to_string(),
+                sender_kind: "agent".to_string(),
+                author: target_slot.display_name().to_string(),
+                model_badge: String::new(),
+                meta: format!("WF={}", root_tid),
+                body: String::new(),
+                provenance: "live".to_string(),
+                status: "streaming".to_string(),
+                status_text: "Đang kiểm thử thực tế...".to_string(),
+                streaming: true,
+                seq_order: now_ms + 1,
+                created_at_ms: now_ms + 1,
+            });
+
+            (
+                root_tid,
+                last_step_tid,
+                ws_path,
+                wf_title,
+                target_slot,
+                effective_mode,
+                scenario_vi,
+                v_label.to_string(),
+                v_path.to_string(),
+                steps_summary.join("\n"),
+                all_targets,
+                lang_vi,
+                next_id + 1,
+            )
+        };
+
+        let ev_rel_dir = format!(".bridge/evidence/{}", last_step_tid);
+        let ev_abs_dir = Path::new(&ws_path).join(&ev_rel_dir);
+        let _ = std::fs::create_dir_all(&ev_abs_dir);
+        let video_exists_note = if effective_mode == "dev_video" {
+            let vp = Path::new(&video_path);
+            if vp.is_file() {
+                let sz = std::fs::metadata(vp).map(|m| m.len()).unwrap_or(0);
+                format!(
+                    "- Video mẫu ĐƯỢC CẤP QUYỀN ĐỌC: `{}` ({} bytes, {}).\n- KHÔNG sửa, KHÔNG di chuyển và KHÔNG xóa tệp video gốc này.",
+                    video_path, sz, video_label
+                )
+            } else {
+                format!(
+                    "- CẢNH BÁO: Tệp video mẫu `{}` hiện không tìm thấy trên đĩa. Phải báo cáo trung thực `VERDICT: BLOCKED` nếu không thể kiểm thử video thật.",
+                    video_path
+                )
+            }
+        } else if effective_mode == "dev_only" {
+            "- Chế độ `dev_only`: kiểm chứng trực tiếp trên môi trường dev thật của ứng dụng (không bắt buộc nạp video).".to_string()
+        } else {
+            "- Chế độ `no_dev`: quy trình này không yêu cầu chạy `npm run dev`; hãy kiểm chứng thực tế bằng test/script/lệnh kỹ thuật phù hợp và ghi rõ lý do.".to_string()
+        };
+
+        let extra_ro_files = if effective_mode == "dev_video" {
+            vec![video_path.clone()]
+        } else {
+            Vec::new()
+        };
+
+        let prompt = format!(
+            "[Bridge V2 · NGHIỆM THU & KIỂM THỬ THỰC TẾ — {}]\n\
+Bạn là {} thực hiện kiểm thử nghiệm thu ĐỘC LẬP cho quy trình '{}' ({}).\n\
+TUYỆT ĐỐI KHÔNG báo cáo qua loa, KHÔNG suy đoán, KHÔNG sửa mã nguồn sản phẩm.\n\
+Chỉ được phép ghi tệp bằng chứng thực tế vào thư mục: `{}`.\n\n\
+### Các bước đã hoàn thành\n{}\n\n\
+### Tệp đã thay đổi trong quy trình\n{}\n\n\
+### Kịch bản nghiệm thu do Codex lập\n{}\n\n\
+### Chế độ & Dữ liệu đầu vào\n- Chế độ: `{}`\n{}\n\n\
+### Quy tắc chạy lệnh an toàn\n\
+- Nếu chạy `npm run dev` hoặc ứng dụng Electron: phải đặt timeout rõ ràng và đóng đúng tiến trình con bằng handle (ví dụ `$proc.Kill()`). TUYỆT ĐỐI không chạy `taskkill` hoặc `Stop-Process` toàn cục.\n\
+- Lưu mọi ảnh chụp màn hình (`.png`), file âm thanh/phụ đề/video đầu ra (`.wav`, `.srt`, `.mp4`), hoặc log chạy lệnh (`.txt`) vào `{}`.\n\n\
+### Định dạng báo cáo BẮT BUỘC (tiếng Việt trung thực, đủ 5 mục)\n\
+### 1. Môi trường & Lệnh thực tế đã chạy\n\
+### 2. Video / Dữ liệu đầu vào kiểm thử\n\
+### 3. Kết quả kiểm thử chi tiết theo kịch bản\n\
+### 4. Tệp bằng chứng thực tế đã tạo\n\
+### 5. Kết luận nghiệm thu\n\
+Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `VERDICT: FAIL` hoặc `VERDICT: BLOCKED`.",
+            root_tid,
+            target_slot.display_name(),
+            wf_title,
+            root_tid,
+            ev_rel_dir,
+            steps_summary,
+            all_targets.join(", "),
+            scenario_vi,
+            effective_mode,
+            video_exists_note,
+            ev_rel_dir
+        );
+
+        let rt = Arc::clone(self);
+        let handle_slot = Arc::clone(
+            self.handles
+                .get(&target_slot)
+                .expect("carbon slot handle exists"),
+        );
+        self.emit();
+
+        self.tokio_rt.spawn(async move {
+            let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(64);
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            {
+                let mut g = rt.inner.lock().unwrap();
+                g.cancels.insert(target_slot, cancel_tx);
+            }
+            let rt_ev = Arc::clone(&rt);
+            let root_ev = root_tid.clone();
+            let pump = tokio::spawn(async move {
+                while let Some(ev) = ev_rx.recv().await {
+                    let mut g = rt_ev.inner.lock().unwrap();
+                    let mut progress_txt: Option<String> = None;
+                    {
+                        let s = g.snapshot.slot_mut(target_slot);
+                        if let Some(m) = s.messages.iter_mut().find(|m| m.id == asst_msg_id) {
+                            match ev {
+                                TurnEvent::TextDelta { text } => {
+                                    m.body.push_str(&text);
+                                    m.status_text.clear();
+                                }
+                                TurnEvent::ToolActivity { summary } => {
+                                    m.status_text = summary.clone();
+                                    progress_txt = Some(summary);
+                                }
+                                TurnEvent::ApprovalDeclinedSafely { detail, .. } => {
+                                    m.status_text = detail.clone();
+                                    progress_txt = Some(detail);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(pt) = progress_txt {
+                        if let Some(acc) = g.snapshot.streamlined.workflow_acceptances.get_mut(&root_ev) {
+                            acc.progress_line = pt;
+                        }
+                    }
+                }
+            });
+
+            let policy = NativeTurnPermissionPolicy::carbon_acceptance_verification(
+                &ws_path,
+                &last_step_tid,
+                &ev_rel_dir,
+                extra_ro_files,
+                lang_vi,
+            );
+
+            let outcome = {
+                #[cfg(test)]
+                if let Some(tf) = test_turn_fn {
+                    tf(target_slot, &prompt, &ws_path, ev_tx)
+                } else {
+                    let mut guard = handle_slot.lock().await;
+                    match guard.as_mut() {
+                        Some(SlotHandle::Agy(conn)) => {
+                            conn.send_message(&prompt, None, &policy, None, ev_tx, cancel_rx)
+                                .await
+                        }
+                        _ => {
+                            drop(ev_tx);
+                            TurnOutcome {
+                                turn_id: String::new(),
+                                end_kind: TurnEndKind::Failed,
+                                final_text: String::new(),
+                                model_observed: None,
+                                effort_observed: None,
+                                quota_snapshot: None,
+                                error_detail: Some(format!(
+                                    "{} không còn giữ kết nối runtime Antigravity.",
+                                    target_slot.display_name()
+                                )),
+                                uncertain_dispatch: false,
+                                process_exited: true,
+                                reused_connection: false,
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    let mut guard = handle_slot.lock().await;
+                    match guard.as_mut() {
+                        Some(SlotHandle::Agy(conn)) => {
+                            conn.send_message(&prompt, None, &policy, None, ev_tx, cancel_rx)
+                                .await
+                        }
+                        _ => {
+                            drop(ev_tx);
+                            TurnOutcome {
+                                turn_id: String::new(),
+                                end_kind: TurnEndKind::Failed,
+                                final_text: String::new(),
+                                model_observed: None,
+                                effort_observed: None,
+                                quota_snapshot: None,
+                                error_detail: Some(format!(
+                                    "{} không còn giữ kết nối runtime Antigravity.",
+                                    target_slot.display_name()
+                                )),
+                                uncertain_dispatch: false,
+                                process_exited: true,
+                                reused_connection: false,
+                            }
+                        }
+                    }
+                }
+            };
+            let _ = pump.await;
+
+            let ev_count = count_files_in_dir(&ev_abs_dir);
+            invalidate_step_attachment_cache();
+            ATTACHMENT_PROBE_COMPLETED_EPOCH.fetch_add(1, Ordering::Relaxed);
+
+            let report_body = if !outcome.final_text.trim().is_empty() {
+                outcome.final_text.trim().to_string()
+            } else {
+                outcome
+                    .error_detail
+                    .clone()
+                    .unwrap_or_else(|| "Carbon kết thúc lượt mà không trả về báo cáo chi tiết.".into())
+            };
+            let parsed_verdict = parse_carbon_acceptance_verdict(&report_body);
+            let substantive = is_substantive_acceptance_report(&report_body);
+            let (final_status, verdict_summary) = if outcome.end_kind != TurnEndKind::Completed {
+                (
+                    "failed".to_string(),
+                    outcome
+                        .error_detail
+                        .clone()
+                        .unwrap_or_else(|| "Lượt kiểm thử nghiệm thu chưa hoàn tất hoặc bị lỗi.".into()),
+                )
+            } else if parsed_verdict == Some("failed") {
+                (
+                    "failed".to_string(),
+                    "Carbon báo lỗi hoặc bị chặn trong quá trình kiểm thử thực tế — xem báo cáo chi tiết bên dưới.".to_string(),
+                )
+            } else if parsed_verdict == Some("passed") && substantive {
+                (
+                    "passed".to_string(),
+                    if ev_count > 0 {
+                        format!(
+                            "Đạt kiểm thử thực tế ({} tệp bằng chứng đã được đính kèm bên dưới).",
+                            ev_count
+                        )
+                    } else {
+                        "Đạt kiểm thử thực tế theo kịch bản (xem chi tiết lệnh & kết quả bên dưới).".to_string()
+                    },
+                )
+            } else {
+                (
+                    "needs_review".to_string(),
+                    "Báo cáo của Carbon chưa đủ chi tiết lệnh/bằng chứng hoặc thiếu dòng VERDICT chuẩn — vui lòng rà kỹ hoặc chạy lại trước khi xác nhận nghiệm thu.".to_string(),
+                )
+            };
+
+            let now_lbl = chrono::Local::now().format("%H:%M").to_string();
+            {
+                let mut g = rt.inner.lock().unwrap();
+                g.cancels.remove(&target_slot);
+                {
+                    let sv = g.snapshot.slot_mut(target_slot);
+                    sv.operation_state = SlotOperationState::Idle;
+                    sv.current_assignment.clear();
+                    if let Some(m) = sv.messages.iter_mut().find(|m| m.id == asst_msg_id) {
+                        m.body = report_body.clone();
+                        m.streaming = false;
+                        m.status = if outcome.end_kind == TurnEndKind::Completed {
+                            "completed".to_string()
+                        } else {
+                            "error".to_string()
+                        };
+                        m.status_text.clear();
+                    }
+                }
+                if let Some(acc) = g.snapshot.streamlined.workflow_acceptances.get_mut(&root_tid) {
+                    acc.status = final_status;
+                    acc.progress_line.clear();
+                    acc.report_markdown = report_body;
+                    acc.verdict_summary_vi = verdict_summary;
+                    acc.evidence_files_count = ev_count;
+                    acc.updated_at_label = now_lbl;
+                }
+            }
+            rt.emit();
+        });
+
+        Ok(format!(
+            "Đã giao {} chạy kiểm thử nghiệm thu thực tế (chế độ: {}).",
+            target_slot.display_name(),
+            effective_mode
+        ))
+    }
+
+    pub fn streamlined_confirm_workflow_acceptance(&self, task_id: &str) -> Result<String, String> {
+        let (updated_tasks, root_tid, acc_rec) = {
+            let mut g = self.inner.lock().unwrap();
+            let tid = if task_id.trim().is_empty() {
+                g.orchestration.control.active_task_id.clone()
+            } else {
+                task_id.trim().to_string()
+            };
+            let proj_refs: Vec<&OrchestratedTask> = g
+                .orchestration
+                .tasks
+                .iter()
+                .filter(|t| !t.blocker_reason.starts_with("[SUPERSEDED_REPLAN]"))
+                .collect();
+            let anchor = proj_refs
+                .iter()
+                .copied()
+                .find(|t| t.task_id == tid)
+                .ok_or_else(|| "Không tìm thấy quy trình cần xác nhận nghiệm thu.".to_string())?;
+            let group_ids: Vec<String> =
+                crate::mobile_sync::dto::collect_viewed_plan_tasks(&proj_refs, anchor, false)
+                    .into_iter()
+                    .map(|t| t.task_id.clone())
+                    .collect();
+            if group_ids.is_empty() {
+                return Err("Quy trình chưa có bước nào.".into());
+            }
+            let incomplete = g.orchestration.tasks.iter().any(|t| {
+                group_ids.contains(&t.task_id)
+                    && !(t.technical_accepted
+                        || t.user_accepted
+                        || matches!(t.state, TaskState::Completed | TaskState::Accepted))
+            });
+            if incomplete {
+                return Err("Chưa thể nghiệm thu toàn bộ quy trình khi vẫn còn bước chưa hoàn thành.".into());
+            }
+
+            let root_tid = group_ids[0].clone();
+            let now_rfc = Utc::now().to_rfc3339();
+            let mut updated_tasks = Vec::new();
+            for t in &mut g.orchestration.tasks {
+                if group_ids.contains(&t.task_id) {
+                    t.technical_accepted = true;
+                    t.user_accepted = true;
+                    t.state = TaskState::Completed;
+                    t.blocker_reason.clear();
+                    t.updated_at = now_rfc.clone();
+                    updated_tasks.push(t.clone());
+                }
+            }
+            let plan_ver = g.snapshot.v31.current_plan_version(&root_tid);
+            let acc_rec = crate::orchestration::v31_hardening::AcceptanceHistoryRecord {
+                acceptance_id: format!(
+                    "ACC-{}",
+                    &Uuid::new_v4().simple().to_string()[..8].to_uppercase()
+                ),
+                workflow_id: root_tid.clone(),
+                plan_version: plan_ver,
+                accepted_at_ms: Utc::now().timestamp_millis(),
+                accepted_by: "Product Authority".into(),
+                note: "Nghiệm thu cuối quy trình".into(),
+            };
+            g.snapshot
+                .v31
+                .acceptance_history
+                .entry(root_tid.clone())
+                .or_default()
+                .push(acc_rec.clone());
+            g.snapshot
+                .v31
+                .business_status
+                .insert(
+                    root_tid.clone(),
+                    crate::orchestration::v31_hardening::BusinessStatus::Accepted,
+                );
+            if let Some(acc) = g.snapshot.streamlined.workflow_acceptances.get_mut(&root_tid) {
+                if acc.status == "idle" {
+                    acc.status = "passed".to_string();
+                }
+                acc.updated_at_label = chrono::Local::now().format("%H:%M").to_string();
+            }
+            g.orchestration.control.last_feedback =
+                format!("Đã nghiệm thu hoàn tất quy trình {}.", root_tid);
+            g.sync_orchestration_snapshot();
+            (updated_tasks, root_tid, acc_rec)
+        };
+        for t in &updated_tasks {
+            let _ = self.store.upsert_orchestrated_task(t);
+        }
+        let _ = self.store.v31_insert_acceptance_history(&acc_rec);
+        self.emit();
+        Ok(format!("Đã xác nhận nghiệm thu quy trình {}.", root_tid))
     }
 
     fn record_streamlined_commit_error(&self, tid: &str, err: String) -> String {
@@ -7840,6 +8612,274 @@ mod tests {
         assert!(rp.reason_vi.contains("Bổ sung bước kiểm chứng cuối cùng"));
         assert_eq!(rp.locked_completed_steps.len(), 1);
         assert!(rp.locked_completed_steps[0].contains("Bước 1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_plan_target_paths_fallback_inherits_top_level_and_objective_while_blocking_escape() {
+        let dir = std::env::temp_dir().join(format!("plan_tp_fallback_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("src/renderer")).unwrap();
+        std::fs::write(dir.join("src/renderer/App.tsx"), "export {};\n").unwrap();
+        let ws = dir.to_string_lossy().to_string();
+
+        // 1. Multi-task plan where sub-task T02 omitted `target_paths` (`[]`) inherits top-level bounded paths!
+        let md = r#"```bridge-plan
+{
+  "title": "Cập nhật giao diện phụ đề",
+  "objective": "Sửa src/renderer/App.tsx",
+  "target_paths": ["src/renderer/App.tsx"],
+  "acceptance_mode": "dev_video",
+  "acceptance_scenario_vi": "Mở app dev, nạp 0000.mp4 và kiểm tra phụ đề hiển thị.",
+  "tasks": [
+    {"id": "T01", "title": "Cập nhật App.tsx", "target_paths": ["src/renderer/App.tsx"]},
+    {"id": "T02", "title": "Rà soát hiển thị", "target_paths": [], "depends_on": ["T01"]}
+  ]
+}
+```"#;
+        let (_, prop_opt) = crate::orchestration::plan::extract_plan_from_markdown(md, &ws);
+        let prop = prop_opt.expect("parsed plan");
+        assert!(prop.is_valid, "expected valid plan after bounded fallback, warn={}", prop.validation_warning);
+        assert_eq!(prop.tasks[1].target_paths, vec!["src/renderer/App.tsx".to_string()]);
+        assert_eq!(prop.acceptance_mode, "dev_video");
+        assert!(prop.acceptance_scenario_vi.contains("0000.mp4"));
+
+        // 2. Single-task plan with empty `target_paths` extracts existing real workspace file mentioned in objective
+        let md2 = r#"```bridge-plan
+{
+  "title": "Sửa nhẹ App",
+  "objective": "Điều chỉnh hiển thị trong `src/renderer/App.tsx`",
+  "target_paths": []
+}
+```"#;
+        let (_, p2_opt) = crate::orchestration::plan::extract_plan_from_markdown(md2, &ws);
+        let p2 = p2_opt.expect("parsed fallback plan");
+        assert!(p2.is_valid, "warn={}", p2.validation_warning);
+        assert_eq!(p2.target_paths, vec!["src/renderer/App.tsx".to_string()]);
+
+        // 3. Broad root "." and escape "../outside.rs" MUST still be rejected!
+        let md_dot = "```bridge-plan\n{\"title\":\"Bad Dot\",\"target_paths\":[\".\"]}\n```";
+        assert!(!crate::orchestration::plan::extract_plan_from_markdown(md_dot, &ws).1.unwrap().is_valid);
+        let md_esc = "```bridge-plan\n{\"title\":\"Bad Escape\",\"target_paths\":[\"../outside.rs\"]}\n```";
+        assert!(!crate::orchestration::plan::extract_plan_from_markdown(md_esc, &ws).1.unwrap().is_valid);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_carbon_acceptance_policy_allows_readonly_external_video_and_evidence_write_while_blocking_source_and_da4() {
+        use crate::adapters::agy::{
+            evaluate_agy_permission_request_tiered, AcpTier1PermissionDecision,
+        };
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("carbon_acc_pol_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join(".bridge/evidence/TASK-ACC1")).unwrap();
+        std::fs::write(dir.join("src/App.tsx"), "export {};\n").unwrap();
+        let ws = dir.to_string_lossy().to_string();
+        let video_path = ACCEPTANCE_VIDEO_0_PATH.to_string();
+        let policy = NativeTurnPermissionPolicy::carbon_acceptance_verification(
+            &ws,
+            "TASK-ACC1",
+            ".bridge/evidence/TASK-ACC1",
+            vec![video_path.clone()],
+            true,
+        );
+        let opts = json!([
+            {"optionId": "allow-once", "kind": "allow_once"},
+            {"optionId": "reject-once", "kind": "reject_once"}
+        ]);
+
+        // Allows reading approved external sample video
+        assert!(matches!(
+            evaluate_agy_permission_request_tiered(
+                "session/request_permission",
+                &json!({
+                    "options": opts,
+                    "toolCall": { "kind": "read", "title": "read_file", "rawInput": { "Path": video_path } }
+                }),
+                &policy,
+            ),
+            AcpTier1PermissionDecision::AllowOnce { .. }
+        ));
+        // Allows writing evidence inside `.bridge/evidence/TASK-ACC1`
+        assert!(matches!(
+            evaluate_agy_permission_request_tiered(
+                "session/request_permission",
+                &json!({
+                    "options": opts,
+                    "toolCall": { "kind": "edit", "title": "write_file", "rawInput": { "Path": ".bridge/evidence/TASK-ACC1/screen.png" } }
+                }),
+                &policy,
+            ),
+            AcpTier1PermissionDecision::AllowOnce { .. }
+        ));
+        // Blocks modifying product source `src/App.tsx`
+        assert!(matches!(
+            evaluate_agy_permission_request_tiered(
+                "session/request_permission",
+                &json!({
+                    "options": opts,
+                    "toolCall": { "kind": "edit", "title": "write_file", "rawInput": { "Path": "src/App.tsx" } }
+                }),
+                &policy,
+            ),
+            AcpTier1PermissionDecision::Decline { .. }
+        ));
+        // Blocks modifying the external sample video file itself!
+        assert!(matches!(
+            evaluate_agy_permission_request_tiered(
+                "session/request_permission",
+                &json!({
+                    "options": opts,
+                    "toolCall": { "kind": "edit", "title": "write_file", "rawInput": { "Path": ACCEPTANCE_VIDEO_0_PATH } }
+                }),
+                &policy,
+            ),
+            AcpTier1PermissionDecision::Decline { .. }
+        ));
+        // Allows bounded verification command referencing approved sample video
+        assert!(matches!(
+            evaluate_agy_permission_request_tiered(
+                "session/request_permission",
+                &json!({
+                    "options": opts,
+                    "toolCall": {
+                        "kind": "execute",
+                        "title": "run_command",
+                        "rawInput": { "CommandLine": format!("node scripts/smoke.mjs \"{}\"", ACCEPTANCE_VIDEO_0_PATH) }
+                    }
+                }),
+                &policy,
+            ),
+            AcpTier1PermissionDecision::AllowOnce { .. }
+        ));
+        // Hard-blocks dangerous DA4 commands (`git push`, `rm -rf`, `taskkill`)
+        for bad_cmd in ["git push origin main", "rm -rf src", "taskkill /IM electron.exe"] {
+            assert!(matches!(
+                evaluate_agy_permission_request_tiered(
+                    "session/request_permission",
+                    &json!({
+                        "options": opts,
+                        "toolCall": { "kind": "execute", "title": "run_command", "rawInput": { "CommandLine": bad_cmd } }
+                    }),
+                    &policy,
+                ),
+                AcpTier1PermissionDecision::Decline { hard_da4: true, .. }
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_workflow_carbon_acceptance_e2e_rejects_superficial_report_and_passes_factual_report_with_evidence() {
+        let (dir, rt, pid) = setup_streamlined_test("carbon_acc_e2e");
+        std::fs::create_dir_all(dir.join("src/renderer")).unwrap();
+        std::fs::write(dir.join("src/renderer/TtsPanel.tsx"), "export {};\n").unwrap();
+        let d1 = serde_json::to_string(
+            &compute_target_files_digest_manifest(
+                &dir.to_string_lossy(),
+                &["src/renderer/TtsPanel.tsx".into()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        {
+            let mut g = rt.inner.lock().unwrap();
+            let mut t = make_test_task(
+                &pid,
+                &dir,
+                "TASK-CACC1",
+                1,
+                1,
+                "Hoàn thiện luồng tạo giọng TTS trên video",
+                TaskState::Accepted,
+                false,
+                vec!["src/renderer/TtsPanel.tsx"],
+                vec![],
+                d1,
+            );
+            t.technical_accepted = true;
+            t.user_accepted = false;
+            g.orchestration.tasks.push(t);
+            g.orchestration.control.active_task_id = "TASK-CACC1".into();
+            g.snapshot.slot_mut(SlotId::Carbon).connection_state = SlotConnectionState::Connected;
+            g.snapshot.slot_mut(SlotId::Carbon).operation_state = SlotOperationState::Idle;
+            g.sync_orchestration_snapshot();
+        }
+
+        // 1. Superficial short report MUST NOT be marked `passed` -> `needs_review`!
+        rt.set_test_live_turn_fn(Arc::new(|_, _, _, _| TurnOutcome {
+            turn_id: "t-shallow".into(),
+            end_kind: TurnEndKind::Completed,
+            final_text: "Đã test xong ổn hết.".into(),
+            model_observed: Some("gemini-4-carbon".into()),
+            effort_observed: Some("medium".into()),
+            quota_snapshot: None,
+            error_detail: None,
+            uncertain_dispatch: false,
+            process_exited: false,
+            reused_connection: true,
+        }));
+        rt.streamlined_run_carbon_acceptance_test("TASK-CACC1", Some(ACCEPTANCE_VIDEO_0_ID), true)
+            .expect("launch shallow test");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let st = rt.inner.lock().unwrap().snapshot.streamlined.workflow_acceptances.get("TASK-CACC1").map(|a| a.status.clone()).unwrap_or_default();
+            if (st != "running" && st != "idle") || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            rt.inner.lock().unwrap().snapshot.streamlined.workflow_acceptances["TASK-CACC1"].status,
+            "needs_review"
+        );
+
+        // 2. Detailed 5-section factual report + real evidence file + `VERDICT: PASS` -> `passed`!
+        let ev_dir = dir.join(".bridge/evidence/TASK-CACC1");
+        std::fs::create_dir_all(&ev_dir).unwrap();
+        std::fs::write(ev_dir.join("dev_tts_check.png"), b"\x89PNG\r\n\x1a\nmock").unwrap();
+        let detailed_report = "### 1. Môi trường & Lệnh thực tế đã chạy\nChạy npm run dev và kiểm chứng Electron với timeout 45s (exit 0).\n\n### 2. Video / Dữ liệu đầu vào kiểm thử\nĐã nạp 0000.mp4 (2.7 MB) thành công.\n\n### 3. Kết quả kiểm thử chi tiết theo kịch bản\n- Mở panel TTS hiển thị đúng danh sách giọng.\n- Tạo âm thanh WAV nghe rõ và chèn vào timeline chính xác.\n\n### 4. Tệp bằng chứng thực tế đã tạo\n- .bridge/evidence/TASK-CACC1/dev_tts_check.png\n\n### 5. Kết luận nghiệm thu\nToàn bộ tiêu chí đều đạt thực tế.\nVERDICT: PASS";
+        rt.set_test_live_turn_fn(Arc::new(move |_, _, _, _| TurnOutcome {
+            turn_id: "t-real".into(),
+            end_kind: TurnEndKind::Completed,
+            final_text: detailed_report.to_string(),
+            model_observed: Some("gemini-4-carbon".into()),
+            effort_observed: Some("medium".into()),
+            quota_snapshot: None,
+            error_detail: None,
+            uncertain_dispatch: false,
+            process_exited: false,
+            reused_connection: true,
+        }));
+        rt.streamlined_run_carbon_acceptance_test("TASK-CACC1", Some(ACCEPTANCE_VIDEO_0_ID), true)
+            .expect("launch factual test");
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let st = rt.inner.lock().unwrap().snapshot.streamlined.workflow_acceptances.get("TASK-CACC1").map(|a| a.status.clone()).unwrap_or_default();
+            if st != "running" || std::time::Instant::now() >= deadline2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let dto = project_dto(&rt);
+        let acc = dto.workflows.workflow_acceptance.expect("acceptance DTO present");
+        assert!(acc.visible);
+        assert_eq!(acc.status, "passed");
+        assert_eq!(acc.evidence_files_count, 1);
+
+        // 3. Final confirmation marks workflow `user_accepted = true` and `TaskState::Completed`
+        rt.streamlined_confirm_workflow_acceptance("TASK-CACC1")
+            .expect("confirm acceptance");
+        {
+            let g = rt.inner.lock().unwrap();
+            let t_after = g.orchestration.task("TASK-CACC1").unwrap();
+            assert!(t_after.user_accepted);
+            assert_eq!(t_after.state, TaskState::Completed);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

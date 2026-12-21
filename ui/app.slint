@@ -13,6 +13,7 @@ import {
     MdBlockModel,
     ChatMessageModel,
     WorkflowNodeModel,
+    WorkflowAcceptanceUiModel,
     WorkflowEdgeModel,
     ScopePathItemModel,
     V31DefectUiItem,
@@ -78,6 +79,7 @@ export {
     MdBlockModel,
     ChatMessageModel,
     WorkflowNodeModel,
+    WorkflowAcceptanceUiModel,
     WorkflowEdgeModel,
     ArtifactModel,
     SettingsCategoryModel,
@@ -357,6 +359,7 @@ export component MainWindow inherits Window {
     in-out property <[StreamlinedPermUiItem]> streamlined-perm-items;
     in-out property <string> streamlined-rejected-perm-summary: "";
     in-out property <StreamlinedAnalysisUiModel> streamlined-step-analysis;
+    in-out property <WorkflowAcceptanceUiModel> workflow-acceptance;
     in-out property <bool> streamlined-replan-composer-open: false;
     in-out property <string> streamlined-replan-input: "";
     callback streamlined-start-step();
@@ -380,6 +383,9 @@ export component MainWindow inherits Window {
     callback streamlined-reject-perms();
     callback streamlined-retry-without-rejected();
     callback streamlined-submit-plan-adjustment(string);
+    callback streamlined-select-acceptance-video(string);
+    callback streamlined-run-carbon-acceptance(bool);
+    callback streamlined-confirm-workflow-acceptance();
 
     // Orchestration Control & Status
     in-out property <string> orch-control-label: "READY";
@@ -1408,6 +1414,7 @@ export component MainWindow inherits Window {
                 streamlined-perm-items: root.streamlined-perm-items;
                 streamlined-rejected-perm-summary: root.streamlined-rejected-perm-summary;
                 streamlined-step-analysis: root.streamlined-step-analysis;
+                workflow-acceptance: root.workflow-acceptance;
                 streamlined-replan-composer-open <=> root.streamlined-replan-composer-open;
                 streamlined-replan-input <=> root.streamlined-replan-input;
                 streamlined-start-step => { root.streamlined-start-step(); }
@@ -1431,6 +1438,9 @@ export component MainWindow inherits Window {
                 streamlined-reject-perms => { root.streamlined-reject-perms(); }
                 streamlined-retry-without-rejected => { root.streamlined-retry-without-rejected(); }
                 streamlined-submit-plan-adjustment(req) => { root.streamlined-submit-plan-adjustment(req); }
+                streamlined-select-acceptance-video(vid) => { root.streamlined-select-acceptance-video(vid); }
+                streamlined-run-carbon-acceptance(fv) => { root.streamlined-run-carbon-acceptance(fv); }
+                streamlined-confirm-workflow-acceptance => { root.streamlined-confirm-workflow-acceptance(); }
             }
         }
 

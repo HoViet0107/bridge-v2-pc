@@ -97,6 +97,8 @@ pub struct NativeTurnPermissionPolicy {
     pub allow_scoped_write: bool,
     pub allow_codex_da2_escalation: bool,
     pub allowed_target_paths: Vec<String>,
+    pub extra_allowed_readonly_paths: Vec<String>,
+    pub allow_bounded_verification_commands: bool,
     pub dynamic_grants: Arc<Mutex<DynamicTurnGrants>>,
     pub context_label: String,
     pub language_vi: bool,
@@ -116,6 +118,8 @@ impl NativeTurnPermissionPolicy {
             allow_scoped_write: false,
             allow_codex_da2_escalation: false,
             allowed_target_paths: Vec::new(),
+            extra_allowed_readonly_paths: Vec::new(),
+            allow_bounded_verification_commands: false,
             dynamic_grants: Arc::new(Mutex::new(DynamicTurnGrants::default())),
             context_label: context_label.to_string(),
             language_vi,
@@ -132,6 +136,8 @@ impl NativeTurnPermissionPolicy {
             allow_scoped_write: false,
             allow_codex_da2_escalation: false,
             allowed_target_paths: Vec::new(),
+            extra_allowed_readonly_paths: Vec::new(),
+            allow_bounded_verification_commands: false,
             dynamic_grants: Arc::new(Mutex::new(DynamicTurnGrants::default())),
             context_label: context_label.to_string(),
             language_vi,
@@ -163,8 +169,54 @@ impl NativeTurnPermissionPolicy {
             } else {
                 Vec::new()
             },
+            extra_allowed_readonly_paths: Vec::new(),
+            allow_bounded_verification_commands: false,
             dynamic_grants: Arc::new(Mutex::new(DynamicTurnGrants::default())),
             context_label: context_label.to_string(),
+            language_vi,
+        }
+    }
+
+    /// Scoped policy for final real-environment Workflow Acceptance Verification by Carbon:
+    /// - Full read inside `workspace_path` + exact approved external read-only sample video paths.
+    /// - Write ONLY inside `evidence_rel_dir` (e.g. `.bridge/evidence/<task_id>`), NEVER product source files.
+    /// - Bounded verification commands allowed via single-use `allow_once` (hard DA4 still blocks destructive/git-write/remote/secret access).
+    pub fn carbon_acceptance_verification(
+        workspace_path: &str,
+        task_id: &str,
+        evidence_rel_dir: &str,
+        extra_readonly_files: Vec<String>,
+        language_vi: bool,
+    ) -> Self {
+        let clean_ev = evidence_rel_dir
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string();
+        let valid_ev = !workspace_path.trim().is_empty()
+            && !clean_ev.is_empty()
+            && paths_within_workspace(workspace_path, std::slice::from_ref(&clean_ev));
+        Self {
+            workspace_path: workspace_path.trim().to_string(),
+            task_id: task_id.trim().to_string(),
+            operation_id: format!("ACCEPT-{}", task_id.trim()),
+            allow_workspace_read: !workspace_path.trim().is_empty(),
+            allow_scoped_write: valid_ev,
+            allow_codex_da2_escalation: false,
+            allowed_target_paths: if valid_ev {
+                vec![clean_ev]
+            } else {
+                Vec::new()
+            },
+            extra_allowed_readonly_paths: extra_readonly_files
+                .into_iter()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty() && !is_protected_da4_path(p))
+                .collect(),
+            allow_bounded_verification_commands: true,
+            dynamic_grants: Arc::new(Mutex::new(DynamicTurnGrants::default())),
+            context_label: "CarbonAcceptanceVerification".to_string(),
             language_vi,
         }
     }
@@ -1386,6 +1438,23 @@ fn contains_shell_operator_or_subshell(cmd: &str) -> bool {
     quote.is_some()
 }
 
+fn is_approved_extra_readonly_path(candidate: &str, extra_readonly_paths: &[String]) -> bool {
+    if extra_readonly_paths.is_empty() || is_protected_da4_path(candidate) {
+        return false;
+    }
+    let norm = |s: &str| -> String {
+        s.trim()
+            .trim_matches(|c| matches!(c, '"' | '\''))
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    };
+    let cand_norm = norm(candidate);
+    if cand_norm.is_empty() || cand_norm.contains("..") {
+        return false;
+    }
+    extra_readonly_paths.iter().any(|allowed| norm(allowed) == cand_norm)
+}
+
 /// Hard `DA4` prohibited boundary check — non-overridable by `Codex (DA2)` or dynamic grants (`Stage 3.6 §2.1.3`)!
 /// Returns `Some(reason)` when the action is unconditionally prohibited (`HardDenyDa4`).
 pub fn check_hard_da4_prohibition(
@@ -1393,6 +1462,17 @@ pub fn check_hard_da4_prohibition(
     extracted_paths: &[String],
     command_line: &str,
     cwd: &str,
+    language_vi: bool,
+) -> Option<String> {
+    check_hard_da4_prohibition_ext(workspace_path, extracted_paths, command_line, cwd, &[], language_vi)
+}
+
+pub fn check_hard_da4_prohibition_ext(
+    workspace_path: &str,
+    extracted_paths: &[String],
+    command_line: &str,
+    cwd: &str,
+    extra_readonly_paths: &[String],
     language_vi: bool,
 ) -> Option<String> {
     let ws = workspace_path.trim();
@@ -1416,18 +1496,27 @@ pub fn check_hard_da4_prohibition(
 
     // 2. Check extracted paths for workspace escape & protected secret / `.git/` paths
     if !extracted_paths.is_empty() {
-        if !ws.is_empty() && !paths_within_workspace(ws, extracted_paths) {
-            return Some(if language_vi {
-                format!(
-                    "[DA4 · GOV-G04] Đã chặn truy cập đường dẫn vượt ra ngoài thư mục dự án: {:?}.",
-                    extracted_paths
-                )
-            } else {
-                format!(
-                    "[DA4 · GOV-G04] Blocked path(s) escaping project workspace boundary: {:?}.",
-                    extracted_paths
-                )
-            });
+        if !ws.is_empty() {
+            let disallowed_outside: Vec<&String> = extracted_paths
+                .iter()
+                .filter(|p| {
+                    !paths_within_workspace(ws, std::slice::from_ref(*p))
+                        && !is_approved_extra_readonly_path(p, extra_readonly_paths)
+                })
+                .collect();
+            if !disallowed_outside.is_empty() {
+                return Some(if language_vi {
+                    format!(
+                        "[DA4 · GOV-G04] Đã chặn truy cập đường dẫn vượt ra ngoài thư mục dự án: {:?}.",
+                        extracted_paths
+                    )
+                } else {
+                    format!(
+                        "[DA4 · GOV-G04] Blocked path(s) escaping project workspace boundary: {:?}.",
+                        extracted_paths
+                    )
+                });
+            }
         }
         if let Some(secret_p) = extracted_paths.iter().find(|p| is_protected_da4_path(p)) {
             return Some(if language_vi {
@@ -1521,6 +1610,7 @@ pub fn check_hard_da4_prohibition(
                 if looks_like_path
                     && !ws.is_empty()
                     && !paths_within_workspace(ws, &[clean_tok.to_string()])
+                    && !is_approved_extra_readonly_path(clean_tok, extra_readonly_paths)
                 {
                     return Some(if language_vi {
                         format!(
@@ -2006,11 +2096,12 @@ pub fn evaluate_agy_permission_request_tiered(
     };
 
     // Non-overridable Hard DA4 Prohibited Boundary Check FIRST (`Stage 3.6 §2.1.3`)!
-    if let Some(da4_reason) = check_hard_da4_prohibition(
+    if let Some(da4_reason) = check_hard_da4_prohibition_ext(
         &policy.workspace_path,
         &extracted_paths,
         cmd_for_da4,
         cwd_for_da4,
+        &policy.extra_allowed_readonly_paths,
         vi,
     ) {
         return AcpTier1PermissionDecision::Decline {
@@ -2622,6 +2713,30 @@ pub fn evaluate_agy_permission_request_tiered(
                         summary,
                     };
                 }
+            }
+
+            // 2b. Final Carbon Acceptance Verification: allow bounded non-DA4 verification commands
+            // (all destructive, git-write, remote, secret, and out-of-workspace paths already blocked by DA4 above).
+            if policy.allow_bounded_verification_commands
+                && !command_line.trim().is_empty()
+                && (cwd.trim().is_empty()
+                    || paths_within_workspace(&policy.workspace_path, &[cwd.trim().to_string()]))
+            {
+                let summary = if vi {
+                    format!(
+                        "[Carbon Nghiệm thu] Đã cấp quyền đơn lẻ (allow_once) chạy lệnh kiểm thử thực tế: `{}`",
+                        command_line.trim()
+                    )
+                } else {
+                    format!(
+                        "[Carbon Acceptance] Authorized single-use verification command: `{}`",
+                        command_line.trim()
+                    )
+                };
+                return AcpTier1PermissionDecision::AllowOnce {
+                    option_id: allow_once_id,
+                    summary,
+                };
             }
 
             // 3. Orchestrated turn -> Escalate bounded non-DA4 technical command to Tier 2 `Codex (DA2)`!

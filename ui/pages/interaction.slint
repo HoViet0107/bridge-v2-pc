@@ -2192,6 +2192,8 @@ export component InteractionPage inherits Rectangle {
                             mouse-cursor: pointer;
                             clicked => {
                                 root.chat-mode = "survey";
+                                root.survey-target = "auto";
+                                root.select-survey-target("auto");
                                 root.ask-plan-mode = false;
                                 root.chat-mode-changed("survey");
                             }
