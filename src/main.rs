@@ -3628,7 +3628,7 @@ fn slot_model_dropdown_options(slot_id: SlotId, snap: &RuntimeSnapshot) -> (Vec<
             }
         }
     } else if slot.provider == ProviderKind::Agy {
-        for id in ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"] {
+        for id in ["gemini-4-hydrogen", "gemini-helium", "gemini-4-neon", "gemini-4-carbon"] {
             if slot_id.allows_model(id) {
                 opts.push(DropdownOptionModel {
                     id: SharedString::from(id),
@@ -3807,7 +3807,7 @@ fn slot_id_from_str(id: &str) -> SlotId {
         "neon" => SlotId::Neon,
         "carbon" => SlotId::Carbon,
         "flexible" => SlotId::Flexible,
-        "agent6" | "agent_6" | "agent-6" => SlotId::Agent6,
+        "agent6" | "agent_6" | "agent-6" | "helium" => SlotId::Agent6,
         "neon_orchestrator" | "neon-orchestrator" | "neon_orch" => SlotId::NeonOrchestrator,
         "carbon_orchestrator" | "carbon-orchestrator" | "carbon_orch" => SlotId::CarbonOrchestrator,
         _ => SlotId::Hydrogen,
@@ -3987,6 +3987,7 @@ fn format_model_display(model_id: &str, snap: &RuntimeSnapshot, provider: Provid
     }
     match trimmed {
         "gemini-4-hydrogen" => "Gemini 4 Hydrogen".to_string(),
+        "gemini-helium" => "Gemini Helium".to_string(),
         "gemini-4-neon" => "Gemini 4 Neon".to_string(),
         "gemini-4-carbon" => "Gemini 4 Carbon".to_string(),
         "standard" => if vi { "Tầng Tiêu chuẩn (AGY)".to_string() } else { "Standard Tier (AGY)".to_string() },
@@ -4174,7 +4175,7 @@ fn build_slot_model(slot_view: &AgentSlotRuntimeView, snap: &RuntimeSnapshot) ->
             SlotId::Neon => "Thực thi",
             SlotId::Carbon => "Kiểm chứng",
             SlotId::Flexible => "Linh hoạt (AGY)",
-            SlotId::Agent6 => "Phụ trợ Agent 6",
+            SlotId::Agent6 => "Khảo sát / Helium",
             SlotId::NeonOrchestrator => "Orchestrator phục hồi",
             SlotId::CarbonOrchestrator => "Orchestrator kiểm chứng",
         }
@@ -4190,7 +4191,7 @@ fn build_slot_model(slot_view: &AgentSlotRuntimeView, snap: &RuntimeSnapshot) ->
             SlotId::Neon => "Thực thi AGY — thực hiện & sửa đổi thay đổi trong phạm vi đường dẫn mục tiêu được phê duyệt",
             SlotId::Carbon => "Kiểm chứng Độc lập AGY — chỉ đọc xác minh chất lượng (tách biệt bắt buộc Tác giả ≠ Kiểm chứng)",
             SlotId::Flexible => "Slot Linh hoạt AGY (PAS05) — hỗ trợ khảo sát/thực thi/kiểm chứng; bắt buộc xóa ngữ cảnh trước khi tái phân công",
-            SlotId::Agent6 => "Phiên Hydrogen tách riêng cho User/Codex (không tham gia slot quy trình; mặc định chỉ đọc)",
+            SlotId::Agent6 => "Phiên Gemini Helium chuyên khảo sát nhanh & phụ trợ chỉ đọc (không tham gia slot ghi quy trình)",
             SlotId::NeonOrchestrator => "Kênh thực thi chỉ đọc của Neon Orchestrator — phục hồi môi trường, build, chạy ứng dụng và sửa lỗi trong phạm vi cấp quyền TTL",
             SlotId::CarbonOrchestrator => "Kênh thực thi chỉ đọc của Carbon Orchestrator — kiểm chứng thực tế GUI, ảnh, WAV, log và bằng chứng độc lập trong phạm vi cấp quyền TTL",
         }
@@ -4217,7 +4218,7 @@ fn build_slot_model(slot_view: &AgentSlotRuntimeView, snap: &RuntimeSnapshot) ->
             SlotId::Neon => "Thực thi & Sửa đổi (AGY)",
             SlotId::Carbon => "Kiểm chứng Độc lập (AGY)",
             SlotId::Flexible => "Chuyên trách Linh hoạt (AGY · Bắt buộc xóa ngữ cảnh)",
-            SlotId::Agent6 => "Agent 6 Phụ trợ Độc lập (Hydrogen · Chỉ đọc mặc định)",
+            SlotId::Agent6 => "Helium Khảo sát & Phụ trợ (Gemini Helium · Chỉ đọc)",
             SlotId::NeonOrchestrator => "Neon Orchestrator (Phục hồi & Build · Chỉ đọc)",
             SlotId::CarbonOrchestrator => "Carbon Orchestrator (Kiểm chứng GUI/Bằng chứng · Chỉ đọc)",
         }
@@ -5230,6 +5231,79 @@ fn resolve_inspected_or_active_task_id(ui: &MainWindow, snap: &RuntimeSnapshot) 
     } else {
         snap.orchestration.control.active_task_id.clone()
     }
+}
+
+fn sync_interaction_projection_after_mode_or_target(ui: &MainWindow, snap: &RuntimeSnapshot) {
+    let vi = is_vi(snap);
+    let is_group_chat = ui.get_interaction_is_group_chat();
+    if !is_group_chat {
+        return;
+    }
+    ui.set_interaction_survey_target(SharedString::from(snap.v31.survey_target.as_str()));
+    let active_chat_mode = ui.get_interaction_chat_mode().to_string();
+    let dispatch_slot_id = if active_chat_mode == "survey" {
+        crate::runtime::v31_ops::preview_survey_target_slot(snap, &snap.v31.survey_target)
+    } else {
+        SlotId::Codex
+    };
+    let target_view = snap.slot(dispatch_slot_id);
+    ui.set_interaction_target_name(SharedString::from(dispatch_slot_id.display_name()));
+    if active_chat_mode == "survey" {
+        ui.set_interaction_target_label(SharedString::from(if vi {
+            format!(
+                "Kênh Chung · Khảo sát chỉ đọc ({}: {})",
+                dispatch_slot_id.display_name(),
+                localized_connection_state(target_view.connection_state, true)
+            )
+        } else {
+            format!(
+                "Group Chat · Read-Only Survey ({}: {})",
+                dispatch_slot_id.display_name(),
+                localized_connection_state(target_view.connection_state, false)
+            )
+        }));
+        ui.set_interaction_target_icon(SharedString::from(dispatch_slot_id.id_str()));
+    } else {
+        ui.set_interaction_target_label(SharedString::from(if vi {
+            format!(
+                "Kênh Chung (Nhóm 8 Agent · Codex: {})",
+                localized_connection_state(target_view.connection_state, true)
+            )
+        } else {
+            format!(
+                "Group Chat (All 8 Agents · Codex: {})",
+                localized_connection_state(target_view.connection_state, false)
+            )
+        }));
+        ui.set_interaction_target_icon(SharedString::from("agents"));
+    }
+    ui.set_interaction_status_badge(SharedString::from(format!(
+        "{}: {}",
+        dispatch_slot_id.display_name(),
+        localized_connection_state(target_view.connection_state, vi)
+    )));
+    ui.set_interaction_status_tone(SharedString::from(target_view.connection_state.tone()));
+    ui.set_interaction_target_connected(
+        target_view.connection_state == SlotConnectionState::Connected,
+    );
+    let target_sending = matches!(
+        target_view.operation_state,
+        SlotOperationState::Sending | SlotOperationState::Cancelling
+    );
+    let target_cancelling = target_view.operation_state == SlotOperationState::Cancelling;
+    let target_connecting = matches!(
+        target_view.connection_state,
+        SlotConnectionState::Connecting | SlotConnectionState::Reconnecting
+    );
+    let any_other_slot_sending = SlotId::ALL
+        .iter()
+        .any(|&sid| sid != dispatch_slot_id && snap.slot(sid).operation_state.blocks_mutation());
+    let global_turn_locked =
+        !target_sending && (snap.has_any_orchestration_busy() || any_other_slot_sending);
+    ui.set_interaction_target_sending(target_sending);
+    ui.set_interaction_target_cancelling(target_cancelling);
+    ui.set_interaction_target_connecting(target_connecting);
+    ui.set_interaction_global_turn_locked(global_turn_locked);
 }
 
 fn sync_v31_projection(ui: &MainWindow, snap: &RuntimeSnapshot) {
@@ -6300,12 +6374,34 @@ fn sync_runtime_projection(
     let is_codex_recipient = is_group_chat;
     ui.set_interaction_slot_dropdown_index(dropdown_idx);
     ui.set_interaction_is_codex_recipient(is_codex_recipient);
+    ui.set_interaction_survey_target(SharedString::from(snap.v31.survey_target.as_str()));
 
-    let target_view = snap.slot(target_slot_id);
-    let target_model = &slot_models[target_slot_id.as_index()];
+    let active_chat_mode = ui.get_interaction_chat_mode().to_string();
+    let dispatch_slot_id = if is_group_chat && active_chat_mode == "survey" {
+        crate::runtime::v31_ops::preview_survey_target_slot(snap, &snap.v31.survey_target)
+    } else {
+        target_slot_id
+    };
+    let target_view = snap.slot(dispatch_slot_id);
+    let target_model = &slot_models[dispatch_slot_id.as_index()];
     let bound_or_active_sid = slot_bound_session_key(target_view);
-    ui.set_interaction_target_name(SharedString::from(target_slot_id.display_name()));
-    if is_group_chat {
+    ui.set_interaction_target_name(SharedString::from(dispatch_slot_id.display_name()));
+    if is_group_chat && active_chat_mode == "survey" {
+        ui.set_interaction_target_label(SharedString::from(if vi {
+            format!(
+                "Kênh Chung · Khảo sát chỉ đọc ({}: {})",
+                dispatch_slot_id.display_name(),
+                localized_connection_state(target_view.connection_state, true)
+            )
+        } else {
+            format!(
+                "Group Chat · Read-Only Survey ({}: {})",
+                dispatch_slot_id.display_name(),
+                localized_connection_state(target_view.connection_state, false)
+            )
+        }));
+        ui.set_interaction_target_icon(SharedString::from(dispatch_slot_id.id_str()));
+    } else if is_group_chat {
         ui.set_interaction_target_label(SharedString::from(if vi {
             format!(
                 "Kênh Chung (Nhóm 8 Agent · Codex: {})",
@@ -6329,7 +6425,7 @@ fn sync_runtime_projection(
     }
     ui.set_interaction_status_badge(SharedString::from(format!(
         "{}: {}",
-        target_slot_id.display_name(),
+        dispatch_slot_id.display_name(),
         localized_connection_state(target_view.connection_state, vi)
     )));
     ui.set_interaction_status_tone(SharedString::from(target_view.connection_state.tone()));
@@ -6347,7 +6443,7 @@ fn sync_runtime_projection(
     );
     let any_other_slot_sending = SlotId::ALL
         .iter()
-        .any(|&sid| sid != target_slot_id && snap.slot(sid).operation_state.blocks_mutation());
+        .any(|&sid| sid != dispatch_slot_id && snap.slot(sid).operation_state.blocks_mutation());
     let global_turn_locked =
         !target_sending && (snap.has_any_orchestration_busy() || any_other_slot_sending);
     ui.set_interaction_target_sending(target_sending);
@@ -11294,9 +11390,15 @@ fn main() -> Result<(), slint::PlatformError> {
                 } else {
                     None
                 };
-                let send_res = rt.v31_send_general_chat(
+                let survey_target_owned = ui.get_interaction_survey_target().to_string();
+                let send_res = rt.v31_send_general_chat_ext(
                     "general",
                     &chat_mode,
+                    if chat_mode == "survey" {
+                        Some(survey_target_owned.as_str())
+                    } else {
+                        None
+                    },
                     raw_prompt,
                     plan_wrapped,
                     &ws,
@@ -11306,7 +11408,9 @@ fn main() -> Result<(), slint::PlatformError> {
                         drafts.borrow_mut().clear(target_slot, &sid);
                         ui.set_interaction_draft(SharedString::new());
                         ui.set_expanded_editor_open(false);
-                        sync_v31_projection(&ui, &rt.snapshot());
+                        let fresh = rt.snapshot();
+                        sync_v31_projection(&ui, &fresh);
+                        sync_interaction_projection_after_mode_or_target(&ui, &fresh);
                     }
                     Err(err) => ui.set_interaction_error_text(SharedString::from(err)),
                 }
@@ -12402,10 +12506,33 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
+        ui.on_select_survey_target(move |target| {
+            rt.v31_set_survey_target(target.as_str());
+            if let Some(ui) = ui_weak.upgrade() {
+                let snap = rt.snapshot();
+                sync_interaction_projection_after_mode_or_target(&ui, &snap);
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_chat_mode_changed(move |_mode| {
+            if let Some(ui) = ui_weak.upgrade() {
+                let snap = rt.snapshot();
+                sync_interaction_projection_after_mode_or_target(&ui, &snap);
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
         ui.on_accept_mode_suggestion(move |_m| {
             rt.v31_clear_mode_suggestion();
             if let Some(ui) = ui_weak.upgrade() {
-                sync_v31_projection(&ui, &rt.snapshot());
+                let snap = rt.snapshot();
+                sync_v31_projection(&ui, &snap);
+                sync_interaction_projection_after_mode_or_target(&ui, &snap);
             }
         });
     }
@@ -19905,6 +20032,10 @@ while ($true) {
         assert!(!SlotId::Carbon.allows_model("gemini-4-neon"));
         assert!(!SlotId::Carbon.allows_model("gemini-4-hydrogen"));
 
+        assert!(SlotId::Agent6.allows_model("gemini-helium"));
+        assert!(!SlotId::Agent6.allows_model("gemini-4-hydrogen"));
+        assert_eq!(SlotId::Agent6.display_name(), "Helium");
+
         // Flexible allows genuine Gemini 4 models while banning orchestrator models
         assert!(SlotId::Flexible.allows_model("gemini-4-hydrogen"));
         assert!(SlotId::Flexible.allows_model("gemini-4-neon"));
@@ -20049,6 +20180,7 @@ while ($true) {
         assert_eq!(snap.slot(SlotId::Hydrogen).requested_model, "gemini-4-hydrogen");
         assert_eq!(snap.slot(SlotId::Neon).requested_model, "gemini-4-neon");
         assert_eq!(snap.slot(SlotId::Carbon).requested_model, "gemini-4-carbon");
+        assert_eq!(snap.slot(SlotId::Agent6).requested_model, "gemini-helium");
         assert_eq!(
             snap.slot(SlotId::Flexible).requested_model,
             "gemini-4-neon",

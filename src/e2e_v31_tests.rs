@@ -1525,3 +1525,161 @@ fn e2e_14_carbon_p0_p1_audit_regression_guard() {
     drop(store2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_15_survey_mode_routes_to_hydrogen_or_helium_and_codex_inherits_survey_context() {
+    fn wait_until_slot_idle(rt: &RuntimeManager, slot: SlotId) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if rt.snapshot().slot(slot).operation_state == crate::adapters::SlotOperationState::Idle {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("Timed out waiting for slot {:?} to become Idle", slot);
+    }
+
+    let (dir, _db, store, rt, _ctrl) = setup_e2e("survey_hydrogen_helium");
+    let ws = dir.to_string_lossy().to_string();
+
+    // 1. Slot 06 (`agent6`) is upgraded to Helium (`gemini-helium`), Slot 02 stays Hydrogen (`gemini-4-hydrogen`)
+    assert_eq!(SlotId::Agent6.display_name(), "Helium");
+    assert_eq!(SlotId::Agent6.expected_fixed_model(), Some("gemini-helium"));
+    assert_eq!(SlotId::Hydrogen.expected_fixed_model(), Some("gemini-4-hydrogen"));
+    assert_eq!(rt.snapshot().slot(SlotId::Agent6).requested_model, "gemini-helium");
+    assert_eq!(rt.snapshot().slot(SlotId::Hydrogen).requested_model, "gemini-4-hydrogen");
+
+    let seen_calls = Arc::new(Mutex::new(Vec::<(SlotId, String)>::new()));
+    let sc = Arc::clone(&seen_calls);
+    rt.set_test_live_turn_fn(Arc::new(move |slot, _op, prompt, _tx| {
+        sc.lock().unwrap().push((slot, prompt.to_string()));
+        let reply = match slot {
+            SlotId::Hydrogen => "Kết quả khảo sát từ Hydrogen: tìm thấy 3 tệp TTS ở src/main/tts/.".to_string(),
+            SlotId::Agent6 => "Kết quả khảo sát từ Helium: phát hiện tệp cũ capcut.ts cần gỡ ở Bước 4.".to_string(),
+            SlotId::Codex => "Codex đã nhận đầy đủ kết quả khảo sát và lập kế hoạch.".to_string(),
+            _ => "ok".to_string(),
+        };
+        adapters::TurnOutcome {
+            turn_id: format!("t-{}", slot.id_str()),
+            end_kind: adapters::TurnEndKind::Completed,
+            final_text: reply,
+            model_observed: None,
+            effort_observed: None,
+            quota_snapshot: None,
+            error_detail: None,
+            uncertain_dispatch: false,
+            process_exited: false,
+            reused_connection: true,
+        }
+    }));
+
+    // 2. When ONLY Codex is connected, Survey mode MUST fail cleanly & send 0 turns to Codex!
+    rt.set_slot_connected_for_test(SlotId::Codex, "codex-surv-1");
+    let err_no_agy = rt
+        .v31_send_general_chat_ext(
+            "general",
+            "survey",
+            Some("auto"),
+            "Khảo sát module TTS".into(),
+            None,
+            &ws,
+        )
+        .expect_err("Survey mode must NOT fall back to Codex");
+    assert!(err_no_agy.contains("Hydrogen") && err_no_agy.contains("Helium"));
+    assert!(seen_calls.lock().unwrap().is_empty(), "Codex must receive 0 turns during Survey");
+
+    // 3. Connect Hydrogen -> `auto` routes to Hydrogen (`SlotId::Hydrogen`)
+    rt.set_slot_connected_for_test(SlotId::Hydrogen, "hydrogen-surv-1");
+    let (_, slot_h) = rt
+        .v31_send_general_chat_ext(
+            "general",
+            "survey",
+            Some("auto"),
+            "Khảo sát module TTS".into(),
+            None,
+            &ws,
+        )
+        .expect("auto survey must route to connected Hydrogen");
+    assert_eq!(slot_h, SlotId::Hydrogen);
+    wait_until_slot_idle(&rt, SlotId::Hydrogen);
+
+    // 4. Connect Helium (`SlotId::Agent6`) -> explicit `helium` routes directly to Helium!
+    rt.set_slot_connected_for_test(SlotId::Agent6, "helium-surv-1");
+    let (_, slot_he) = rt
+        .v31_send_general_chat_ext(
+            "general",
+            "survey",
+            Some("helium"),
+            "Kiểm tra tệp CapCut cũ".into(),
+            None,
+            &ws,
+        )
+        .expect("helium survey must route to Slot 06 Helium");
+    assert_eq!(slot_he, SlotId::Agent6);
+    wait_until_slot_idle(&rt, SlotId::Agent6);
+
+    // Verify visible user bubble is clean (no `[CHẾ ĐỘ:` prefix) while wire prompt carries read-only directive!
+    let snap_mid = rt.snapshot();
+    assert_eq!(
+        snap_mid.slot(SlotId::Hydrogen).messages.iter().find(|m| m.sender_kind == "you").unwrap().body,
+        "Khảo sát module TTS"
+    );
+    assert_eq!(
+        snap_mid.slot(SlotId::Agent6).messages.iter().find(|m| m.sender_kind == "you").unwrap().body,
+        "Kiểm tra tệp CapCut cũ"
+    );
+    assert!(snap_mid.slot(SlotId::Codex).messages.is_empty(), "Codex must have 0 messages during surveys");
+
+    // 5. Switch to `plan` mode (`Codex`) -> Codex wire prompt MUST automatically inherit Hydrogen + Helium survey findings!
+    let (_, slot_cx) = rt
+        .v31_send_general_chat_ext(
+            "general",
+            "plan",
+            None,
+            "Lập kế hoạch gỡ CapCut TTS dựa trên kết quả khảo sát".into(),
+            None,
+            &ws,
+        )
+        .expect("plan mode must route to Codex");
+    assert_eq!(slot_cx, SlotId::Codex);
+    wait_until_slot_idle(&rt, SlotId::Codex);
+
+    let (codex_wire_1, codex_visible_1) = {
+        let calls = seen_calls.lock().unwrap();
+        let last_cx = calls.iter().rev().find(|(s, _)| *s == SlotId::Codex).unwrap().1.clone();
+        let vis = rt
+            .snapshot()
+            .slot(SlotId::Codex)
+            .messages
+            .iter()
+            .find(|m| m.sender_kind == "you")
+            .unwrap()
+            .body
+            .clone();
+        (last_cx, vis)
+    };
+    assert_eq!(codex_visible_1, "Lập kế hoạch gỡ CapCut TTS dựa trên kết quả khảo sát");
+    assert!(codex_wire_1.contains("NGỮ CẢNH KHẢO SÁT"));
+    assert!(codex_wire_1.contains("tìm thấy 3 tệp TTS ở src/main/tts/"));
+    assert!(codex_wire_1.contains("phát hiện tệp cũ capcut.ts cần gỡ ở Bước 4"));
+
+    // 6. Follow-up Codex message MUST NOT redundantly re-send already-forwarded survey messages!
+    let (_, _) = rt
+        .v31_send_general_chat_ext(
+            "general",
+            "exchange",
+            None,
+            "Bổ sung thêm kiểm tra âm thanh".into(),
+            None,
+            &ws,
+        )
+        .unwrap();
+    wait_until_slot_idle(&rt, SlotId::Codex);
+    let calls = seen_calls.lock().unwrap();
+    let codex_wire_2 = calls.iter().rev().find(|(s, _)| *s == SlotId::Codex).unwrap().1.clone();
+    assert!(!codex_wire_2.contains("NGỮ CẢNH KHẢO SÁT"), "watermark must prevent duplicate survey forwarding");
+
+    drop(calls);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

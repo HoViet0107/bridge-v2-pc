@@ -5604,8 +5604,8 @@ mod tests {
         git_run_test(&dir, &["add", "."]);
         git_run_test(&dir, &["commit", "-m", "init"]);
 
-        std::fs::write(dir.join("src/a.ts"), "export const a = 2;\n").unwrap();
-        std::fs::write(dir.join("src/b.ts"), "export const b = 2;\n").unwrap();
+        std::fs::write(dir.join("src/a.ts"), "export const a = 2; // changed\n").unwrap();
+        std::fs::write(dir.join("src/b.ts"), "export const b = 2; // changed\n").unwrap();
 
         let d1 = serde_json::to_string(
             &compute_target_files_digest_manifest(&dir.to_string_lossy(), &["src/a.ts".into()])
@@ -5911,8 +5911,8 @@ mod tests {
         git_run_test(&dir, &["commit", "-m", "initial commit"]);
 
         // Make unstaged edit + new untracked file (do NOT touch working tree on rollback!)
-        std::fs::write(dir.join("src/a.ts"), "export const a = 2;\n").unwrap();
-        std::fs::write(dir.join("src/b.ts"), "export const b = 2;\n").unwrap();
+        std::fs::write(dir.join("src/a.ts"), "export const a = 2; // changed\n").unwrap();
+        std::fs::write(dir.join("src/b.ts"), "export const b = 2; // changed\n").unwrap();
         std::fs::write(dir.join("src/new_c.ts"), "export const c = 1;\n").unwrap();
 
         let head_before = git_run_test(&dir, &["rev-parse", "HEAD"]);
@@ -5948,7 +5948,7 @@ mod tests {
         // Working tree edits remain 100% intact!
         assert_eq!(
             std::fs::read_to_string(dir.join("src/a.ts")).unwrap(),
-            "export const a = 2;\n"
+            "export const a = 2; // changed\n"
         );
         assert_eq!(
             std::fs::read_to_string(dir.join("src/new_c.ts")).unwrap(),
@@ -6000,7 +6000,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(dir.join("src/b.ts")).unwrap(),
-            "export const b = 2;\n"
+            "export const b = 2; // changed\n"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

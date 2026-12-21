@@ -216,8 +216,16 @@ pub struct V31RuntimeState {
     pub quality_reports: Vec<QualityReportRecord>,
     pub last_mode_suggestion: Option<GeneralChatMode>,
     pub last_chat_mode_used: GeneralChatMode,
+    #[serde(default = "default_survey_target")]
+    pub survey_target: String,
+    #[serde(default)]
+    pub last_forwarded_survey_msg_id_by_codex_session: HashMap<String, u64>,
     pub last_flowcard_answer: Option<V31FlowcardReadOnlyAnswer>,
     pub last_auto_outcome: HashMap<String, AutoModeOutcome>,
+}
+
+fn default_survey_target() -> String {
+    "auto".to_string()
 }
 
 impl V31RuntimeState {
@@ -408,6 +416,146 @@ pub fn prepare_general_chat_prompt(
         ),
     };
     Ok((final_prompt, suggestion))
+}
+
+/// Normalizes the user's preferred read-only Survey slot (`"auto" | "hydrogen" | "helium"`).
+pub fn normalize_survey_target(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hydrogen" | "slot2" | "02" => "hydrogen",
+        "helium" | "agent6" | "agent_6" | "agent-6" | "slot6" | "06" => "helium",
+        _ => "auto",
+    }
+}
+
+/// Resolves the live AGY slot that executes read-only `Chế độ Khảo sát` (`Hydrogen` or `Helium`).
+/// NEVER falls back silently to `Codex`!
+pub fn resolve_survey_target_slot(
+    snap: &RuntimeSnapshot,
+    preferred: &str,
+    vi: bool,
+) -> Result<SlotId, String> {
+    let norm = normalize_survey_target(preferred);
+    match norm {
+        "hydrogen" => {
+            if snap.slot(SlotId::Hydrogen).connection_state == SlotConnectionState::Connected {
+                Ok(SlotId::Hydrogen)
+            } else {
+                Err(if vi {
+                    "Slot 02 · Hydrogen chưa kết nối. Vui lòng kết nối Hydrogen (hoặc chọn Helium / Tự động) tại trang Đặc vụ để khảo sát.".into()
+                } else {
+                    "Slot 02 · Hydrogen is not connected. Connect Hydrogen (or choose Helium / Auto) in Agents to run Survey mode.".into()
+                })
+            }
+        }
+        "helium" => {
+            if snap.slot(SlotId::Agent6).connection_state == SlotConnectionState::Connected {
+                Ok(SlotId::Agent6)
+            } else {
+                Err(if vi {
+                    "Slot 06 · Helium chưa kết nối. Vui lòng kết nối Helium (hoặc chọn Hydrogen / Tự động) tại trang Đặc vụ để khảo sát.".into()
+                } else {
+                    "Slot 06 · Helium is not connected. Connect Helium (or choose Hydrogen / Auto) in Agents to run Survey mode.".into()
+                })
+            }
+        }
+        _ => {
+            for &sid in &[SlotId::Hydrogen, SlotId::Agent6] {
+                let s = snap.slot(sid);
+                if s.connection_state == SlotConnectionState::Connected
+                    && s.operation_state == SlotOperationState::Idle
+                {
+                    return Ok(sid);
+                }
+            }
+            for &sid in &[SlotId::Hydrogen, SlotId::Agent6] {
+                if snap.slot(sid).connection_state == SlotConnectionState::Connected {
+                    return Ok(sid);
+                }
+            }
+            Err(if vi {
+                "Chế độ Khảo sát cần kết nối Slot 02 · Hydrogen hoặc Slot 06 · Helium (không gửi nhầm sang Codex). Vui lòng mở trang Đặc vụ và kết nối một trong hai slot này.".into()
+            } else {
+                "Survey mode requires Slot 02 · Hydrogen or Slot 06 · Helium to be connected (never falls back to Codex). Please connect one in Agents.".into()
+            })
+        }
+    }
+}
+
+/// Non-failing slot preview for UI badges/placeholders while `Khảo sát` mode is selected.
+pub fn preview_survey_target_slot(snap: &RuntimeSnapshot, preferred: &str) -> SlotId {
+    match normalize_survey_target(preferred) {
+        "hydrogen" => SlotId::Hydrogen,
+        "helium" => SlotId::Agent6,
+        _ => resolve_survey_target_slot(snap, "auto", true).unwrap_or(SlotId::Hydrogen),
+    }
+}
+
+fn collect_unforwarded_survey_context_for_codex(
+    snap: &RuntimeSnapshot,
+    watermark_id: u64,
+) -> Option<(String, u64)> {
+    const MAX_MESSAGES: usize = 6;
+    const MAX_BYTES: usize = 10_000;
+    let mut entries: Vec<(i64, u64, SlotId, &LiveMessage)> = Vec::new();
+    for &sid in &[SlotId::Hydrogen, SlotId::Agent6] {
+        for m in &snap.slot(sid).messages {
+            if m.id <= watermark_id || m.streaming {
+                continue;
+            }
+            if m.sender_kind != "you" && m.sender_kind != "agent" {
+                continue;
+            }
+            if m.meta.contains("OP-") || m.body.trim().is_empty() {
+                continue;
+            }
+            entries.push((m.created_at_ms, m.id, sid, m));
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by_key(|(ts, id, _, _)| (*ts, *id));
+    if !entries.iter().any(|(_, _, _, m)| m.sender_kind == "agent") {
+        return None;
+    }
+    let max_id = entries.iter().map(|(_, id, _, _)| *id).max().unwrap_or(watermark_id);
+    let start = entries.len().saturating_sub(MAX_MESSAGES);
+    let mut lines: Vec<String> = Vec::new();
+    let mut total_bytes = 0usize;
+    for (_, _, sid, m) in &entries[start..] {
+        let who = if m.sender_kind == "you" {
+            format!("Người dùng -> {}", sid.display_name())
+        } else {
+            format!("{} (Khảo sát chỉ đọc)", sid.display_name())
+        };
+        let body_trim = m.body.trim();
+        let remaining = MAX_BYTES.saturating_sub(total_bytes);
+        if remaining < 64 {
+            break;
+        }
+        let clipped = if body_trim.len() > remaining {
+            let mut end = remaining;
+            while end > 0 && !body_trim.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}...", &body_trim[..end])
+        } else {
+            body_trim.to_string()
+        };
+        let entry = format!("- **{}**: {}", who, clipped);
+        total_bytes += entry.len();
+        lines.push(entry);
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some((
+        format!(
+            "[NGỮ CẢNH KHẢO SÁT VỪA THỰC HIỆN TRONG KÊNH CHUNG BỞI HYDROGEN/HELIUM — KẾ THỪA TỰ ĐỘNG CHO CODEX]:\n{}\n[KẾT THÚC NGỮ CẢNH KHẢO SÁT]\n\n",
+            lines.join("\n")
+        ),
+        max_id,
+    ))
 }
 
 /// Evaluates whether a workflow step can transition to dispatch/execute/accept/complete
@@ -630,7 +778,12 @@ impl RuntimeManager {
             .unwrap_or_else(|_| "local-pc".to_string())
     }
 
-    /// Sends a General Chat message enforcing all 4 explicit V3.1 chat modes (`Exchange`, `Survey`, `Plan`, `AdjustPlan`).
+    /// Sends a General Chat message enforcing all 5 explicit V3.1 chat modes:
+    /// - `Survey`: dispatches directly (read-only) to `Slot 02 · Hydrogen` (`gemini-4-hydrogen`)
+    ///   or `Slot 06 · Helium` (`gemini-helium`), NEVER to `Codex`.
+    /// - `Exchange` / `QualityCheck` / `Plan` / `AdjustPlan`: dispatches to `Slot 01 · Codex`
+    ///   while automatically inheriting any unforwarded completed `Hydrogen` / `Helium` survey findings
+    ///   from `Kênh chung` on the wire prompt (keeping the visible user bubble clean).
     pub fn v31_send_general_chat(
         &self,
         channel_id: &str,
@@ -639,30 +792,105 @@ impl RuntimeManager {
         plan_wrapped_prompt: Option<String>,
         workspace: &str,
     ) -> Result<Option<GeneralChatMode>, String> {
+        self.v31_send_general_chat_ext(
+            channel_id,
+            mode_raw,
+            None,
+            raw_prompt,
+            plan_wrapped_prompt,
+            workspace,
+        )
+        .map(|(suggestion, _)| suggestion)
+    }
+
+    pub fn v31_send_general_chat_ext(
+        &self,
+        channel_id: &str,
+        mode_raw: &str,
+        survey_target_override: Option<&str>,
+        raw_prompt: String,
+        plan_wrapped_prompt: Option<String>,
+        workspace: &str,
+    ) -> Result<(Option<GeneralChatMode>, SlotId), String> {
         let mode = GeneralChatMode::from_str_lossy(mode_raw);
         let (final_prompt, suggestion) =
             prepare_general_chat_prompt(channel_id, mode, &raw_prompt, plan_wrapped_prompt)?;
-        {
+        let visible_prompt = raw_prompt.trim().to_string();
+
+        if mode == GeneralChatMode::Survey {
+            let target_slot = {
+                let mut g = self.inner.lock().unwrap();
+                if let Some(ov) = survey_target_override {
+                    if !ov.trim().is_empty() {
+                        g.snapshot.v31.survey_target =
+                            normalize_survey_target(ov).to_string();
+                    }
+                }
+                g.snapshot.v31.last_chat_mode_used = mode;
+                g.snapshot.v31.last_mode_suggestion = suggestion;
+                let vi = g.snapshot.app_settings.language.trim() != "en";
+                resolve_survey_target_slot(&g.snapshot, &g.snapshot.v31.survey_target, vi)?
+            };
+            self.send_message_with_wire_prompt(
+                target_slot,
+                visible_prompt,
+                final_prompt,
+                workspace,
+            )?;
+            self.emit();
+            return Ok((suggestion, target_slot));
+        }
+
+        let (codex_session_key, survey_ctx) = {
             let mut g = self.inner.lock().unwrap();
             g.snapshot.v31.last_chat_mode_used = mode;
             g.snapshot.v31.last_mode_suggestion = suggestion;
-        }
-        let is_group = channel_id.trim().eq_ignore_ascii_case("general")
-            || channel_id.trim().eq_ignore_ascii_case("group");
-        let ask_plan_opt = if mode == GeneralChatMode::Plan {
-            Some(final_prompt.clone())
-        } else {
-            None
+            let codex_slot = g.snapshot.slot(SlotId::Codex);
+            let sid = if !codex_slot.active_session_id.is_empty() {
+                codex_slot.active_session_id.clone()
+            } else {
+                codex_slot.selected_session_id.clone()
+            };
+            let watermark = g
+                .snapshot
+                .v31
+                .last_forwarded_survey_msg_id_by_codex_session
+                .get(&sid)
+                .copied()
+                .unwrap_or(0);
+            let ctx = collect_unforwarded_survey_context_for_codex(&g.snapshot, watermark);
+            (sid, ctx)
         };
-        self.send_group_interaction_message(
-            is_group,
-            false,
-            ask_plan_opt,
-            final_prompt,
+
+        let wire_for_codex = match &survey_ctx {
+            Some((block, _)) => format!("{}{}", block, final_prompt),
+            None => final_prompt,
+        };
+        self.send_message_with_wire_prompt(
+            SlotId::Codex,
+            visible_prompt,
+            wire_for_codex,
             workspace,
         )?;
+        if let Some((_, max_survey_id)) = survey_ctx {
+            let mut g = self.inner.lock().unwrap();
+            g.snapshot
+                .v31
+                .last_forwarded_survey_msg_id_by_codex_session
+                .insert(codex_session_key, max_survey_id);
+        }
         self.emit();
-        Ok(suggestion)
+        Ok((suggestion, SlotId::Codex))
+    }
+
+    pub fn v31_set_survey_target(&self, target: &str) -> String {
+        let norm = normalize_survey_target(target).to_string();
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.snapshot.v31.survey_target = norm.clone();
+        }
+        self.emit();
+        norm
     }
 
     pub fn v31_clear_mode_suggestion(&self) {

@@ -939,6 +939,12 @@ pub struct MobileSyncStateDto {
     pub domain_revisions: std::collections::BTreeMap<String, u64>,
     #[serde(default)]
     pub v31_mode_suggestion: String,
+    #[serde(default = "default_v31_survey_target")]
+    pub v31_survey_target: String,
+}
+
+fn default_v31_survey_target() -> String {
+    "auto".to_string()
 }
 
 fn default_v31_chat_mode() -> String {
@@ -2928,6 +2934,7 @@ fn compute_wf_group_cache_key(
             .collect(),
     )
     .hash(&mut h);
+    snap.v31.survey_target.hash(&mut h);
     snap.v31.recovery_sessions.len().hash(&mut h);
     for r in &snap.v31.recovery_sessions {
         r.recovery_session_id.hash(&mut h);
@@ -5657,7 +5664,7 @@ fn project_slot_dto(
 
     let vi = !snap.app_settings.language.trim().eq_ignore_ascii_case("en");
     let role_label = if sid == SlotId::Agent6 && vi {
-        "Phụ trợ Độc lập (Chỉ đọc)".to_string()
+        "Khảo sát & Phụ trợ (Helium · Chỉ đọc)".to_string()
     } else {
         view.assigned_role.label().to_string()
     };
@@ -8090,6 +8097,11 @@ pub fn project_mobile_sync_state(
             .last_mode_suggestion
             .map(|m| m.as_str().to_string())
             .unwrap_or_default(),
+        v31_survey_target: if snap.v31.survey_target.trim().is_empty() {
+            default_v31_survey_target()
+        } else {
+            snap.v31.survey_target.clone()
+        },
     }
 }
 

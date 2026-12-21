@@ -3279,6 +3279,7 @@ impl MobileSyncController {
                     .get("chat_mode")
                     .and_then(Value::as_str)
                     .unwrap_or(if ask_plan { "plan" } else { "exchange" });
+                let survey_target_opt = payload.get("survey_target").and_then(Value::as_str);
                 let plan_wrapped = if mode_raw.eq_ignore_ascii_case("plan") || ask_plan {
                     Some(append_plan_mode_instruction_with_docs(
                         raw_text,
@@ -3290,24 +3291,37 @@ impl MobileSyncController {
                 } else {
                     None
                 };
-                let suggestion = rt.v31_send_general_chat(
+                let (suggestion, actual_slot) = rt.v31_send_general_chat_ext(
                     channel_for_v31,
                     mode_raw,
+                    survey_target_opt,
                     raw_text.to_string(),
                     plan_wrapped,
                     &ws,
                 )?;
                 Ok((
                     if vi {
-                        format!("Đã gửi tin nhắn tới {}.", slot.display_name())
+                        format!("Đã gửi tin nhắn tới {}.", actual_slot.display_name())
                     } else {
-                        format!("Dispatched message to {}.", slot.display_name())
+                        format!("Dispatched message to {}.", actual_slot.display_name())
                     },
                     Some(json!({
-                        "slot_id": slot.id_str(),
+                        "slot_id": actual_slot.id_str(),
                         "chat_mode": mode_raw,
                         "mode_suggestion": suggestion.map(|m| m.as_str()).unwrap_or("")
                     })),
+                ))
+            }
+            "v31_set_survey_target" => {
+                let target = payload
+                    .get("survey_target")
+                    .or_else(|| payload.get("target"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto");
+                let norm = rt.v31_set_survey_target(target);
+                Ok((
+                    format!("Đã chọn đặc vụ khảo sát: {}", norm),
+                    Some(json!({ "survey_target": norm })),
                 ))
             }
             "cancel_slot_turn" => {

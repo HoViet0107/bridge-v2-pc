@@ -148,12 +148,15 @@ export component InteractionPage inherits Rectangle {
     in-out property <bool> metadata-collapsed: false;
     in-out property <bool> ask-plan-mode: false;
     in-out property <string> chat-mode: "exchange";
+    in-out property <string> survey-target: "auto";
     in property <string> mode-suggestion: "";
     in-out property <string> draft-text: "";
     in property <bool> active-channel-is-orchestrator: false;
     in property <string> active-orchestrator-workflow-id: "";
     in property <string> active-orchestrator-step-id: "";
     in property <string> active-orchestrator-recovery-id: "";
+    callback select-survey-target(string);
+    callback chat-mode-changed(string);
     callback accept-mode-suggestion(string);
     callback dismiss-mode-suggestion();
     callback open-orchestrator-flowcard(string, string);
@@ -1144,8 +1147,8 @@ export component InteractionPage inherits Rectangle {
                     Text {
                         text: root.is-group-chat
                             ? (I18n.vi
-                                ? "Kênh Chung · Nhóm 6 Agent (Codex, Hydrogen, Neon, Carbon, Flexible, Agent 6)"
-                                : "Group Chat · All 6 Agents (Codex, Hydrogen, Neon, Carbon, Flexible, Agent 6)")
+                                ? "Kênh Chung · Nhóm 6 Agent (Codex, Hydrogen, Neon, Carbon, Flexible, Helium)"
+                                : "Group Chat · All 6 Agents (Codex, Hydrogen, Neon, Carbon, Flexible, Helium)")
                             : root.target-connected
                                 ? ((I18n.vi ? "Đã kết nối với " : "Connected to ") + root.target-slot-name + (root.active-session-title != "" ? (" · " + root.active-session-title) : ""))
                                 : ((I18n.vi ? "Chưa tải lịch sử hội thoại cho " : "No Conversation History Loaded for ") + root.target-slot-name);
@@ -2159,6 +2162,7 @@ export component InteractionPage inherits Rectangle {
                             clicked => {
                                 root.chat-mode = "exchange";
                                 root.ask-plan-mode = false;
+                                root.chat-mode-changed("exchange");
                             }
                         }
                     }
@@ -2189,6 +2193,7 @@ export component InteractionPage inherits Rectangle {
                             clicked => {
                                 root.chat-mode = "survey";
                                 root.ask-plan-mode = false;
+                                root.chat-mode-changed("survey");
                             }
                         }
                     }
@@ -2226,6 +2231,7 @@ export component InteractionPage inherits Rectangle {
                             clicked => {
                                 root.chat-mode = "quality_check";
                                 root.ask-plan-mode = false;
+                                root.chat-mode-changed("quality_check");
                             }
                         }
                     }
@@ -2263,6 +2269,7 @@ export component InteractionPage inherits Rectangle {
                             clicked => {
                                 root.chat-mode = "plan";
                                 root.ask-plan-mode = true;
+                                root.chat-mode-changed("plan");
                             }
                         }
                     }
@@ -2293,11 +2300,107 @@ export component InteractionPage inherits Rectangle {
                             clicked => {
                                 root.chat-mode = "adjust_plan";
                                 root.ask-plan-mode = false;
+                                root.chat-mode-changed("adjust_plan");
                             }
                         }
                     }
                 }
                 } // end horizontal ScrollView
+
+                if root.chat-mode == "survey": HorizontalLayout {
+                    height: 26px;
+                    spacing: 6px;
+                    alignment: start;
+
+                    Text {
+                        text: I18n.vi ? "Đặc vụ khảo sát:" : "Survey agent:";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+
+                    // Auto (Hydrogen / Helium)
+                    Rectangle {
+                        height: 24px;
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: root.survey-target == "auto" ? #0891b2 : Theme.border-strong;
+                        background: root.survey-target == "auto" ? #ecfeff : Theme.bg-subtle;
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 9px;
+                            Text {
+                                text: I18n.vi ? "Tự động (Hydrogen / Helium)" : "Auto (Hydrogen / Helium)";
+                                font-size: 10.5px;
+                                font-weight: 700;
+                                color: root.survey-target == "auto" ? #0e7490 : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.survey-target = "auto";
+                                root.select-survey-target("auto");
+                            }
+                        }
+                    }
+
+                    // 02 · Hydrogen
+                    Rectangle {
+                        height: 24px;
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: root.survey-target == "hydrogen" ? #0891b2 : Theme.border-strong;
+                        background: root.survey-target == "hydrogen" ? #ecfeff : Theme.bg-subtle;
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 9px;
+                            Text {
+                                text: "02 · Hydrogen";
+                                font-size: 10.5px;
+                                font-weight: 700;
+                                color: root.survey-target == "hydrogen" ? #0e7490 : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.survey-target = "hydrogen";
+                                root.select-survey-target("hydrogen");
+                            }
+                        }
+                    }
+
+                    // 06 · Helium
+                    Rectangle {
+                        height: 24px;
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: root.survey-target == "helium" ? #0891b2 : Theme.border-strong;
+                        background: root.survey-target == "helium" ? #ecfeff : Theme.bg-subtle;
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 9px;
+                            Text {
+                                text: "06 · Helium";
+                                font-size: 10.5px;
+                                font-weight: 700;
+                                color: root.survey-target == "helium" ? #0e7490 : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.survey-target = "helium";
+                                root.select-survey-target("helium");
+                            }
+                        }
+                    }
+                }
 
                 if root.mode-suggestion != "": Rectangle {
                     height: 28px;
@@ -2351,6 +2454,7 @@ export component InteractionPage inherits Rectangle {
                                 clicked => {
                                     root.chat-mode = root.mode-suggestion;
                                     root.ask-plan-mode = (root.mode-suggestion == "plan");
+                                    root.chat-mode-changed(root.mode-suggestion);
                                     root.accept-mode-suggestion(root.mode-suggestion);
                                 }
                             }
@@ -2383,8 +2487,8 @@ export component InteractionPage inherits Rectangle {
                             : ("Codex will analyze '" + root.selected-project-name + "' & return an interactive Workflow Plan Card."))
                         : root.chat-mode == "survey"
                         ? (I18n.vi
-                            ? "Chế độ Khảo sát: chỉ đọc và phân tích (kể cả nghiên cứu công nghệ ngoài dự án), không tự sửa mã hay tạo workflow."
-                            : "Survey mode: read-only codebase & external tech research, no code edits or workflow auto-creation.")
+                            ? "Chế độ Khảo sát: gửi thẳng tới Hydrogen / Helium (chỉ đọc); khi quay lại Codex lập kế hoạch sẽ tự kế thừa kết quả."
+                            : "Survey mode: dispatches directly to Hydrogen / Helium (read-only); Codex automatically inherits findings afterward.")
                         : root.chat-mode == "quality_check"
                         ? (I18n.vi
                             ? "Chế độ Kiểm tra chất lượng: chỉ đọc đối với mã sản phẩm, tạo báo cáo & đề xuất kế hoạch khi có phát hiện (không tự sửa mã)."

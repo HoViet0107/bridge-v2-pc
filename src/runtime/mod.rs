@@ -135,7 +135,7 @@ impl SlotId {
             "neon" => Some(SlotId::Neon),
             "carbon" => Some(SlotId::Carbon),
             "flexible" => Some(SlotId::Flexible),
-            "agent6" | "agent_6" | "agent-6" => Some(SlotId::Agent6),
+            "agent6" | "agent_6" | "agent-6" | "helium" => Some(SlotId::Agent6),
             "neon_orchestrator" | "neon-orchestrator" | "neon_orch" | "neon orchestrator" => {
                 Some(SlotId::NeonOrchestrator)
             }
@@ -194,7 +194,7 @@ impl SlotId {
             SlotId::Neon => "Neon",
             SlotId::Carbon => "Carbon",
             SlotId::Flexible => "Flexible",
-            SlotId::Agent6 => "Agent 6",
+            SlotId::Agent6 => "Helium",
             SlotId::NeonOrchestrator => "Neon Orchestrator",
             SlotId::CarbonOrchestrator => "Carbon Orchestrator",
         }
@@ -228,7 +228,8 @@ impl SlotId {
     /// dedicated AGY Orchestrator models exclusively.
     pub fn expected_fixed_model(self) -> Option<&'static str> {
         match self {
-            SlotId::Hydrogen | SlotId::Agent6 => Some("gemini-4-hydrogen"),
+            SlotId::Hydrogen => Some("gemini-4-hydrogen"),
+            SlotId::Agent6 => Some("gemini-helium"),
             SlotId::Neon => Some("gemini-4-neon"),
             SlotId::Carbon => Some("gemini-4-carbon"),
             SlotId::NeonOrchestrator => Some("gemini-pro-orchestrator-neon"),
@@ -7220,7 +7221,27 @@ impl RuntimeManager {
         workspace: &str,
     ) -> Result<(), String> {
         let ddh = self.direct_dispatch_handles();
-        dispatch_direct_turn_with_handles(ddh, slot_id, prompt, workspace, false)
+        dispatch_direct_turn_with_handles(ddh, slot_id, prompt, None, workspace, false)
+    }
+
+    /// Sends one non-blocking direct turn while keeping the persisted/displayed `"you"` message
+    /// clean (`visible_prompt`) and dispatching `wire_prompt` to the live adapter (`Codex` / `Agy`).
+    pub fn send_message_with_wire_prompt(
+        &self,
+        slot_id: SlotId,
+        visible_prompt: String,
+        wire_prompt: String,
+        workspace: &str,
+    ) -> Result<(), String> {
+        let ddh = self.direct_dispatch_handles();
+        dispatch_direct_turn_with_handles(
+            ddh,
+            slot_id,
+            visible_prompt,
+            Some(wire_prompt),
+            workspace,
+            false,
+        )
     }
 
     /// Sends a user message from Interaction (`Kênh Chung` or `Codex` channel):
@@ -7276,6 +7297,7 @@ fn dispatch_direct_turn_with_handles(
     ddh: DirectDispatchHandles,
     slot_id: SlotId,
     prompt: String,
+    wire_prompt_override: Option<String>,
     workspace: &str,
     mark_codex_delegation: bool,
 ) -> Result<(), String> {
@@ -7571,10 +7593,12 @@ fn dispatch_direct_turn_with_handles(
                 )
             };
 
+            let effective_wire_prompt = wire_prompt_override.unwrap_or_else(|| prompt_clean.clone());
+
             #[cfg(test)]
             let test_override = direct_test_fn.map(|tfn| {
                 let _ = &cancel_rx;
-                tfn(slot_id, &op_id, &prompt_clean, ev_tx.clone())
+                tfn(slot_id, &op_id, &effective_wire_prompt, ev_tx.clone())
             });
             #[cfg(not(test))]
             let test_override: Option<TurnOutcome> = None;
@@ -7588,7 +7612,7 @@ fn dispatch_direct_turn_with_handles(
                     Some(SlotHandle::Codex(conn)) => {
                         // AAH-R10: Never auto-switch or override Codex's native thread model/effort!
                         conn.send_message(
-                            &prompt_clean,
+                            &effective_wire_prompt,
                             None,
                             None,
                             cached_quota.as_ref(),
@@ -7644,7 +7668,7 @@ fn dispatch_direct_turn_with_handles(
                             lang_vi_direct,
                         );
                         conn.send_message(
-                            &prompt_clean,
+                            &effective_wire_prompt,
                             resolved_eff.as_deref(),
                             &direct_policy,
                             None,
@@ -16487,8 +16511,8 @@ pub fn build_new_session_slot_label(
             format!("[Flex · AGY] {} · {}", proj, local_stamp),
         ),
         SlotId::Agent6 => (
-            "[Agent 6]".to_string(),
-            format!("[Agent 6 · Hydrogen] {} · {}", proj, local_stamp),
+            "[Helium]".to_string(),
+            format!("[Helium · Khảo sát] {} · {}", proj, local_stamp),
         ),
         SlotId::NeonOrchestrator => (
             "[Neon Orch]".to_string(),
@@ -17805,7 +17829,9 @@ pub fn parse_and_validate_bridge_delegation(
         "neon" | "agent3" | "agent 3" => SlotId::Neon,
         "carbon" | "agent4" | "agent 4" => SlotId::Carbon,
         "flexible" | "flex" | "agent5" | "agent 5" => SlotId::Flexible,
-        "agent6" | "agent_6" | "agent-6" | "agent 6" => SlotId::Agent6,
+        "agent6" | "agent_6" | "agent-6" | "agent 6" | "helium" | "slot6" | "slot 6" => {
+            SlotId::Agent6
+        }
         _ => {
             return Err(format!(
                 "Bị chặn: Không nhận diện được Agent con '{}'.",
@@ -18163,6 +18189,7 @@ fn handle_codex_delegation_after_turn(
                 ddh.clone(),
                 parsed.target_slot,
                 prompt_with_tag,
+                None,
                 &target_ws_resolved,
                 false,
             ) {
@@ -18890,7 +18917,7 @@ mod tests {
 
         let s6 = snap.slot(SlotId::Agent6);
         assert_eq!(s6.provider, ProviderKind::Agy);
-        assert_eq!(s6.requested_model, "gemini-4-hydrogen");
+        assert_eq!(s6.requested_model, "gemini-helium");
         assert!(
             s6.assigned_role.is_read_only_role(),
             "Agent 6 MUST default to read-only role"

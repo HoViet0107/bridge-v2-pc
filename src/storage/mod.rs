@@ -1384,7 +1384,7 @@ impl StateStore {
             ("neon", "agy", "gemini-4-neon", "medium", "Idle (Architecture & Complex)"),
             ("carbon", "agy", "gemini-4-carbon", "low", "Idle (Independent Review)"),
             ("flexible", "agy", "gemini-4-neon", "", "Idle (Mandatory Clear Policy)"),
-            ("agent6", "agy", "gemini-4-hydrogen", "medium", "Idle (User/Codex Ad-hoc Only)"),
+            ("agent6", "agy", "gemini-helium", "medium", "Idle (Survey & Helper)"),
             ("neon_orchestrator", "agy", "gemini-pro-orchestrator-neon", "", "Sẵn sàng phục hồi môi trường/build/triển khai"),
             ("carbon_orchestrator", "agy", "gemini-pro-orchestrator", "", "Sẵn sàng kiểm chứng thực tế GUI/WAV/bằng chứng"),
         ];

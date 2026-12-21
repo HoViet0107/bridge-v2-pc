@@ -460,6 +460,7 @@ pub fn resolve_agy_model_capability(
     let is_fast_model = |m: &ModelOption| -> bool {
         let s = format!("{} {}", m.id, m.display_name).to_ascii_lowercase();
         s.contains("hydrogen")
+            || s.contains("helium")
             || s.contains("flash")
             || s.contains("lite")
             || s.contains("fast")

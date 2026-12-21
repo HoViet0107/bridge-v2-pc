@@ -176,7 +176,10 @@ export component MainWindow inherits Window {
     in-out property <bool> interaction-metadata-collapsed: false;
     in-out property <bool> interaction-ask-plan-mode: false;
     in-out property <string> interaction-chat-mode: "exchange";
+    in-out property <string> interaction-survey-target: "auto";
     in-out property <string> interaction-mode-suggestion: "";
+    callback select-survey-target(string);
+    callback chat-mode-changed(string);
     in-out property <bool> expanded-editor-open: false;
     in-out property <string> copied-notice-code: "";
     in-out property <string> copied-message-key: "";
@@ -932,7 +935,10 @@ export component MainWindow inherits Window {
                         metadata-collapsed <=> root.interaction-metadata-collapsed;
                         ask-plan-mode <=> root.interaction-ask-plan-mode;
                         chat-mode <=> root.interaction-chat-mode;
+                        survey-target <=> root.interaction-survey-target;
                         mode-suggestion: root.interaction-mode-suggestion;
+                        select-survey-target(t) => { root.select-survey-target(t); }
+                        chat-mode-changed(m) => { root.chat-mode-changed(m); }
                         active-channel-is-orchestrator: root.active-channel-is-orchestrator;
                         active-orchestrator-workflow-id: root.active-orchestrator-workflow-id;
                         active-orchestrator-step-id: root.active-orchestrator-step-id;
