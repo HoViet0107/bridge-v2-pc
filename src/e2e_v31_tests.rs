@@ -1683,3 +1683,312 @@ fn e2e_15_survey_mode_routes_to_hydrogen_or_helium_and_codex_inherits_survey_con
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_16_bidirectional_context_ledger_across_all_4_modes_and_sqlite_restart() {
+    use crate::runtime::v31_ops::{
+        preview_pending_context_pill_label, resolve_context_project_key, V31RuntimeState,
+    };
+
+    fn wait_until_slot_idle(rt: &RuntimeManager, slot: SlotId) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if rt.snapshot().slot(slot).operation_state == crate::adapters::SlotOperationState::Idle {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("Timed out waiting for slot {:?} to become Idle", slot);
+    }
+
+    let (dir, _db, store, rt, _ctrl) = setup_e2e("ctx_ledger_2way");
+    let ws = dir.to_string_lossy().to_string();
+    rt.set_slot_connected_for_test(SlotId::Codex, "codex-ctx-1");
+    rt.set_slot_connected_for_test(SlotId::Hydrogen, "hydro-ctx-1");
+
+    let seen_calls = Arc::new(Mutex::new(Vec::<(SlotId, String)>::new()));
+    let fail_next_codex = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let survey_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sc = Arc::clone(&seen_calls);
+    let fnc = Arc::clone(&fail_next_codex);
+    let sctr = Arc::clone(&survey_counter);
+
+    rt.set_test_live_turn_fn(Arc::new(move |slot, _op, prompt, _tx| {
+        sc.lock().unwrap().push((slot, prompt.to_string()));
+        if slot == SlotId::Codex && fnc.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return adapters::TurnOutcome {
+                turn_id: "t-cx-fail".into(),
+                end_kind: adapters::TurnEndKind::Failed,
+                final_text: String::new(),
+                model_observed: None,
+                effort_observed: None,
+                quota_snapshot: None,
+                error_detail: Some("simulated disconnect".into()),
+                uncertain_dispatch: false,
+                process_exited: false,
+                reused_connection: true,
+            };
+        }
+        let reply = match slot {
+            SlotId::Codex => {
+                "Chốt với bạn: sẽ kiểm tra luồng tách nhạc HarmoChrono trước rồi mới sửa IPC.".to_string()
+            }
+            SlotId::Hydrogen => {
+                let idx = sctr.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if idx == 0 {
+                    format!(
+                        "MỞ ĐẦU KHẢO SÁT #1\n{}\nKẾT LUẬN #1: file cũ A cần rà soát.",
+                        "chi tiết phân tích 1 ".repeat(750)
+                    )
+                } else {
+                    format!(
+                        "MỞ ĐẦU KHẢO SÁT #2\n{}\nKẾT LUẬN #2 CUỐI CÙNG: lỗi gốc nằm ở harmochronoService.ts:412.",
+                        "chi tiết phân tích 2 ".repeat(900)
+                    )
+                }
+            }
+            _ => "ok".to_string(),
+        };
+        adapters::TurnOutcome {
+            turn_id: format!("t-{}-{}", slot.id_str(), sctr.load(std::sync::atomic::Ordering::SeqCst)),
+            end_kind: adapters::TurnEndKind::Completed,
+            final_text: reply,
+            model_observed: None,
+            effort_observed: None,
+            quota_snapshot: None,
+            error_detail: None,
+            uncertain_dispatch: false,
+            process_exited: false,
+            reused_connection: true,
+        }
+    }));
+
+    // 1. Exchange (Codex) -> Survey (Hydrogen): Hydrogen MUST inherit Codex exchange once!
+    rt.v31_send_general_chat_ext(
+        "general",
+        "exchange",
+        None,
+        "Mình muốn sửa lỗi tách nhạc HarmoChrono.".into(),
+        None,
+        &ws,
+    )
+    .unwrap();
+    wait_until_slot_idle(&rt, SlotId::Codex);
+
+    let pill_for_hydro = preview_pending_context_pill_label(
+        &rt.snapshot(),
+        &ws,
+        "survey",
+        SlotId::Hydrogen,
+        "hydro-ctx-1",
+        true,
+    );
+    assert!(
+        pill_for_hydro.contains("Trao đổi") && pill_for_hydro.contains("Codex"),
+        "expected pill showing pending Codex exchange for Hydrogen, got '{}'",
+        pill_for_hydro
+    );
+
+    rt.v31_send_general_chat_ext(
+        "general",
+        "survey",
+        Some("hydrogen"),
+        "Khảo sát giúp mình luồng HarmoChrono.".into(),
+        None,
+        &ws,
+    )
+    .unwrap();
+    wait_until_slot_idle(&rt, SlotId::Hydrogen);
+
+    let hydro_wire_1 = seen_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(s, _)| *s == SlotId::Hydrogen)
+        .unwrap()
+        .1
+        .clone();
+    assert!(hydro_wire_1.contains("Chốt với bạn: sẽ kiểm tra luồng tách nhạc HarmoChrono"));
+    assert!(
+        !rt.snapshot()
+            .slot(SlotId::Hydrogen)
+            .messages
+            .iter()
+            .find(|m| m.sender_kind == "you")
+            .unwrap()
+            .body
+            .contains("SỔ NGỮ CẢNH"),
+        "visible user bubble must remain clean"
+    );
+
+    // 2. Second LONG survey -> Hydrogen must NOT receive duplicate Codex exchange block!
+    rt.v31_send_general_chat_ext(
+        "general",
+        "survey",
+        Some("hydrogen"),
+        "Đào sâu file harmochronoService.ts.".into(),
+        None,
+        &ws,
+    )
+    .unwrap();
+    wait_until_slot_idle(&rt, SlotId::Hydrogen);
+
+    let hydro_wire_2 = seen_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(s, _)| *s == SlotId::Hydrogen)
+        .unwrap()
+        .1
+        .clone();
+    assert!(
+        !hydro_wire_2.contains("SỔ NGỮ CẢNH"),
+        "Hydrogen follow-up must NOT resend already-acked Codex exchange"
+    );
+
+    // 3. Failed Codex turn MUST NOT advance watermark (survey findings remain intact!)
+    fail_next_codex.store(true, std::sync::atomic::Ordering::SeqCst);
+    rt.v31_send_general_chat_ext(
+        "general",
+        "exchange",
+        None,
+        "Thử hỏi lại Codex sau khi khảo sát.".into(),
+        None,
+        &ws,
+    )
+    .unwrap();
+    wait_until_slot_idle(&rt, SlotId::Codex);
+
+    let pill_after_fail = preview_pending_context_pill_label(
+        &rt.snapshot(),
+        &ws,
+        "exchange",
+        SlotId::Codex,
+        "codex-ctx-1",
+        true,
+    );
+    assert!(
+        pill_after_fail.contains("Khảo sát"),
+        "failed Codex turn must NOT consume survey watermark; got '{}'",
+        pill_after_fail
+    );
+
+    // 4. Successful Codex turn receives BOTH long surveys with the NEWEST survey & its final CONCLUSION intact!
+    rt.v31_send_general_chat_ext(
+        "general",
+        "exchange",
+        None,
+        "Tổng hợp giúp mình nguyên nhân gốc vừa khảo sát.".into(),
+        None,
+        &ws,
+    )
+    .unwrap();
+    wait_until_slot_idle(&rt, SlotId::Codex);
+
+    let codex_wire_after_surveys = seen_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(s, _)| *s == SlotId::Codex)
+        .unwrap()
+        .1
+        .clone();
+    assert!(codex_wire_after_surveys.contains("NGỮ CẢNH KHẢO SÁT"));
+    assert!(
+        codex_wire_after_surveys.contains("KẾT LUẬN #2 CUỐI CÙNG: lỗi gốc nằm ở harmochronoService.ts:412."),
+        "newest survey final conclusion MUST never be truncated!"
+    );
+
+    // 5. Follow-up Codex message MUST NOT resend duplicate survey block
+    rt.v31_send_general_chat_ext(
+        "general",
+        "plan",
+        None,
+        "Lập kế hoạch sửa lỗi đó.".into(),
+        None,
+        &ws,
+    )
+    .unwrap();
+    wait_until_slot_idle(&rt, SlotId::Codex);
+    let codex_wire_followup = seen_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(s, _)| *s == SlotId::Codex)
+        .unwrap()
+        .1
+        .clone();
+    assert!(
+        !codex_wire_followup.contains("NGỮ CẢNH KHẢO SÁT"),
+        "completed Codex turn must advance watermark so follow-up does not duplicate surveys"
+    );
+
+    // 6. Stale git_head warning appears when a survey was taken on an older commit than current HEAD
+    rt.v31_record_project_context_event(
+        &ws,
+        "survey",
+        "hydrogen",
+        "hydro-ctx-1",
+        "Hydrogen (Khảo sát chỉ đọc)",
+        "Check stale commit",
+        "Phát hiện hàm cũ chưa sửa.",
+        "aaaa1111bbbb",
+        "",
+    );
+    rt.v31_record_project_context_event(
+        &ws,
+        "workflow_milestone",
+        "bridge",
+        "",
+        "Luna Commit",
+        "",
+        "Luna đã commit cục bộ (commit cccc2222dddd).",
+        "cccc2222dddd",
+        "WF-STALE",
+    );
+    let delta_stale = crate::runtime::v31_ops::build_delta_context_for_recipient(
+        &rt.snapshot(),
+        &ws,
+        crate::orchestration::v31_hardening::GeneralChatMode::Exchange,
+        SlotId::Codex,
+        "codex-ctx-1",
+    )
+    .expect("stale delta should exist");
+    assert!(delta_stale.wire_prefix.contains("aaaa1111bbbb"));
+    assert!(delta_stale.wire_prefix.contains("cccc2222dddd"));
+
+    // 7. Plan Adjustment prompt inherits recent survey/exchange context automatically
+    let recent_for_adj = crate::runtime::v31_ops::build_recent_context_for_plan_adjustment(
+        &rt.snapshot(),
+        &ws,
+    );
+    assert!(recent_for_adj.contains("harmochronoService.ts:412") || recent_for_adj.contains("Phát hiện hàm cũ"));
+
+    // 8. SQLite restart preserves ledger, watermarks, and epochs
+    let pk = resolve_context_project_key(&rt.snapshot(), &ws);
+    let restored = V31RuntimeState::from_store(&store);
+    assert!(restored.context_ledger_by_project.contains_key(&pk));
+    assert!(!restored.context_watermarks.is_empty());
+
+    // 9. Dismiss button (`✕`) bumps epoch and clears pending context pill immediately
+    let ep_before = rt.snapshot().v31.current_context_epoch(&pk);
+    let ep_after = rt.v31_dismiss_pending_context(&ws);
+    assert_eq!(ep_after, ep_before + 1);
+    let pill_after_dismiss = preview_pending_context_pill_label(
+        &rt.snapshot(),
+        &ws,
+        "exchange",
+        SlotId::Codex,
+        "codex-ctx-1",
+        true,
+    );
+    assert!(pill_after_dismiss.is_empty());
+    let restored_after_dismiss = V31RuntimeState::from_store(&store);
+    assert_eq!(restored_after_dismiss.current_context_epoch(&pk), ep_after);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

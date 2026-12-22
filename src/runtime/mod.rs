@@ -3154,7 +3154,7 @@ impl RuntimeManager {
         workspace: String,
         custom_label: Option<String>,
     ) -> Result<(), String> {
-        {
+        let codex_epoch_bump: Option<(String, u64)> = {
             let mut g = self.inner.lock().unwrap();
             let s = g.snapshot.slot_mut(slot_id);
             if matches!(
@@ -3183,6 +3183,21 @@ impl RuntimeManager {
             s.history_notice.clear();
             s.error = None;
             s.config_warning = None;
+            if slot_id == SlotId::Codex {
+                let pk = crate::runtime::v31_ops::resolve_context_project_key(&g.snapshot, &workspace);
+                let next_epoch = g.snapshot.v31.current_context_epoch(&pk).saturating_add(1);
+                g.snapshot.v31.context_epochs.insert(pk.clone(), next_epoch);
+                Some((pk, next_epoch))
+            } else {
+                None
+            }
+        };
+        if let Some((pk, next_epoch)) = codex_epoch_bump {
+            let _ = self.store.v31_upsert_context_watermark(
+                &format!("epoch:{}", pk),
+                next_epoch,
+                Utc::now().timestamp_millis(),
+            );
         }
         self.spawn_slot_connect(slot_id, workspace, None, false, custom_label)
     }
@@ -7221,17 +7236,18 @@ impl RuntimeManager {
         workspace: &str,
     ) -> Result<(), String> {
         let ddh = self.direct_dispatch_handles();
-        dispatch_direct_turn_with_handles(ddh, slot_id, prompt, None, workspace, false)
+        dispatch_direct_turn_with_handles(ddh, slot_id, prompt, None, workspace, false, None)
     }
 
     /// Sends one non-blocking direct turn while keeping the persisted/displayed `"you"` message
     /// clean (`visible_prompt`) and dispatching `wire_prompt` to the live adapter (`Codex` / `Agy`).
-    pub fn send_message_with_wire_prompt(
+    pub fn send_message_with_wire_prompt_and_ctx(
         &self,
         slot_id: SlotId,
         visible_prompt: String,
         wire_prompt: String,
         workspace: &str,
+        ctx_meta: Option<crate::runtime::v31_ops::DirectTurnContextMeta>,
     ) -> Result<(), String> {
         let ddh = self.direct_dispatch_handles();
         dispatch_direct_turn_with_handles(
@@ -7241,6 +7257,7 @@ impl RuntimeManager {
             Some(wire_prompt),
             workspace,
             false,
+            ctx_meta,
         )
     }
 
@@ -7300,6 +7317,7 @@ fn dispatch_direct_turn_with_handles(
     wire_prompt_override: Option<String>,
     workspace: &str,
     mark_codex_delegation: bool,
+    ctx_meta: Option<crate::runtime::v31_ops::DirectTurnContextMeta>,
 ) -> Result<(), String> {
     // Pre-seed `next_conversation_seq` outside `inner.lock()` only if this `(provider, session_id)` has not been cached in RAM yet (`Stage 4B AUD-08`).
     let pre_seq_seed = {
@@ -7743,7 +7761,19 @@ fn dispatch_direct_turn_with_handles(
                 }
             );
 
-            let (snap_opt, persisted_slot_opt, asst_record) = {
+            let observed_short_git_head = if outcome.end_kind == TurnEndKind::Completed
+                && ctx_meta.is_some()
+                && !ws.trim().is_empty()
+            {
+                crate::runtime::commit_luna::git_head_sha(Path::new(&ws))
+                    .ok()
+                    .map(|sha| sha.chars().take(12).collect::<String>())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+
+            let (snap_opt, persisted_slot_opt, asst_record, ctx_persist_opt) = {
                 let mut g = inner.lock().unwrap();
                 g.cancels.remove(&slot_id);
                 if outcome.quota_snapshot.is_some() {
@@ -7824,6 +7854,66 @@ fn dispatch_direct_turn_with_handles(
                     created_at: epoch_ms_to_rfc3339(assistant_created_ms),
                 };
 
+                let ctx_persist = if still_same_turn
+                    && outcome.end_kind == TurnEndKind::Completed
+                    && !asst_rec.content_md.trim().is_empty()
+                {
+                    if let Some(meta) = ctx_meta {
+                        let seq = g.snapshot.v31.alloc_next_context_seq();
+                        let epoch = g.snapshot.v31.current_context_epoch(&meta.project_key);
+                        if !observed_short_git_head.is_empty() {
+                            g.snapshot
+                                .v31
+                                .latest_git_head_by_project
+                                .insert(meta.project_key.clone(), observed_short_git_head.clone());
+                        }
+                        let entry = crate::orchestration::v31_hardening::ProjectContextEntry {
+                            seq,
+                            project_key: meta.project_key.clone(),
+                            epoch,
+                            source_mode: meta.chat_mode,
+                            source_slot_id: slot_id.id_str().to_string(),
+                            source_session_id: dispatched_session_id.clone(),
+                            actor_label: meta.actor_label,
+                            user_prompt: crate::runtime::v31_ops::smart_preserve_head_and_conclusion(
+                                &meta.visible_prompt,
+                                800,
+                            ),
+                            summary_body: crate::runtime::v31_ops::smart_preserve_head_and_conclusion(
+                                &asst_rec.content_md,
+                                12_000,
+                            ),
+                            git_head: observed_short_git_head,
+                            workflow_id: String::new(),
+                            settled: false,
+                            created_at_ms: Utc::now().timestamp_millis(),
+                        };
+                        g.snapshot.v31.push_context_entry_ram(entry.clone());
+                        let mut wm_updates = Vec::new();
+                        if meta.forwarded_max_seq > 0 && !meta.watermark_key.is_empty() {
+                            let prev = g
+                                .snapshot
+                                .v31
+                                .context_watermarks
+                                .get(&meta.watermark_key)
+                                .copied()
+                                .unwrap_or(0);
+                            if meta.forwarded_max_seq > prev {
+                                g.snapshot
+                                    .v31
+                                    .context_watermarks
+                                    .insert(meta.watermark_key.clone(), meta.forwarded_max_seq);
+                                wm_updates.push((meta.watermark_key, meta.forwarded_max_seq));
+                            }
+                        }
+                        Some((entry, wm_updates))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
                 if still_same_turn {
                     let rec = g.snapshot.slot(slot_id).to_persisted(&ws);
                     g.push_event(
@@ -7839,11 +7929,19 @@ fn dispatch_direct_turn_with_handles(
                             "Error"
                         },
                     );
-                    (Some(g.snapshot.clone()), Some(rec), asst_rec)
+                    (Some(g.snapshot.clone()), Some(rec), asst_rec, ctx_persist)
                 } else {
-                    (None, None, asst_rec)
+                    (None, None, asst_rec, None)
                 }
             };
+
+            if let Some((ctx_entry, wm_updates)) = ctx_persist_opt {
+                let _ = store.v31_insert_project_context_entry(&ctx_entry);
+                let now_ms = Utc::now().timestamp_millis();
+                for (wm_k, wm_v) in wm_updates {
+                    let _ = store.v31_upsert_context_watermark(&wm_k, wm_v, now_ms);
+                }
+            }
 
             if !asst_record.content_md.trim().is_empty() {
                 let _ = store.upsert_conversation_message(&asst_record);
@@ -18202,6 +18300,7 @@ fn handle_codex_delegation_after_turn(
                 None,
                 &target_ws_resolved,
                 false,
+                None,
             ) {
                 post_delegation_notice(ddh, "Bridge · Gọi agent con", err, true);
             }

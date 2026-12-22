@@ -1184,6 +1184,30 @@ impl StateStore {
                 started_at_ms INTEGER NOT NULL,
                 finished_at_ms INTEGER
             );
+
+            CREATE TABLE IF NOT EXISTS v31_project_context_ledger (
+                seq INTEGER PRIMARY KEY,
+                project_key TEXT NOT NULL,
+                epoch INTEGER NOT NULL DEFAULT 1,
+                source_mode TEXT NOT NULL,
+                source_slot_id TEXT NOT NULL,
+                source_session_id TEXT NOT NULL DEFAULT '',
+                actor_label TEXT NOT NULL,
+                user_prompt TEXT NOT NULL DEFAULT '',
+                summary_body TEXT NOT NULL,
+                git_head TEXT NOT NULL DEFAULT '',
+                workflow_id TEXT NOT NULL DEFAULT '',
+                settled INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_v31_ctx_ledger_proj_seq
+                ON v31_project_context_ledger(project_key, seq DESC);
+
+            CREATE TABLE IF NOT EXISTS v31_context_watermarks (
+                watermark_key TEXT PRIMARY KEY,
+                acked_seq INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL
+            );
             ",
         )
         .map_err(|e| format!("Failed initializing Bridge V2 SQLite schema: {}", e))?;
@@ -6704,6 +6728,118 @@ impl StateStore {
                 |r| r.get(0),
             )
             .ok())
+    }
+
+    pub fn v31_insert_project_context_entry(
+        &self,
+        e: &crate::orchestration::v31_hardening::ProjectContextEntry,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO v31_project_context_ledger
+             (seq, project_key, epoch, source_mode, source_slot_id, source_session_id,
+              actor_label, user_prompt, summary_body, git_head, workflow_id, settled, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                e.seq as i64,
+                e.project_key,
+                e.epoch as i64,
+                e.source_mode,
+                e.source_slot_id,
+                e.source_session_id,
+                e.actor_label,
+                e.user_prompt,
+                e.summary_body,
+                e.git_head,
+                e.workflow_id,
+                if e.settled { 1i64 } else { 0i64 },
+                e.created_at_ms,
+            ],
+        )
+        .map_err(|err| format!("Failed inserting v31_project_context_ledger row: {}", err))?;
+        conn.execute(
+            "DELETE FROM v31_project_context_ledger
+             WHERE project_key = ?1
+               AND seq NOT IN (
+                   SELECT seq FROM v31_project_context_ledger
+                   WHERE project_key = ?1
+                   ORDER BY seq DESC
+                   LIMIT 32
+               )",
+            params![e.project_key],
+        )
+        .map_err(|err| format!("Failed pruning v31_project_context_ledger: {}", err))?;
+        Ok(())
+    }
+
+    pub fn v31_list_all_project_context_entries(
+        &self,
+    ) -> Result<Vec<crate::orchestration::v31_hardening::ProjectContextEntry>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, project_key, epoch, source_mode, source_slot_id, source_session_id,
+                        actor_label, user_prompt, summary_body, git_head, workflow_id, settled, created_at_ms
+                 FROM v31_project_context_ledger
+                 ORDER BY seq ASC",
+            )
+            .map_err(|err| format!("Failed querying v31_project_context_ledger: {}", err))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(crate::orchestration::v31_hardening::ProjectContextEntry {
+                    seq: r.get::<_, i64>(0)?.max(0) as u64,
+                    project_key: r.get(1)?,
+                    epoch: r.get::<_, i64>(2)?.max(1) as u64,
+                    source_mode: r.get(3)?,
+                    source_slot_id: r.get(4)?,
+                    source_session_id: r.get(5)?,
+                    actor_label: r.get(6)?,
+                    user_prompt: r.get(7)?,
+                    summary_body: r.get(8)?,
+                    git_head: r.get(9)?,
+                    workflow_id: r.get(10)?,
+                    settled: r.get::<_, i64>(11)? != 0,
+                    created_at_ms: r.get(12)?,
+                })
+            })
+            .map_err(|err| format!("Failed mapping v31_project_context_ledger: {}", err))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn v31_upsert_context_watermark(
+        &self,
+        key: &str,
+        acked_seq: u64,
+        updated_at_ms: i64,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO v31_context_watermarks (watermark_key, acked_seq, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(watermark_key) DO UPDATE SET
+               acked_seq = excluded.acked_seq,
+               updated_at_ms = excluded.updated_at_ms",
+            params![key, acked_seq as i64, updated_at_ms],
+        )
+        .map_err(|err| format!("Failed upserting v31_context_watermarks: {}", err))?;
+        Ok(())
+    }
+
+    pub fn v31_list_all_context_watermarks(
+        &self,
+    ) -> Result<std::collections::HashMap<String, u64>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT watermark_key, acked_seq FROM v31_context_watermarks")
+            .map_err(|err| format!("Failed querying v31_context_watermarks: {}", err))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)))
+            .map_err(|err| format!("Failed mapping v31_context_watermarks: {}", err))?;
+        let mut map = std::collections::HashMap::new();
+        for pair in rows.filter_map(Result::ok) {
+            map.insert(pair.0, pair.1);
+        }
+        Ok(map)
     }
 }
 

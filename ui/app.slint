@@ -183,6 +183,7 @@ export component MainWindow inherits Window {
     in-out property <string> interaction-chat-mode: "exchange";
     in-out property <string> interaction-survey-target: "auto";
     in-out property <string> interaction-mode-suggestion: "";
+    in-out property <string> interaction-pending-context-summary: "";
     callback select-survey-target(string);
     callback chat-mode-changed(string);
     in-out property <bool> expanded-editor-open: false;
@@ -598,6 +599,7 @@ export component MainWindow inherits Window {
     in-out property <[V31HunkUiItem]> v31-commit-hunks;
     callback accept-mode-suggestion(string);
     callback dismiss-mode-suggestion();
+    callback dismiss-pending-context();
     callback v31-ask-codex-step(string);
     callback v31-recheck-step();
     callback v31-analyze-rca();
@@ -959,6 +961,7 @@ export component MainWindow inherits Window {
                         chat-mode <=> root.interaction-chat-mode;
                         survey-target <=> root.interaction-survey-target;
                         mode-suggestion: root.interaction-mode-suggestion;
+                        pending-context-summary: root.interaction-pending-context-summary;
                         select-survey-target(t) => { root.select-survey-target(t); }
                         chat-mode-changed(m) => { root.chat-mode-changed(m); }
                         active-channel-is-orchestrator: root.active-channel-is-orchestrator;
@@ -967,6 +970,7 @@ export component MainWindow inherits Window {
                         active-orchestrator-recovery-id: root.active-orchestrator-recovery-id;
                         accept-mode-suggestion(m) => { root.accept-mode-suggestion(m); }
                         dismiss-mode-suggestion => { root.dismiss-mode-suggestion(); }
+                        dismiss-pending-context => { root.dismiss-pending-context(); }
                         open-orchestrator-flowcard(wf, st) => { root.open-orchestrator-flowcard(wf, st); }
                         draft-text <=> root.interaction-draft;
                         select-target-slot(idx) => { root.select-target-slot(idx); }

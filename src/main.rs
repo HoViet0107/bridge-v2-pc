@@ -5349,6 +5349,21 @@ fn sync_interaction_projection_after_mode_or_target(ui: &MainWindow, snap: &Runt
     ui.set_interaction_target_cancelling(target_cancelling);
     ui.set_interaction_target_connecting(target_connecting);
     ui.set_interaction_global_turn_locked(global_turn_locked);
+    let (_, sel_proj_ctx) = selected_project_from_snap(snap);
+    let target_sid_ctx = if !target_view.active_session_id.is_empty() {
+        target_view.active_session_id.as_str()
+    } else {
+        target_view.selected_session_id.as_str()
+    };
+    let pending_ctx = crate::runtime::v31_ops::preview_pending_context_pill_label(
+        snap,
+        &sel_proj_ctx.workspace_path,
+        &active_chat_mode,
+        dispatch_slot_id,
+        target_sid_ctx,
+        vi,
+    );
+    ui.set_interaction_pending_context_summary(SharedString::from(pending_ctx));
 }
 
 fn sync_v31_projection(ui: &MainWindow, snap: &RuntimeSnapshot) {
@@ -6437,6 +6452,20 @@ fn sync_runtime_projection(
     let target_view = snap.slot(dispatch_slot_id);
     let target_model = &slot_models[dispatch_slot_id.as_index()];
     let bound_or_active_sid = slot_bound_session_key(target_view);
+    if is_group_chat {
+        let (_, sel_proj_ctx) = selected_project_from_snap(snap);
+        let pending_ctx = crate::runtime::v31_ops::preview_pending_context_pill_label(
+            snap,
+            &sel_proj_ctx.workspace_path,
+            &active_chat_mode,
+            dispatch_slot_id,
+            bound_or_active_sid,
+            vi,
+        );
+        ui.set_interaction_pending_context_summary(SharedString::from(pending_ctx));
+    } else {
+        ui.set_interaction_pending_context_summary(SharedString::new());
+    }
     ui.set_interaction_target_name(SharedString::from(dispatch_slot_id.display_name()));
     if is_group_chat && active_chat_mode == "survey" {
         ui.set_interaction_target_label(SharedString::from(if vi {
@@ -12791,6 +12820,18 @@ fn main() -> Result<(), slint::PlatformError> {
             rt.v31_clear_mode_suggestion();
             if let Some(ui) = ui_weak.upgrade() {
                 sync_v31_projection(&ui, &rt.snapshot());
+            }
+        });
+    }
+    {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        ui.on_dismiss_pending_context(move || {
+            let snap = rt.snapshot();
+            let (_, sel_proj) = selected_project_from_snap(&snap);
+            rt.v31_dismiss_pending_context(&sel_proj.workspace_path);
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_interaction_projection_after_mode_or_target(&ui, &rt.snapshot());
             }
         });
     }

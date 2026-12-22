@@ -3368,6 +3368,13 @@ impl MobileSyncController {
                     Some(json!({ "survey_target": norm })),
                 ))
             }
+            "v31_dismiss_pending_context" => {
+                let new_epoch = rt.v31_dismiss_pending_context(&ws);
+                Ok((
+                    "Đã ngắt nối ngữ cảnh cũ cho chủ đề mới.".to_string(),
+                    Some(json!({ "context_epoch": new_epoch })),
+                ))
+            }
             "cancel_slot_turn" => {
                 let slot = Self::parse_slot_arg(payload, "slot_id")?;
                 rt.cancel_active_turn(slot);

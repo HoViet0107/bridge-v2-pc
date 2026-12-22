@@ -150,6 +150,7 @@ export component InteractionPage inherits Rectangle {
     in-out property <string> chat-mode: "exchange";
     in-out property <string> survey-target: "auto";
     in property <string> mode-suggestion: "";
+    in property <string> pending-context-summary: "";
     in-out property <string> draft-text: "";
     in property <bool> active-channel-is-orchestrator: false;
     in property <string> active-orchestrator-workflow-id: "";
@@ -159,6 +160,7 @@ export component InteractionPage inherits Rectangle {
     callback chat-mode-changed(string);
     callback accept-mode-suggestion(string);
     callback dismiss-mode-suggestion();
+    callback dismiss-pending-context();
     callback open-orchestrator-flowcard(string, string);
 
     // Scroll-anchor preservation & Jump-to-Latest state (DEF-04) — preserved intact!
@@ -2335,6 +2337,53 @@ export component InteractionPage inherits Rectangle {
                     }
                 }
 
+                if root.pending-context-summary != "": Rectangle {
+                    height: 26px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: #a5f3fc;
+                    background: #ecfeff;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 6px;
+                        spacing: 6px;
+                        alignment: space-between;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: I18n.vi
+                                ? ("🔗 Tự nối ngữ cảnh: " + root.pending-context-summary)
+                                : ("🔗 Auto-linked context: " + root.pending-context-summary);
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: #0e7490;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Rectangle {
+                            width: 20px;
+                            height: 20px;
+                            y: 3px;
+                            border-radius: 6px;
+                            background: ctx-x-ta.has-hover ? #cffafe : transparent;
+                            Text {
+                                text: "×";
+                                font-size: 13px;
+                                color: #0e7490;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            ctx-x-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.dismiss-pending-context(); }
+                            }
+                        }
+                    }
+                }
+
                 if root.mode-suggestion != "": Rectangle {
                     height: 28px;
                     border-radius: 8px;
@@ -2420,8 +2469,8 @@ export component InteractionPage inherits Rectangle {
                             : ("Codex will analyze '" + root.selected-project-name + "' & return an interactive Workflow Plan Card."))
                         : root.chat-mode == "survey"
                         ? (I18n.vi
-                            ? "Chế độ Khảo sát: gửi thẳng tới Hydrogen / Helium (chỉ đọc); khi quay lại Codex lập kế hoạch sẽ tự kế thừa kết quả."
-                            : "Survey mode: dispatches directly to Hydrogen / Helium (read-only); Codex automatically inherits findings afterward.")
+                            ? "Chế độ Khảo sát: gửi thẳng tới Hydrogen / Helium (chỉ đọc); tự động nối ngữ cảnh 2 chiều với Trao đổi & Lập kế hoạch."
+                            : "Survey mode: dispatches directly to Hydrogen / Helium (read-only); syncs delta context both ways with Exchange & Plan.")
                         : (I18n.vi
                             ? "Chế độ Trao đổi (mặc định): trò chuyện thường, không tự đổi chế độ hay tạo workflow. Điều chỉnh kế hoạch nằm trong trang Quy trình."
                             : "Exchange mode (default): plain chat. Plan adjustment lives inside Workflows.");

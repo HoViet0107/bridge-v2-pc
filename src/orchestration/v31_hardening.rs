@@ -1532,6 +1532,26 @@ impl SyncHubState {
     }
 }
 
+/// Durable entry in the Project Shared Context Ledger for bounded, bidirectional
+/// delta synchronization across Exchange (Codex), Survey (Hydrogen/Helium),
+/// Plan (Codex), Plan Adjustment, and Workflow Analysis/Acceptance/Milestones.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectContextEntry {
+    pub seq: u64,
+    pub project_key: String,
+    pub epoch: u64,
+    pub source_mode: String,
+    pub source_slot_id: String,
+    pub source_session_id: String,
+    pub actor_label: String,
+    pub user_prompt: String,
+    pub summary_body: String,
+    pub git_head: String,
+    pub workflow_id: String,
+    pub settled: bool,
+    pub created_at_ms: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

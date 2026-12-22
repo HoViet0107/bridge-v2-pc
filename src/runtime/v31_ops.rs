@@ -16,7 +16,8 @@ use crate::orchestration::v31_hardening::{
     CodePreservationStatus, CodexProposalRecord, EvidenceLedgerRecord, EvidenceValidity,
     FlowcardDisplayState, FlowcardViewProjection, GeneralChatMode, GrantAuditEntry,
     GrantCheckContext, GrantKind, GrantRecord, GrantStatus, OpenDefectRecord, PendingRequestRef,
-    PlanPatchRequest, PlanVersionRecord, ProductDecisionOption, QualityCheckCategory,
+    PlanPatchRequest, PlanVersionRecord, ProductDecisionOption, ProjectContextEntry,
+    QualityCheckCategory,
     QualityCheckScope, QualityCheckVerdict, QualityFinding, QualityReportRecord, ResumeCheckpoint,
     TransitionAuthContext, WorkflowStageRecord, WorkspaceLockTable, WriteFileCategory,
     LUNA_EFFORT, LUNA_MODEL_ID,
@@ -220,6 +221,16 @@ pub struct V31RuntimeState {
     pub survey_target: String,
     #[serde(default)]
     pub last_forwarded_survey_msg_id_by_codex_session: HashMap<String, u64>,
+    #[serde(default)]
+    pub next_context_seq: u64,
+    #[serde(default)]
+    pub context_ledger_by_project: HashMap<String, Vec<ProjectContextEntry>>,
+    #[serde(default)]
+    pub context_watermarks: HashMap<String, u64>,
+    #[serde(default)]
+    pub context_epochs: HashMap<String, u64>,
+    #[serde(default)]
+    pub latest_git_head_by_project: HashMap<String, String>,
     pub last_flowcard_answer: Option<V31FlowcardReadOnlyAnswer>,
     pub last_auto_outcome: HashMap<String, AutoModeOutcome>,
 }
@@ -328,7 +339,77 @@ impl V31RuntimeState {
                 }
             }
         }
+        if let Ok(entries) = store.v31_list_all_project_context_entries() {
+            let mut max_seq = 0u64;
+            for entry in entries {
+                if entry.seq > max_seq {
+                    max_seq = entry.seq;
+                }
+                if !entry.git_head.is_empty() {
+                    s.latest_git_head_by_project
+                        .insert(entry.project_key.clone(), entry.git_head.clone());
+                }
+                let list = s
+                    .context_ledger_by_project
+                    .entry(entry.project_key.clone())
+                    .or_default();
+                list.push(entry);
+                if list.len() > CONTEXT_LEDGER_RAM_CAP {
+                    let drop_n = list.len() - CONTEXT_LEDGER_RAM_CAP;
+                    list.drain(0..drop_n);
+                }
+            }
+            s.next_context_seq = max_seq.saturating_add(1).max(1);
+        }
+        if s.next_context_seq == 0 {
+            s.next_context_seq = 1;
+        }
+        if let Ok(wms) = store.v31_list_all_context_watermarks() {
+            for (k, v) in wms {
+                if let Some(proj_key) = k.strip_prefix("epoch:") {
+                    s.context_epochs.insert(proj_key.to_string(), v.max(1));
+                } else {
+                    s.context_watermarks.insert(k, v);
+                }
+            }
+        }
         s
+    }
+
+    pub fn alloc_next_context_seq(&mut self) -> u64 {
+        if self.next_context_seq == 0 {
+            self.next_context_seq = 1;
+        }
+        let seq = self.next_context_seq;
+        self.next_context_seq = seq.saturating_add(1);
+        seq
+    }
+
+    pub fn current_context_epoch(&self, project_key: &str) -> u64 {
+        self.context_epochs
+            .get(project_key)
+            .copied()
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    pub fn push_context_entry_ram(&mut self, entry: ProjectContextEntry) {
+        if entry.seq >= self.next_context_seq {
+            self.next_context_seq = entry.seq.saturating_add(1);
+        }
+        if !entry.git_head.is_empty() {
+            self.latest_git_head_by_project
+                .insert(entry.project_key.clone(), entry.git_head.clone());
+        }
+        let list = self
+            .context_ledger_by_project
+            .entry(entry.project_key.clone())
+            .or_default();
+        list.push(entry);
+        if list.len() > CONTEXT_LEDGER_RAM_CAP {
+            let drop_n = list.len() - CONTEXT_LEDGER_RAM_CAP;
+            list.drain(0..drop_n);
+        }
     }
 
     pub fn current_plan_version(&self, workflow_id: &str) -> u32 {
@@ -490,72 +571,357 @@ pub fn preview_survey_target_slot(snap: &RuntimeSnapshot, preferred: &str) -> Sl
     }
 }
 
-fn collect_unforwarded_survey_context_for_codex(
-    snap: &RuntimeSnapshot,
-    watermark_id: u64,
-) -> Option<(String, u64)> {
-    const MAX_MESSAGES: usize = 6;
-    const MAX_BYTES: usize = 10_000;
-    let mut entries: Vec<(i64, u64, SlotId, &LiveMessage)> = Vec::new();
-    for &sid in &[SlotId::Hydrogen, SlotId::Agent6] {
-        for m in &snap.slot(sid).messages {
-            if m.id <= watermark_id || m.streaming {
-                continue;
-            }
-            if m.sender_kind != "you" && m.sender_kind != "agent" {
-                continue;
-            }
-            if m.meta.contains("OP-") || m.body.trim().is_empty() {
-                continue;
-            }
-            entries.push((m.created_at_ms, m.id, sid, m));
+const CONTEXT_LEDGER_RAM_CAP: usize = 16;
+const CONTEXT_DELTA_MAX_ENTRIES: usize = 8;
+const CONTEXT_DELTA_MAX_BYTES: usize = 24_000;
+const CONTEXT_DELTA_NEWEST_MAX_BYTES: usize = 16_000;
+const CONTEXT_DELTA_OLDER_RESERVE_BYTES: usize = 1_800;
+const CONTEXT_DELTA_MAX_AGE_MS: i64 = 12 * 3600 * 1000;
+
+#[derive(Debug, Clone)]
+pub struct DirectTurnContextMeta {
+    pub project_key: String,
+    pub chat_mode: String,
+    pub actor_label: String,
+    pub visible_prompt: String,
+    pub watermark_key: String,
+    pub forwarded_max_seq: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedDeltaContext {
+    pub wire_prefix: String,
+    pub max_included_seq: u64,
+    pub watermark_key: String,
+    pub pill_summary_vi: String,
+    pub pill_summary_en: String,
+}
+
+fn normalize_ws_key(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase()
+}
+
+pub fn resolve_context_project_key(snap: &RuntimeSnapshot, workspace_path: &str) -> String {
+    let norm = normalize_ws_key(workspace_path);
+    if !norm.is_empty() && norm != "." {
+        return norm;
+    }
+    if let Some(sel) = snap
+        .registered_projects
+        .iter()
+        .find(|p| p.is_selected)
+        .or_else(|| snap.registered_projects.first())
+    {
+        let sn = normalize_ws_key(&sel.workspace_path);
+        if !sn.is_empty() && sn != "." {
+            return sn;
+        }
+        if !sel.project_id.trim().is_empty() {
+            return sel.project_id.trim().to_lowercase();
         }
     }
+    "default".to_string()
+}
+
+fn truncate_utf8_prefix(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
+}
+
+fn truncate_utf8_suffix(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut start = raw.len().saturating_sub(max_bytes);
+    while start < raw.len() && !raw.is_char_boundary(start) {
+        start += 1;
+    }
+    &raw[start..]
+}
+
+/// Preserves both the opening head (55%) and closing conclusion/recommendations (45%)
+/// on valid UTF-8 boundaries whenever a report exceeds `max_bytes`.
+pub fn smart_preserve_head_and_conclusion(raw: &str, max_bytes: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let marker = "\n\n...[Đã lược bớt phần giữa để giữ trọn mở đầu & kết luận cuối]...\n\n";
+    if max_bytes <= marker.len() + 32 {
+        return format!("{}...", truncate_utf8_prefix(trimmed, max_bytes.saturating_sub(3)));
+    }
+    let avail = max_bytes - marker.len();
+    let head_budget = (avail * 55) / 100;
+    let tail_budget = avail - head_budget;
+    let head = truncate_utf8_prefix(trimmed, head_budget).trim_end();
+    let tail = truncate_utf8_suffix(trimmed, tail_budget).trim_start();
+    format!("{}{}{}", head, marker, tail)
+}
+
+fn context_mode_short_label(mode: &str, vi: bool) -> &'static str {
+    match mode {
+        "survey" => if vi { "Khảo sát" } else { "Survey" },
+        "exchange" => if vi { "Trao đổi" } else { "Exchange" },
+        "plan" => if vi { "Lập kế hoạch" } else { "Plan" },
+        "plan_adjustment" | "adjust_plan" => if vi { "Điều chỉnh KH" } else { "Plan Adjust" },
+        "workflow_analysis" | "workflow_acceptance" | "workflow_milestone" => {
+            if vi { "Quy trình" } else { "Workflow" }
+        }
+        "quality_check" => if vi { "Kiểm tra" } else { "Check" },
+        _ => if vi { "Khác" } else { "Other" },
+    }
+}
+
+fn format_delta_pill_summary(entries: &[&ProjectContextEntry], vi: bool) -> String {
     if entries.is_empty() {
-        return None;
+        return String::new();
     }
-    entries.sort_by_key(|(ts, id, _, _)| (*ts, *id));
-    if !entries.iter().any(|(_, _, _, m)| m.sender_kind == "agent") {
-        return None;
-    }
-    let max_id = entries.iter().map(|(_, id, _, _)| *id).max().unwrap_or(watermark_id);
-    let start = entries.len().saturating_sub(MAX_MESSAGES);
-    let mut lines: Vec<String> = Vec::new();
-    let mut total_bytes = 0usize;
-    for (_, _, sid, m) in &entries[start..] {
-        let who = if m.sender_kind == "you" {
-            format!("Người dùng -> {}", sid.display_name())
+    if entries.len() == 1 {
+        let e = entries[0];
+        let mode_lbl = context_mode_short_label(&e.source_mode, vi);
+        let actor_short = e
+            .actor_label
+            .split('(')
+            .next()
+            .unwrap_or(&e.actor_label)
+            .trim();
+        return if vi {
+            format!("1 mục {} gần nhất ({})", mode_lbl, actor_short)
         } else {
-            format!("{} (Khảo sát chỉ đọc)", sid.display_name())
+            format!("1 recent {} ({})", mode_lbl, actor_short)
         };
-        let body_trim = m.body.trim();
-        let remaining = MAX_BYTES.saturating_sub(total_bytes);
-        if remaining < 64 {
+    }
+    let mut kinds: Vec<&'static str> = Vec::new();
+    for e in entries {
+        let lbl = context_mode_short_label(&e.source_mode, vi);
+        if !kinds.contains(&lbl) {
+            kinds.push(lbl);
+        }
+    }
+    if vi {
+        format!("{} mục mới từ {}", entries.len(), kinds.join(" & "))
+    } else {
+        format!("{} new items from {}", entries.len(), kinds.join(" & "))
+    }
+}
+
+pub fn build_delta_context_for_recipient(
+    snap: &RuntimeSnapshot,
+    workspace_path: &str,
+    _target_mode: GeneralChatMode,
+    target_slot: SlotId,
+    target_session_id: &str,
+) -> Option<PreparedDeltaContext> {
+    let project_key = resolve_context_project_key(snap, workspace_path);
+    let current_epoch = snap.v31.current_context_epoch(&project_key);
+    let wm_key = format!("wm:{}:{}:{}", project_key, target_slot.id_str(), target_session_id);
+    let acked_seq = snap.v31.context_watermarks.get(&wm_key).copied().unwrap_or(0);
+    let now_ms = Utc::now().timestamp_millis();
+
+    let all_entries = snap.v31.context_ledger_by_project.get(&project_key)?;
+    let mut candidates: Vec<&ProjectContextEntry> = all_entries
+        .iter()
+        .filter(|e| {
+            if e.epoch != current_epoch || e.seq <= acked_seq {
+                return false;
+            }
+            if e.created_at_ms > 0 && now_ms.saturating_sub(e.created_at_ms) > CONTEXT_DELTA_MAX_AGE_MS {
+                return false;
+            }
+            if e.source_slot_id == target_slot.id_str()
+                && !target_session_id.is_empty()
+                && e.source_session_id == target_session_id
+            {
+                return false;
+            }
+            !e.summary_body.trim().is_empty()
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() > CONTEXT_DELTA_MAX_ENTRIES {
+        let start = candidates.len() - CONTEXT_DELTA_MAX_ENTRIES;
+        candidates = candidates[start..].to_vec();
+    }
+
+    let current_git_head = snap
+        .v31
+        .latest_git_head_by_project
+        .get(&project_key)
+        .map(|s| s.as_str())
+        .unwrap_or("");
+
+    let mut remaining_budget = CONTEXT_DELTA_MAX_BYTES;
+    let mut rendered_rev: Vec<String> = Vec::new();
+    let mut included_rev: Vec<&ProjectContextEntry> = Vec::new();
+    let total_cands = candidates.len();
+
+    for (rev_idx, e) in candidates.iter().rev().enumerate() {
+        let older_remaining = total_cands.saturating_sub(rev_idx + 1);
+        let reserve = older_remaining.saturating_mul(CONTEXT_DELTA_OLDER_RESERVE_BYTES);
+        let raw_cap = if rev_idx == 0 {
+            CONTEXT_DELTA_NEWEST_MAX_BYTES
+        } else {
+            remaining_budget.saturating_sub(reserve.min(remaining_budget / 2))
+        };
+        let entry_budget = raw_cap.min(remaining_budget);
+        if entry_budget < 220 {
             break;
         }
-        let clipped = if body_trim.len() > remaining {
-            let mut end = remaining;
-            while end > 0 && !body_trim.is_char_boundary(end) {
-                end -= 1;
-            }
-            format!("{}...", &body_trim[..end])
+        let stale_note = if e.source_mode == "survey"
+            && !e.git_head.is_empty()
+            && !current_git_head.is_empty()
+            && current_git_head != e.git_head
+        {
+            format!(
+                "⚠ [Lưu ý: Khảo sát này thực hiện tại commit {}, hiện mã nguồn đã sang commit {} — hãy kiểm tra lại tệp vừa sửa]\n",
+                e.git_head, current_git_head
+            )
         } else {
-            body_trim.to_string()
+            String::new()
         };
-        let entry = format!("- **{}**: {}", who, clipped);
-        total_bytes += entry.len();
-        lines.push(entry);
+        let prompt_line = if !e.user_prompt.trim().is_empty() && !e.settled {
+            format!(
+                "  Yêu cầu: {}\n",
+                smart_preserve_head_and_conclusion(&e.user_prompt, 500)
+            )
+        } else {
+            String::new()
+        };
+        let header_line = format!("- **{}** (mốc #{}):\n", e.actor_label, e.seq);
+        let overhead = header_line.len() + stale_note.len() + prompt_line.len();
+        let body_budget = if e.settled {
+            360usize.min(entry_budget.saturating_sub(overhead).max(80))
+        } else {
+            entry_budget.saturating_sub(overhead).max(180)
+        };
+        let body_text = smart_preserve_head_and_conclusion(&e.summary_body, body_budget);
+        let block = format!("{}{}{}{}", header_line, stale_note, prompt_line, body_text);
+        remaining_budget = remaining_budget.saturating_sub(block.len());
+        rendered_rev.push(block);
+        included_rev.push(*e);
     }
-    if lines.is_empty() {
+
+    if rendered_rev.is_empty() {
         return None;
     }
-    Some((
-        format!(
-            "[NGỮ CẢNH KHẢO SÁT VỪA THỰC HIỆN TRONG KÊNH CHUNG BỞI HYDROGEN/HELIUM — KẾ THỪA TỰ ĐỘNG CHO CODEX]:\n{}\n[KẾT THÚC NGỮ CẢNH KHẢO SÁT]\n\n",
-            lines.join("\n")
-        ),
-        max_id,
-    ))
+    rendered_rev.reverse();
+    included_rev.reverse();
+
+    let has_survey_for_codex =
+        target_slot == SlotId::Codex && included_rev.iter().any(|e| e.source_mode == "survey");
+    let header = if has_survey_for_codex {
+        "[SỔ NGỮ CẢNH CHUNG DỰ ÁN & NGỮ CẢNH KHẢO SÁT — KẾ THỪA DELTA TỰ ĐỘNG GIỮA CÁC CHẾ ĐỘ]:\n"
+    } else {
+        "[SỔ NGỮ CẢNH CHUNG DỰ ÁN — KẾ THỪA MẠCH TRAO ĐỔI & QUY TRÌNH MỚI NHẤT (CHỈ ĐỌC)]:\n"
+    };
+    let wire_prefix = format!(
+        "{}{}\n[KẾT THÚC NGỮ CẢNH KẾ THỪA]\n\n",
+        header,
+        rendered_rev.join("\n\n")
+    );
+    let max_included_seq = included_rev.iter().map(|e| e.seq).max().unwrap_or(acked_seq);
+    Some(PreparedDeltaContext {
+        wire_prefix,
+        max_included_seq,
+        watermark_key: wm_key,
+        pill_summary_vi: format_delta_pill_summary(&included_rev, true),
+        pill_summary_en: format_delta_pill_summary(&included_rev, false),
+    })
+}
+
+pub fn preview_pending_context_pill_label(
+    snap: &RuntimeSnapshot,
+    workspace_path: &str,
+    chat_mode_raw: &str,
+    target_slot: SlotId,
+    target_session_id: &str,
+    vi: bool,
+) -> String {
+    let mode = GeneralChatMode::from_str_lossy(chat_mode_raw);
+    match build_delta_context_for_recipient(snap, workspace_path, mode, target_slot, target_session_id) {
+        Some(ctx) => {
+            if vi {
+                ctx.pill_summary_vi
+            } else {
+                ctx.pill_summary_en
+            }
+        }
+        None => String::new(),
+    }
+}
+
+pub fn build_recent_context_for_plan_adjustment(
+    snap: &RuntimeSnapshot,
+    workspace_path: &str,
+) -> String {
+    let project_key = resolve_context_project_key(snap, workspace_path);
+    let current_epoch = snap.v31.current_context_epoch(&project_key);
+    let now_ms = Utc::now().timestamp_millis();
+    let Some(all_entries) = snap.v31.context_ledger_by_project.get(&project_key) else {
+        return "(Chưa có khảo sát hoặc trao đổi bổ sung gần đây.)".to_string();
+    };
+    let mut candidates: Vec<&ProjectContextEntry> = all_entries
+        .iter()
+        .filter(|e| {
+            e.epoch == current_epoch
+                && !e.settled
+                && matches!(
+                    e.source_mode.as_str(),
+                    "survey" | "exchange" | "workflow_analysis" | "workflow_acceptance"
+                )
+                && (e.created_at_ms <= 0 || now_ms.saturating_sub(e.created_at_ms) <= CONTEXT_DELTA_MAX_AGE_MS)
+                && !e.summary_body.trim().is_empty()
+        })
+        .collect();
+    if candidates.is_empty() {
+        return "(Chưa có khảo sát hoặc trao đổi bổ sung gần đây.)".to_string();
+    }
+    if candidates.len() > 5 {
+        candidates = candidates[candidates.len() - 5..].to_vec();
+    }
+    let current_git_head = snap
+        .v31
+        .latest_git_head_by_project
+        .get(&project_key)
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    let mut remaining = 12_000usize;
+    let mut rendered_rev: Vec<String> = Vec::new();
+    for e in candidates.iter().rev() {
+        if remaining < 220 {
+            break;
+        }
+        let stale = if e.source_mode == "survey"
+            && !e.git_head.is_empty()
+            && !current_git_head.is_empty()
+            && current_git_head != e.git_head
+        {
+            format!(
+                "⚠ [Lưu ý: Khảo sát tại commit {}, hiện tại {}]\n",
+                e.git_head, current_git_head
+            )
+        } else {
+            String::new()
+        };
+        let cap = remaining.min(4_000).saturating_sub(stale.len() + 80).max(160);
+        let body = smart_preserve_head_and_conclusion(&e.summary_body, cap);
+        let block = format!("- **{}**:\n{}{}", e.actor_label, stale, body);
+        remaining = remaining.saturating_sub(block.len());
+        rendered_rev.push(block);
+    }
+    rendered_rev.reverse();
+    rendered_rev.join("\n\n")
 }
 
 /// Evaluates whether a workflow step can transition to dispatch/execute/accept/complete
@@ -817,9 +1183,9 @@ impl RuntimeManager {
             prepare_general_chat_prompt(channel_id, mode, &raw_prompt, plan_wrapped_prompt)?;
         let visible_prompt = raw_prompt.trim().to_string();
 
-        if mode == GeneralChatMode::Survey {
-            let target_slot = {
-                let mut g = self.inner.lock().unwrap();
+        let (target_slot, delta_ctx, project_key, actor_label) = {
+            let mut g = self.inner.lock().unwrap();
+            let target_slot = if mode == GeneralChatMode::Survey {
                 if let Some(ov) = survey_target_override {
                     if !ov.trim().is_empty() {
                         g.snapshot.v31.survey_target =
@@ -830,57 +1196,148 @@ impl RuntimeManager {
                 g.snapshot.v31.last_mode_suggestion = suggestion;
                 let vi = g.snapshot.app_settings.language.trim() != "en";
                 resolve_survey_target_slot(&g.snapshot, &g.snapshot.v31.survey_target, vi)?
-            };
-            self.send_message_with_wire_prompt(
-                target_slot,
-                visible_prompt,
-                final_prompt,
-                workspace,
-            )?;
-            self.emit();
-            return Ok((suggestion, target_slot));
-        }
-
-        let (codex_session_key, survey_ctx) = {
-            let mut g = self.inner.lock().unwrap();
-            g.snapshot.v31.last_chat_mode_used = mode;
-            g.snapshot.v31.last_mode_suggestion = suggestion;
-            let codex_slot = g.snapshot.slot(SlotId::Codex);
-            let sid = if !codex_slot.active_session_id.is_empty() {
-                codex_slot.active_session_id.clone()
             } else {
-                codex_slot.selected_session_id.clone()
+                g.snapshot.v31.last_chat_mode_used = mode;
+                g.snapshot.v31.last_mode_suggestion = suggestion;
+                SlotId::Codex
             };
-            let watermark = g
-                .snapshot
-                .v31
-                .last_forwarded_survey_msg_id_by_codex_session
-                .get(&sid)
-                .copied()
-                .unwrap_or(0);
-            let ctx = collect_unforwarded_survey_context_for_codex(&g.snapshot, watermark);
-            (sid, ctx)
+            let s = g.snapshot.slot(target_slot);
+            let target_sid = if !s.active_session_id.is_empty() {
+                s.active_session_id.clone()
+            } else {
+                s.selected_session_id.clone()
+            };
+            let project_key = resolve_context_project_key(&g.snapshot, workspace);
+            let delta = build_delta_context_for_recipient(
+                &g.snapshot,
+                workspace,
+                mode,
+                target_slot,
+                &target_sid,
+            );
+            let actor_label = if mode == GeneralChatMode::Survey {
+                format!("{} (Khảo sát chỉ đọc)", target_slot.display_name())
+            } else {
+                format!("{} ({})", target_slot.display_name(), mode.label_vi())
+            };
+            (target_slot, delta, project_key, actor_label)
         };
 
-        let wire_for_codex = match &survey_ctx {
-            Some((block, _)) => format!("{}{}", block, final_prompt),
+        let (wm_key, forwarded_max_seq) = delta_ctx
+            .as_ref()
+            .map(|d| (d.watermark_key.clone(), d.max_included_seq))
+            .unwrap_or_default();
+        let wire_prompt = match &delta_ctx {
+            Some(d) => format!("{}{}", d.wire_prefix, final_prompt),
             None => final_prompt,
         };
-        self.send_message_with_wire_prompt(
-            SlotId::Codex,
+        let ctx_meta = DirectTurnContextMeta {
+            project_key,
+            chat_mode: mode.as_str().to_string(),
+            actor_label,
+            visible_prompt: visible_prompt.clone(),
+            watermark_key: wm_key,
+            forwarded_max_seq,
+        };
+        self.send_message_with_wire_prompt_and_ctx(
+            target_slot,
             visible_prompt,
-            wire_for_codex,
+            wire_prompt,
             workspace,
+            Some(ctx_meta),
         )?;
-        if let Some((_, max_survey_id)) = survey_ctx {
-            let mut g = self.inner.lock().unwrap();
-            g.snapshot
-                .v31
-                .last_forwarded_survey_msg_id_by_codex_session
-                .insert(codex_session_key, max_survey_id);
-        }
         self.emit();
-        Ok((suggestion, SlotId::Codex))
+        Ok((suggestion, target_slot))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn v31_record_project_context_event(
+        &self,
+        workspace_path: &str,
+        source_mode: &str,
+        source_slot_id: &str,
+        source_session_id: &str,
+        actor_label: &str,
+        user_prompt: &str,
+        raw_body: &str,
+        git_head: &str,
+        workflow_id: &str,
+    ) {
+        let trimmed_body = raw_body.trim();
+        if trimmed_body.is_empty() {
+            return;
+        }
+        let entry = {
+            let mut g = self.inner.lock().unwrap();
+            let project_key = resolve_context_project_key(&g.snapshot, workspace_path);
+            let seq = g.snapshot.v31.alloc_next_context_seq();
+            let epoch = g.snapshot.v31.current_context_epoch(&project_key);
+            let e = ProjectContextEntry {
+                seq,
+                project_key,
+                epoch,
+                source_mode: source_mode.to_string(),
+                source_slot_id: source_slot_id.to_string(),
+                source_session_id: source_session_id.to_string(),
+                actor_label: actor_label.to_string(),
+                user_prompt: smart_preserve_head_and_conclusion(user_prompt, 800),
+                summary_body: smart_preserve_head_and_conclusion(trimmed_body, 6_000),
+                git_head: git_head.to_string(),
+                workflow_id: workflow_id.to_string(),
+                settled: false,
+                created_at_ms: Utc::now().timestamp_millis(),
+            };
+            g.snapshot.v31.push_context_entry_ram(e.clone());
+            e
+        };
+        let _ = self.store.v31_insert_project_context_entry(&entry);
+    }
+
+    pub fn v31_dismiss_pending_context(&self, workspace_path: &str) -> u64 {
+        let (project_key, new_epoch) = {
+            let mut g = self.inner.lock().unwrap();
+            let pk = resolve_context_project_key(&g.snapshot, workspace_path);
+            let next = g.snapshot.v31.current_context_epoch(&pk).saturating_add(1);
+            g.snapshot.v31.context_epochs.insert(pk.clone(), next);
+            (pk, next)
+        };
+        let _ = self.store.v31_upsert_context_watermark(
+            &format!("epoch:{}", project_key),
+            new_epoch,
+            Utc::now().timestamp_millis(),
+        );
+        self.emit();
+        new_epoch
+    }
+
+    pub fn v31_settle_project_context_for_workflow(
+        &self,
+        workspace_path: &str,
+        workflow_id: &str,
+    ) {
+        let updated: Vec<ProjectContextEntry> = {
+            let mut g = self.inner.lock().unwrap();
+            let pk = resolve_context_project_key(&g.snapshot, workspace_path);
+            let cur_epoch = g.snapshot.v31.current_context_epoch(&pk);
+            let mut changed = Vec::new();
+            if let Some(list) = g.snapshot.v31.context_ledger_by_project.get_mut(&pk) {
+                for e in list.iter_mut() {
+                    if e.epoch == cur_epoch
+                        && !e.settled
+                        && matches!(e.source_mode.as_str(), "survey" | "workflow_analysis")
+                    {
+                        e.settled = true;
+                        let compact = smart_preserve_head_and_conclusion(&e.summary_body, 280);
+                        e.summary_body = format!("[Đã chốt sau khi nghiệm thu {}] {}", workflow_id, compact);
+                        changed.push(e.clone());
+                    }
+                }
+            }
+            changed
+        };
+        for e in updated {
+            let _ = self.store.v31_insert_project_context_entry(&e);
+        }
     }
 
     pub fn v31_set_survey_target(&self, target: &str) -> String {

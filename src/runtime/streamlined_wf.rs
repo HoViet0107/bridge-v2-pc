@@ -3966,6 +3966,31 @@ impl RuntimeManager {
             }
         }
         let _ = self.store.save_orchestration_control(&ctrl_rec);
+        {
+            let steps_note = created_new_chain
+                .iter()
+                .map(|(t, _)| format!("- {}", t.title))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let summary = format!(
+                "Đã điều chỉnh lộ trình quy trình tại chỗ từ bước {} (giữ nguyên {} bước đã đạt).\nLý do: {}\nCác bước tiếp theo mới:\n{}",
+                updated_locked_tasks.len() + 1,
+                updated_locked_tasks.len(),
+                proposal.reason_vi,
+                steps_note
+            );
+            self.v31_record_project_context_event(
+                &ws_path,
+                "plan_adjustment",
+                "bridge",
+                "",
+                "Điều chỉnh kế hoạch quy trình",
+                &proposal.reason_vi,
+                &summary,
+                "",
+                &new_head_tid,
+            );
+        }
         self.refresh_cached_workspace_fs_info();
         self.ensure_task_executor_write_grant(&new_head_tid);
 
@@ -4149,12 +4174,17 @@ impl RuntimeManager {
                 || (c_slot.connection_state == SlotConnectionState::Connected
                     && c_slot.operation_state == SlotOperationState::Idle);
 
+            let recent_ctx = crate::runtime::v31_ops::build_recent_context_for_plan_adjustment(
+                &g.snapshot,
+                &anchor_task.workspace_path,
+            );
             let prompt = format!(
                 "[Bridge V2 · ĐIỀU CHỈNH KẾ HOẠCH TRỰC TIẾP TRONG QUY TRÌNH — CHỈ ĐỌC]\n\
 Bạn là Codex (Kiến trúc sư điều phối). KHÔNG sửa file, KHÔNG gọi tool ghi.\n\
 Hãy điều chỉnh kế hoạch **từ Bước {} trở về sau** dựa CHẶT trên các bước đã làm và đạt bên dưới.\n\
 KHÔNG sửa đổi hay lặp lại phần đã xong của Bước 1..{}. KHÔNG dùng lại các quyền/tệp mà người dùng đã TỪ CHỐI.\n\n\
 ### Yêu cầu điều chỉnh từ người dùng:\n{}\n\n\
+### Ngữ cảnh Trao đổi & Khảo sát gần nhất của dự án:\n{}\n\n\
 ### Các bước ĐÃ ĐẠT (khóa cứng 100%):\n{}\n\
 ### Các bước CÒN LẠI cần điều chỉnh/thay thế/bổ sung:\n{}\n\
 Trả về DUY NHẤT 1 khối JSON chuẩn:\n\
@@ -4166,6 +4196,7 @@ Trả về DUY NHẤT 1 khối JSON chuẩn:\n\
                 } else {
                     user_req_clean.clone()
                 },
+                recent_ctx,
                 locked_ctx,
                 tail_ctx
             );
@@ -4493,10 +4524,12 @@ Dựa ĐÚNG vào ngữ cảnh thật của Bridge V2 dưới đây, giải thí
             let key = format!("step:{}", target_tid);
             let now_lbl = chrono::Local::now().format("%H:%M").to_string();
             let outcome = rt.translator.analyze_readonly_light(&survey_pref, &prompt).await;
+            let mut record_step_ctx: Option<(String, String)> = None;
             {
                 let mut g = rt.inner.lock().unwrap();
                 match outcome {
                     Ok((badge, text)) => {
+                        record_step_ctx = Some((badge.clone(), text.clone()));
                         g.snapshot.streamlined.light_analyses.insert(
                             key.clone(),
                             LightAnalysisDto {
@@ -4523,6 +4556,19 @@ Dựa ĐÚNG vào ngữ cảnh thật của Bridge V2 dưới đây, giải thí
                         );
                     }
                 }
+            }
+            if let Some((badge, text)) = record_step_ctx {
+                rt.v31_record_project_context_event(
+                    &ws_path,
+                    "workflow_analysis",
+                    "bridge",
+                    "",
+                    &format!("Phân tích bước {} ({})", target_tid, badge),
+                    &format!("Phân tích bước {}", target_tid),
+                    &crate::runtime::v31_ops::smart_preserve_head_and_conclusion(&text, 4_000),
+                    "",
+                    &target_tid,
+                );
             }
             rt.emit();
         });
@@ -4646,10 +4692,17 @@ Hãy đọc TOÀN BỘ dữ liệu lượt chạy dưới đây và giải thíc
             let key = format!("turn:{}:{}", target_tid, clean_turn_id);
             let now_lbl = chrono::Local::now().format("%H:%M").to_string();
             let outcome = rt.translator.analyze_readonly_light(&survey_pref, &prompt).await;
+            let mut record_turn_ctx: Option<(String, String, String)> = None;
             {
                 let mut g = rt.inner.lock().unwrap();
+                let ws_for_turn = g
+                    .orchestration
+                    .task(&target_tid)
+                    .map(|t| t.workspace_path.clone())
+                    .unwrap_or_default();
                 match outcome {
                     Ok((badge, text)) => {
+                        record_turn_ctx = Some((ws_for_turn, badge.clone(), text.clone()));
                         g.snapshot.streamlined.light_analyses.insert(
                             key.clone(),
                             LightAnalysisDto {
@@ -4675,6 +4728,21 @@ Hãy đọc TOÀN BỘ dữ liệu lượt chạy dưới đây và giải thíc
                             },
                         );
                     }
+                }
+            }
+            if let Some((ws_for_turn, badge, text)) = record_turn_ctx {
+                if !ws_for_turn.trim().is_empty() {
+                    rt.v31_record_project_context_event(
+                        &ws_for_turn,
+                        "workflow_analysis",
+                        "bridge",
+                        "",
+                        &format!("Phân tích lượt {} ({})", clean_turn_id, badge),
+                        &format!("Phân tích lượt {} của {}", clean_turn_id, target_tid),
+                        &crate::runtime::v31_ops::smart_preserve_head_and_conclusion(&text, 4_000),
+                        "",
+                        &target_tid,
+                    );
                 }
             }
             rt.emit();
@@ -5601,13 +5669,33 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
                     }
                 }
                 if let Some(acc) = g.snapshot.streamlined.workflow_acceptances.get_mut(&root_tid) {
-                    acc.status = final_status;
+                    acc.status = final_status.clone();
                     acc.progress_line.clear();
-                    acc.report_markdown = report_body;
-                    acc.verdict_summary_vi = verdict_summary;
+                    acc.report_markdown = report_body.clone();
+                    acc.verdict_summary_vi = verdict_summary.clone();
                     acc.evidence_files_count = ev_count;
                     acc.updated_at_label = now_lbl;
                 }
+            }
+            if !report_body.trim().is_empty() {
+                let acc_summary = format!(
+                    "Trạng thái kiểm thử nghiệm thu {}: {} ({} tệp bằng chứng).\n{}",
+                    root_tid,
+                    final_status,
+                    ev_count,
+                    crate::runtime::v31_ops::smart_preserve_head_and_conclusion(&report_body, 4_000)
+                );
+                rt.v31_record_project_context_event(
+                    &ws_path,
+                    "workflow_acceptance",
+                    "bridge",
+                    "",
+                    &format!("Nghiệm thu thực tế ({})", target_slot.display_name()),
+                    &format!("Kiểm thử nghiệm thu quy trình {}", root_tid),
+                    &acc_summary,
+                    "",
+                    &root_tid,
+                );
             }
             rt.emit();
         });
@@ -5620,7 +5708,7 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
     }
 
     pub fn streamlined_confirm_workflow_acceptance(&self, task_id: &str) -> Result<String, String> {
-        let (updated_tasks, root_tid, acc_rec) = {
+        let (updated_tasks, root_tid, acc_rec, root_ws) = {
             let mut g = self.inner.lock().unwrap();
             let tid = if task_id.trim().is_empty() {
                 g.orchestration.control.active_task_id.clone()
@@ -5703,12 +5791,30 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
             g.orchestration.control.last_feedback =
                 format!("Đã nghiệm thu hoàn tất quy trình {}.", root_tid);
             g.sync_orchestration_snapshot();
-            (updated_tasks, root_tid, acc_rec)
+            let root_ws = updated_tasks
+                .first()
+                .map(|t| t.workspace_path.clone())
+                .unwrap_or_default();
+            (updated_tasks, root_tid, acc_rec, root_ws)
         };
         for t in &updated_tasks {
             let _ = self.store.upsert_orchestrated_task(t);
         }
         let _ = self.store.v31_insert_acceptance_history(&acc_rec);
+        if !root_ws.trim().is_empty() {
+            self.v31_settle_project_context_for_workflow(&root_ws, &root_tid);
+            self.v31_record_project_context_event(
+                &root_ws,
+                "workflow_milestone",
+                "bridge",
+                "",
+                "Nghiệm thu quy trình",
+                "",
+                &format!("Quy trình {} đã được người dùng xác nhận nghiệm thu hoàn tất.", root_tid),
+                "",
+                &root_tid,
+            );
+        }
         self.emit();
         Ok(format!("Đã xác nhận nghiệm thu quy trình {}.", root_tid))
     }
@@ -5902,6 +6008,11 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
                 designated_files.len(),
                 short_sha
             );
+            let pk = crate::runtime::v31_ops::resolve_context_project_key(&g.snapshot, &ws_path);
+            g.snapshot
+                .v31
+                .latest_git_head_by_project
+                .insert(pk, short_sha.clone());
             g.sync_orchestration_snapshot();
         }
         let _ = self.store.v31_insert_commit_journal(
@@ -5912,6 +6023,23 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
             &format!("designated-{}", Uuid::new_v4().simple()),
             "pc",
             Utc::now().timestamp_millis(),
+        );
+        self.v31_record_project_context_event(
+            &ws_path,
+            "workflow_milestone",
+            "bridge",
+            "",
+            "Luna Commit",
+            "",
+            &format!(
+                "Luna đã commit cục bộ {} tệp (commit {}) cho {}: {}",
+                designated_files.len(),
+                short_sha,
+                target_tid,
+                commit_msg
+            ),
+            &short_sha,
+            &target_tid,
         );
         self.emit();
         Ok(commit_sha)
