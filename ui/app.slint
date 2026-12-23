@@ -3032,83 +3032,148 @@ export component MainWindow inherits Window {
         }
     }
 
-    // 5. TOP-RIGHT QUEUED BUSINESS BANNER (`PC-NOTIF-05A/B`: 430px below Header, separate from ActionToast!)
+    // 5. COMPACT TOP-RIGHT QUEUED BUSINESS BANNER (Single-row typed icon + status title!)
     if root.business-banner.visible && !root.notif-drawer-open: Rectangle {
         x: parent.width - self.width - 16px;
         y: 56px;
-        width: 430px;
+        width: 440px;
         height: bb-layout.preferred-height;
-        border-radius: 12px;
+        border-radius: 11px;
         border-width: 1px;
-        border-color: root.business-banner.level == "N4" ? Theme.status-red-border
-                    : root.business-banner.level == "N3" ? Theme.status-amber-border
+        border-color: root.business-banner.tone == "red" ? Theme.status-red-border
+                    : root.business-banner.tone == "amber" ? Theme.status-amber-border
+                    : root.business-banner.tone == "green" ? Theme.status-green-border
                     : Theme.accent-blue-border;
         background: Theme.bg-surface;
-        drop-shadow-blur: 18px;
-        drop-shadow-offset-y: 5px;
-        drop-shadow-color: #10182824;
+        drop-shadow-blur: 16px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: #10182820;
 
         Rectangle {
             x: 0px; y: 6px; width: 4px; height: parent.height - 12px; border-radius: 2px;
-            background: root.business-banner.level == "N4" ? Theme.status-red
-                      : root.business-banner.level == "N3" ? Theme.status-amber-dot
+            background: root.business-banner.tone == "red" ? Theme.status-red
+                      : root.business-banner.tone == "amber" ? Theme.status-amber-dot
+                      : root.business-banner.tone == "green" ? Theme.status-green
                       : Theme.accent-blue;
         }
 
         bb-layout := HorizontalLayout {
-            padding: 12px;
-            padding-left: 14px;
-            spacing: 10px;
+            padding-left: 12px;
+            padding-right: 8px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 9px;
+            alignment: space-between;
+
+            Rectangle {
+                width: 28px;
+                height: 28px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 8px;
+                background: root.business-banner.tone == "red" ? Theme.status-red-bg
+                          : root.business-banner.tone == "amber" ? Theme.status-amber-bg
+                          : root.business-banner.tone == "green" ? Theme.status-green-bg
+                          : Theme.accent-blue-soft;
+                border-width: 1px;
+                border-color: root.business-banner.tone == "red" ? Theme.status-red-border
+                            : root.business-banner.tone == "amber" ? Theme.status-amber-border
+                            : root.business-banner.tone == "green" ? Theme.status-green-border
+                            : Theme.accent-blue-border;
+                VectorIcon {
+                    kind: root.business-banner.icon-kind != "" ? root.business-banner.icon-kind : "alert";
+                    icon-size: 15px;
+                    stroke-color: root.business-banner.tone == "red" ? Theme.status-red
+                                : root.business-banner.tone == "amber" ? Theme.status-amber
+                                : root.business-banner.tone == "green" ? Theme.status-green
+                                : Theme.accent-blue;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
 
             VerticalLayout {
                 horizontal-stretch: 1;
                 min-width: 0px;
-                spacing: 4px;
+                alignment: center;
+                spacing: 2px;
 
-                HorizontalLayout {
-                    spacing: 6px;
-                    PillBadge {
-                        text: root.business-banner.level;
-                        tone: root.business-banner.level == "N4" ? "red"
-                            : root.business-banner.level == "N3" ? "amber"
-                            : "blue";
-                    }
-                    Text {
+                Rectangle {
+                    height: bb-title-txt.preferred-height;
+                    background: transparent;
+                    bb-title-txt := Text {
+                        width: 100%;
                         text: root.business-banner.title;
                         font-size: 12.5px;
                         font-weight: 700;
                         color: Theme.text-primary;
                         overflow: elide;
-                        horizontal-stretch: 1;
-                        min-width: 0px;
                         vertical-alignment: center;
                     }
-                    if root.business-banner.queue-count > 1: PillBadge {
-                        text: "+" + (root.business-banner.queue-count - 1) + (I18n.vi ? " chờ" : " queued");
-                        tone: "gray";
+                    if root.business-banner.cta-label != "": TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.business-banner-cta(); }
                     }
                 }
 
-                Text {
+                if root.business-banner.body != "": Text {
                     text: root.business-banner.body;
-                    font-size: 11.5px;
+                    font-size: 11px;
                     color: Theme.text-secondary;
                     wrap: word-wrap;
                 }
+            }
 
+            if root.business-banner.queue-count > 1: Rectangle {
+                height: 20px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 10px;
+                background: Theme.bg-muted;
                 HorizontalLayout {
-                    spacing: 8px;
-                    alignment: end;
-                    if root.business-banner.cta-label != "": LightActionButton {
-                        text: root.business-banner.cta-label;
-                        primary: root.business-banner.level == "N3" || root.business-banner.level == "N4";
-                        clicked => { root.business-banner-cta(); }
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    Text {
+                        text: "+" + (root.business-banner.queue-count - 1);
+                        font-size: 10px;
+                        font-weight: 700;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
                     }
                 }
             }
 
+            if root.business-banner.cta-label != "": Rectangle {
+                height: 26px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: (root.business-banner.tone == "red" || root.business-banner.tone == "amber" || root.business-banner.tone == "blue")
+                    ? Theme.accent-blue : Theme.border-strong;
+                background: bb-cta-ta.has-hover ? Theme.accent-blue-hover
+                          : (root.business-banner.tone == "red" || root.business-banner.tone == "amber" || root.business-banner.tone == "blue")
+                            ? Theme.accent-blue : Theme.bg-surface;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text {
+                        text: root.business-banner.cta-label;
+                        font-size: 11px;
+                        font-weight: 700;
+                        color: (root.business-banner.tone == "red" || root.business-banner.tone == "amber" || root.business-banner.tone == "blue")
+                            ? #ffffff : Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+                }
+                bb-cta-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.business-banner-cta(); }
+                }
+            }
+
             Rectangle {
-                width: 24px; height: 24px; border-radius: 6px;
+                width: 24px;
+                height: 24px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 6px;
                 background: bb-dis.has-hover ? Theme.bg-hover : transparent;
                 VectorIcon { kind: "x"; icon-size: 12px; stroke-color: Theme.text-muted; x: 6px; y: 6px; }
                 bb-dis := TouchArea {

@@ -1266,14 +1266,13 @@ fn classify_notification_event(
         };
         return ("N1", cat, cta_kind, String::new());
     }
-    let lower_title = ev.title.to_ascii_lowercase();
+    let lower_title = ev.title.to_lowercase();
+    let short_cta = if vi { "Mở →" } else { "Open →" }.to_string();
     if ev.tone == "red" {
-        let lbl = if vi { "Kiểm tra ngay" } else { "Inspect" };
-        return ("N4", "connection_issue", "open_workflow", lbl.to_string());
+        return ("N4", "connection_issue", "open_workflow", short_cta);
     }
     if !ev.target_plan_uid.is_empty() {
-        let lbl = if vi { "Xem kế hoạch ->" } else { "Review Plan ->" };
-        return ("N3", "plan_review", "open_plan", lbl.to_string());
+        return ("N3", "plan_review", "open_plan", short_cta);
     }
     if ev.tone == "amber"
         || lower_title.contains("phạm vi")
@@ -1288,28 +1287,266 @@ fn classify_notification_event(
         } else {
             "open_workflow"
         };
-        let lbl = if vi { "Xử lý ngay ->" } else { "Handle ->" };
-        return ("N3", "permission_request", cta_kind, lbl.to_string());
+        let category = if lower_title.contains("quyền")
+            || lower_title.contains("phạm vi")
+            || lower_title.contains("approval")
+            || lower_title.contains("scope")
+        {
+            "permission_request"
+        } else {
+            "workflow_blocked"
+        };
+        return ("N3", category, cta_kind, short_cta);
     }
-    if lower_title.contains("nghiệm thu") || lower_title.contains("technical review") {
-        let lbl = if vi { "Mở nghiệm thu ->" } else { "Open Acceptance ->" };
-        return ("N3", "user_acceptance", "open_acceptance", lbl.to_string());
+    if lower_title.contains("nghiệm thu")
+        || lower_title.contains("technical review")
+        || lower_title.contains("ready to accept")
+    {
+        return ("N3", "user_acceptance", "open_acceptance", short_cta);
     }
     let cta_kind = if ev.target_page == 0 {
         "open_interaction"
     } else {
         "open_workflow"
     };
-    let lbl = if vi {
-        if ev.target_page == 0 {
-            "Mở hội thoại ->"
+    ("N3", "agent_reply", cta_kind, short_cta)
+}
+
+fn resolve_notification_visuals(
+    level: &str,
+    category: &str,
+    cta_kind: &str,
+    title: &str,
+) -> (&'static str, &'static str) {
+    let low = title.to_lowercase();
+    if low.contains("chưa kết nối") || low.contains("disconnected") || low.contains("mất kết nối") {
+        return ("plug", if level == "N4" { "red" } else { "amber" });
+    }
+    if level == "N4" || low.contains("lỗi dừng") || low.contains("failed") {
+        return ("error-circle", "red");
+    }
+    if low.contains("· block") || low.contains("bị chặn") {
+        return ("block", "amber");
+    }
+    if cta_kind == "open_permission"
+        || cta_kind == "open_scope_expansion"
+        || (category == "permission_request"
+            && (low.contains("quyền")
+                || low.contains("phạm vi")
+                || low.contains("approval")
+                || low.contains("scope")))
+    {
+        return ("lock", "amber");
+    }
+    if category == "plan_review" || cta_kind == "open_plan" || low.contains("kế hoạch") {
+        return ("file", "blue");
+    }
+    if category == "user_acceptance"
+        || cta_kind == "open_acceptance"
+        || low.contains("chờ nghiệm thu")
+        || low.contains("ready to accept")
+    {
+        return ("shield-check", "blue");
+    }
+    if low.contains("hoàn thành") || low.contains("completed") {
+        return ("check-circle", "green");
+    }
+    if category == "workflow_progress"
+        || low.contains("đang chạy tiếp")
+        || low.contains("tự thử lại")
+        || low.contains("advancing")
+    {
+        return ("refresh", "blue");
+    }
+    if category == "agent_reply" && level == "N1" {
+        return ("interaction", "green");
+    }
+    ("alert", "amber")
+}
+
+struct CompactNotifFormatted {
+    event: AppNotificationEvent,
+    detail_md: String,
+    mobile_body: String,
+}
+
+fn compact_notification_for_delivery(
+    snap: &RuntimeSnapshot,
+    raw: &AppNotificationEvent,
+) -> CompactNotifFormatted {
+    let vi = is_vi(snap);
+    let detail_md = raw.body.clone();
+    let low_title = raw.title.to_lowercase();
+
+    let (compact_title, mobile_body) = if !raw.target_task_id.trim().is_empty() {
+        let (wf_prefix, step_tag) = if let Some(task) = snap
+            .orchestration
+            .tasks
+            .iter()
+            .find(|t| t.task_id == raw.target_task_id)
+        {
+            let all_refs: Vec<&orchestration::OrchestratedTask> = snap
+                .orchestration
+                .tasks
+                .iter()
+                .filter(|t| !t.blocker_reason.starts_with("[SUPERSEDED_REPLAN]"))
+                .collect();
+            let grp = mobile_sync::dto::collect_viewed_plan_tasks(&all_refs, task, false);
+            let root = grp.first().copied().unwrap_or(task);
+            let dt = mobile_sync::dto::format_task_created_short_label(&root.created_at);
+            let prefix = if !dt.is_empty() {
+                if vi {
+                    format!("Quy trình {}", dt)
+                } else {
+                    format!("Workflow {}", dt)
+                }
+            } else if vi {
+                format!("Quy trình {}", root.task_id)
+            } else {
+                format!("Workflow {}", root.task_id)
+            };
+            let total = grp.len();
+            let step_idx = grp
+                .iter()
+                .position(|t| t.task_id == task.task_id)
+                .map(|i| i + 1)
+                .unwrap_or(1);
+            let stag = if total > 1 {
+                if vi {
+                    format!(" (Bước {}/{})", step_idx, total)
+                } else {
+                    format!(" (Step {}/{})", step_idx, total)
+                }
+            } else {
+                String::new()
+            };
+            (prefix, stag)
         } else {
-            "Mở quy trình ->"
-        }
+            let prefix = if vi {
+                format!("Quy trình {}", raw.target_task_id)
+            } else {
+                format!("Workflow {}", raw.target_task_id)
+            };
+            (prefix, String::new())
+        };
+
+        let (status, include_step) = if low_title.contains("chưa kết nối")
+            || low_title.contains("disconnected")
+        {
+            (
+                if vi { "Agent chưa kết nối" } else { "Agent disconnected" },
+                true,
+            )
+        } else if raw.tone == "red"
+            || low_title.contains("chưa đạt")
+            || low_title.contains("halted")
+            || low_title.contains("mất kết nối")
+        {
+            (if vi { "Lỗi dừng" } else { "Failed" }, true)
+        } else if low_title.contains("mở rộng phạm vi") || low_title.contains("scope") {
+            (
+                if vi { "Chờ duyệt phạm vi" } else { "Scope approval" },
+                true,
+            )
+        } else if low_title.contains("duyệt quyền") || low_title.contains("approval") {
+            (
+                if vi { "Chờ duyệt quyền" } else { "Approval needed" },
+                true,
+            )
+        } else if low_title.contains("tái đánh giá") || low_title.contains("reassessment") {
+            (
+                if vi { "Chờ tái đánh giá" } else { "Reassessment" },
+                true,
+            )
+        } else if low_title.contains("hạn mức")
+            || low_title.contains("quota")
+            || low_title.contains("ngân sách")
+            || low_title.contains("budget")
+        {
+            (if vi { "Chạm hạn mức" } else { "Quota paused" }, true)
+        } else if low_title.contains("đối chiếu") || low_title.contains("reconciliation") {
+            (
+                if vi { "Chờ đối chiếu tệp" } else { "Reconcile files" },
+                true,
+            )
+        } else if low_title.contains("chờ bạn nghiệm thu")
+            || (low_title.contains("technical review") && raw.allow_sound_and_lockscreen)
+        {
+            (
+                if vi { "Chờ nghiệm thu" } else { "Ready to accept" },
+                false,
+            )
+        } else if raw.tone == "green"
+            || low_title.contains("đã hoàn thành")
+            || low_title.contains("completed")
+        {
+            (if vi { "Hoàn thành" } else { "Completed" }, false)
+        } else if !raw.allow_sound_and_lockscreen
+            && (low_title.contains("thử lại") || low_title.contains("retrying"))
+        {
+            (if vi { "Tự thử lại" } else { "Auto-retrying" }, true)
+        } else if !raw.allow_sound_and_lockscreen {
+            (if vi { "Đang chạy tiếp" } else { "Advancing" }, true)
+        } else {
+            ("BLOCK", true)
+        };
+
+        let title = if include_step {
+            format!("{} · {}{}", wf_prefix, status, step_tag)
+        } else {
+            format!("{} · {}", wf_prefix, status)
+        };
+        let mb = if vi {
+            "Chạm để mở xem chi tiết".to_string()
+        } else {
+            "Tap to open details".to_string()
+        };
+        (title, mb)
     } else {
-        "Open ->"
+        let slot_name = if raw.target_slot >= 0 {
+            SlotId::from_index(raw.target_slot).display_name()
+        } else {
+            "Bridge"
+        };
+        let title = if !raw.target_plan_uid.is_empty() {
+            if vi {
+                "Codex · Có kế hoạch mới".to_string()
+            } else {
+                "Codex · New plan ready".to_string()
+            }
+        } else if raw.tone == "amber" {
+            if vi {
+                format!("{} · Gián đoạn phản hồi", slot_name)
+            } else {
+                format!("{} · Turn interrupted", slot_name)
+            }
+        } else if matches!(raw.target_slot, 1 | 5) {
+            if vi {
+                format!("{} · Khảo sát xong", slot_name)
+            } else {
+                format!("{} · Survey finished", slot_name)
+            }
+        } else if vi {
+            format!("{} · Đã trả lời", slot_name)
+        } else {
+            format!("{} · Replied", slot_name)
+        };
+        let mb = if vi {
+            "Chạm để mở hội thoại".to_string()
+        } else {
+            "Tap to open chat".to_string()
+        };
+        (title, mb)
     };
-    ("N3", "agent_reply", cta_kind, lbl.to_string())
+
+    let mut ev = raw.clone();
+    ev.title = compact_title;
+    ev.body = String::new();
+    CompactNotifFormatted {
+        event: ev,
+        detail_md,
+        mobile_body,
+    }
 }
 
 fn notification_category_enabled(settings: &AppSettingsRecord, category: &str, level: &str) -> bool {
@@ -1398,6 +1635,8 @@ fn map_notification_to_ui(rec: &NotificationRecord, vi: bool) -> PcNotificationM
         }
         _ => "",
     };
+    let (icon_kind, tone) =
+        resolve_notification_visuals(&rec.level, &rec.category, &rec.cta_kind, &rec.title);
     PcNotificationModel {
         id: SharedString::from(rec.id.as_str()),
         level: SharedString::from(rec.level.as_str()),
@@ -1417,6 +1656,8 @@ fn map_notification_to_ui(rec: &NotificationRecord, vi: bool) -> PcNotificationM
         resolution_state: SharedString::from(rec.resolution_state.as_str()),
         resolution_label: SharedString::from(resolution_label),
         unavailable_reason: SharedString::from(rec.unavailable_reason.as_str()),
+        icon_kind: SharedString::from(icon_kind),
+        tone: SharedString::from(tone),
     }
 }
 
@@ -1440,6 +1681,8 @@ fn empty_pc_notification_model() -> PcNotificationModel {
         resolution_state: SharedString::from("none"),
         resolution_label: SharedString::new(),
         unavailable_reason: SharedString::new(),
+        icon_kind: SharedString::from("info"),
+        tone: SharedString::from("blue"),
     }
 }
 
@@ -1782,6 +2025,12 @@ fn sync_notification_center_ui(ui: &MainWindow, settings: &AppSettingsRecord, db
         .ok()
         .map(|q| {
             if let Some(front) = q.front() {
+                let (icon_kind, tone) = resolve_notification_visuals(
+                    &front.level,
+                    &front.category,
+                    &front.cta_kind,
+                    &front.title,
+                );
                 BusinessBannerModel {
                     visible: true,
                     notification_id: SharedString::from(front.id.as_str()),
@@ -1791,6 +2040,8 @@ fn sync_notification_center_ui(ui: &MainWindow, settings: &AppSettingsRecord, db
                     cta_label: SharedString::from(front.cta_label.as_str()),
                     cta_kind: SharedString::from(front.cta_kind.as_str()),
                     queue_count: q.len() as i32,
+                    icon_kind: SharedString::from(icon_kind),
+                    tone: SharedString::from(tone),
                 }
             } else {
                 BusinessBannerModel {
@@ -1802,6 +2053,8 @@ fn sync_notification_center_ui(ui: &MainWindow, settings: &AppSettingsRecord, db
                     cta_label: SharedString::new(),
                     cta_kind: SharedString::new(),
                     queue_count: 0,
+                    icon_kind: SharedString::new(),
+                    tone: SharedString::new(),
                 }
             }
         })
@@ -1814,6 +2067,8 @@ fn sync_notification_center_ui(ui: &MainWindow, settings: &AppSettingsRecord, db
             cta_label: SharedString::new(),
             cta_kind: SharedString::new(),
             queue_count: 0,
+            icon_kind: SharedString::new(),
+            tone: SharedString::new(),
         });
     if ui.get_business_banner() != banner {
         ui.set_business_banner(banner);
@@ -1873,26 +2128,29 @@ fn show_action_toast(ui: &MainWindow, tone: &str, title: &str, body: &str) {
 
 fn record_and_enqueue_notifications(
     db_path: &str,
-    settings: &AppSettingsRecord,
+    snap: &RuntimeSnapshot,
     events: &[AppNotificationEvent],
     ui: &MainWindow,
 ) {
     if events.is_empty() {
         return;
     }
+    let settings = &snap.app_settings;
     let vi = !settings.language.trim().eq_ignore_ascii_case("en");
     let local_now = Local::now();
     let mgr_opt = notif_center_manager(db_path);
-    for ev in events {
-        let rec = event_to_notification_record(ev, vi);
+    for raw_ev in events {
+        let compact = compact_notification_for_delivery(snap, raw_ev);
+        let mut rec = event_to_notification_record(&compact.event, vi);
+        rec.detail_md = compact.detail_md;
         if !notification_category_enabled(settings, &rec.category, &rec.level) {
             continue;
         }
         if let Some(mgr) = mgr_opt {
             mgr.upsert(rec.clone());
         }
-        if settings.notifications_enabled && should_play_notification_chime(settings, ev) {
-            play_notification_chime(&ev.tone);
+        if settings.notifications_enabled && should_play_notification_chime(settings, &compact.event) {
+            play_notification_chime(&compact.event.tone);
         }
         if settings.notifications_enabled
             && settings.desktop_banner_enabled
@@ -2405,16 +2663,19 @@ impl CoalescedUiSyncQueue {
         if let Some(mc) = MOBILE_SYNC_CTRL.get() {
             let mobile_notifs: Vec<mobile_sync::dto::MobileNotificationDto> = evs
                 .iter()
-                .map(|e| mobile_sync::dto::MobileNotificationDto {
-                    tone: e.tone.clone(),
-                    title: e.title.clone(),
-                    body: e.body.clone(),
-                    target_page: e.target_page,
-                    target_slot: e.target_slot,
-                    target_task_id: e.target_task_id.clone(),
-                    target_turn_id: e.target_turn_id.clone(),
-                    target_plan_uid: e.target_plan_uid.clone(),
-                    allow_sound_and_lockscreen: e.allow_sound_and_lockscreen,
+                .map(|e| {
+                    let c = compact_notification_for_delivery(&authoritative_snap, e);
+                    mobile_sync::dto::MobileNotificationDto {
+                        tone: c.event.tone,
+                        title: c.event.title,
+                        body: c.mobile_body,
+                        target_page: c.event.target_page,
+                        target_slot: c.event.target_slot,
+                        target_task_id: c.event.target_task_id,
+                        target_turn_id: c.event.target_turn_id,
+                        target_plan_uid: c.event.target_plan_uid,
+                        allow_sound_and_lockscreen: c.event.allow_sound_and_lockscreen,
+                    }
                 })
                 .collect();
             mc.on_runtime_snapshot_arc(Arc::clone(&authoritative_snap), &mobile_notifs);
@@ -10315,7 +10576,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         sync_runtime_projection(&ui, &fresh_snap, &pk, &md, &dbp);
                         record_and_enqueue_notifications(
                             &dbp,
-                            &fresh_snap.app_settings,
+                            &fresh_snap,
                             &events,
                             &ui,
                         );
@@ -10355,7 +10616,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Some(ui) = weak.upgrade() {
                     let snap = rt_c.snapshot_arc();
                     sync_runtime_projection(&ui, &snap, &pk_c, &md_c, &dbp_c);
-                    record_and_enqueue_notifications(&dbp_c, &snap.app_settings, &evs, &ui);
+                    record_and_enqueue_notifications(&dbp_c, &snap, &evs, &ui);
                 }
             });
         }));
@@ -10386,7 +10647,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     if let Some(ui) = weak.upgrade() {
                         let fresh_snap = rt_ui.snapshot_arc();
                         sync_runtime_projection(&ui, &fresh_snap, &pk_c, &md_c, &dbp_c);
-                        record_and_enqueue_notifications(&dbp_c, &fresh_snap.app_settings, &evs, &ui);
+                        record_and_enqueue_notifications(&dbp_c, &fresh_snap, &evs, &ui);
                     }
                 });
             })
@@ -25849,5 +26110,89 @@ VERDICT: PASS",
         sync_vec_model_in_place(&slot, |_| bind_count += 1, vec![1, 99, 3, 4]);
         assert_eq!(bind_count, 1, "Append update must patch in-place!");
         assert_eq!(rc_first.row_count(), 4);
+    }
+
+    #[test]
+    fn compact_notifications_use_short_status_titles_and_distinct_per_type_icons() {
+        let (store, db_path) = temp_store("compact_notif_icons");
+        let rt = RuntimeManager::new(store, Arc::new(|_| {})).expect("rt init");
+        let tmp_ws = std::env::temp_dir().join(format!("bridge_compact_notif_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(tmp_ws.join("src")).unwrap();
+        std::fs::write(tmp_ws.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        let (task, _ops) = rt
+            .create_orchestrated_task(
+                "[1/1] Xác minh hoặc hoàn tất bản EXE release CapSub cực dài không được nhét vào tiêu đề".into(),
+                "Test compact notifications".into(),
+                "CapSub".into(),
+                tmp_ws.to_string_lossy().to_string(),
+                vec!["src/a.ts".into()],
+                vec![],
+                SlotId::Neon,
+                SlotId::Carbon,
+                false,
+            )
+            .unwrap();
+        let mut snap = rt.snapshot();
+        snap.app_settings.language = "vi".into();
+        let expected_dt = mobile_sync::dto::format_task_created_short_label(&snap.orchestration.tasks[0].created_at);
+
+        let check_case = |raw_title: &str, tone: &str, plan_uid: &str, task_id: &str, slot: i32, push: bool, want_suffix: &str, want_icon: &str, want_tone: &str, want_ntfy_tag: &str| {
+            let raw = AppNotificationEvent {
+                tone: tone.into(),
+                title: raw_title.into(),
+                body: "Chi tiết kỹ thuật gốc rất dài để xem trong trang chi tiết.".into(),
+                target_page: if task_id.is_empty() { 0 } else { 1 },
+                target_slot: slot,
+                target_task_id: task_id.into(),
+                target_turn_id: String::new(),
+                target_plan_uid: plan_uid.into(),
+                allow_sound_and_lockscreen: push,
+            };
+            let c = compact_notification_for_delivery(&snap, &raw);
+            assert!(
+                c.event.title.ends_with(want_suffix),
+                "expected '{}' to end with '{}'",
+                c.event.title,
+                want_suffix
+            );
+            assert!(c.event.body.is_empty(), "PC banner/list body must stay empty for 1-row layout");
+            assert_eq!(c.detail_md, raw.body, "Full detail_md must be preserved for drawer detail");
+            if !task_id.is_empty() && !expected_dt.is_empty() {
+                assert!(c.event.title.contains(&expected_dt));
+            }
+            let (lvl, cat, cta, cta_lbl) = classify_notification_event(&c.event, true);
+            if push {
+                assert_eq!(cta_lbl, "Mở →");
+            }
+            let (icon, vis_tone) = resolve_notification_visuals(lvl, cat, cta, &c.event.title);
+            assert_eq!(icon, want_icon, "wrong icon for '{}'", c.event.title);
+            assert_eq!(vis_tone, want_tone, "wrong tone for '{}'", c.event.title);
+            let ntfy = mobile_sync::ntfy::build_ntfy_push_payload(
+                "bridge-test",
+                &c.event.tone,
+                &c.event.title,
+                &c.mobile_body,
+                c.event.target_page,
+                c.event.target_slot,
+                &c.event.target_task_id,
+                &c.event.target_plan_uid,
+                1,
+                true,
+            );
+            assert_eq!(ntfy.tags[0], want_ntfy_tag, "wrong ntfy tag for '{}'", c.event.title);
+        };
+
+        check_case("Quy trình 23/12 11:47 · [1/1] Xác minh... đang chờ bạn xử lý", "amber", "", &task.task_id, -1, true, "· BLOCK", "block", "amber", "no_entry_sign");
+        check_case("Quy trình X chờ bạn duyệt quyền", "amber", "", &task.task_id, -1, true, "· Chờ duyệt quyền", "lock", "amber", "lock");
+        check_case("Quy trình X chờ bạn tái đánh giá", "amber", "", &task.task_id, -1, true, "· Chờ tái đánh giá", "alert", "amber", "warning");
+        check_case("Quy trình X dừng — Carbon chưa kết nối", "amber", "", &task.task_id, -1, true, "· Agent chưa kết nối", "plug", "amber", "electric_plug");
+        check_case("Quy trình X dừng do bước chạy chưa đạt", "amber", "", &task.task_id, -1, true, "· Lỗi dừng", "error-circle", "red", "rotating_light");
+        check_case("X đã đạt duyệt kỹ thuật — chờ bạn nghiệm thu", "blue", "", &task.task_id, -1, true, "· Chờ nghiệm thu", "shield-check", "blue", "clipboard");
+        check_case("Quy trình X đã hoàn thành", "green", "", &task.task_id, -1, false, "· Hoàn thành", "check-circle", "green", "white_check_mark");
+        check_case("Có kế hoạch mới cần bạn xem", "blue", "plan-1", "", 0, true, "Codex · Có kế hoạch mới", "file", "blue", "memo");
+        check_case("Hydrogen đã trả lời xong", "green", "", "", 1, false, "Hydrogen · Khảo sát xong", "interaction", "green", "speech_balloon");
+
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+        let _ = std::fs::remove_file(db_path);
     }
 }

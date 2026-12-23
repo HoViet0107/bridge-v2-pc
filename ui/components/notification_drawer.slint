@@ -214,7 +214,7 @@ export component NotificationDrawer inherits Rectangle {
                     Text {
                         text: (I18n.vi ? "Giờ im lặng đang bật (" : "Quiet Hours active (")
                             + root.quiet-hours-range
-                            + (I18n.vi ? ") · Chỉ báo N4" : ") · N4 only");
+                            + (I18n.vi ? ") · Chỉ báo lỗi khẩn" : ") · Critical only");
                         font-size: 11px;
                         font-weight: 600;
                         color: Theme.status-amber;
@@ -313,12 +313,29 @@ export component NotificationDrawer inherits Rectangle {
                         spacing: 8px;
                         alignment: space-between;
 
-                        PillBadge {
-                            text: root.selected-detail.level;
-                            tone: root.selected-detail.level == "N4" ? "red"
-                                : root.selected-detail.level == "N3" ? "amber"
-                                : root.selected-detail.level == "N2" ? "blue"
-                                : "gray";
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: root.selected-detail.tone == "red" ? Theme.status-red-border
+                                        : root.selected-detail.tone == "amber" ? Theme.status-amber-border
+                                        : root.selected-detail.tone == "green" ? Theme.status-green-border
+                                        : Theme.accent-blue-border;
+                            background: root.selected-detail.tone == "red" ? Theme.status-red-bg
+                                      : root.selected-detail.tone == "amber" ? Theme.status-amber-bg
+                                      : root.selected-detail.tone == "green" ? Theme.status-green-bg
+                                      : Theme.accent-blue-soft;
+                            VectorIcon {
+                                kind: root.selected-detail.icon-kind != "" ? root.selected-detail.icon-kind : "info";
+                                icon-size: 15px;
+                                stroke-color: root.selected-detail.tone == "red" ? Theme.status-red
+                                            : root.selected-detail.tone == "amber" ? Theme.status-amber
+                                            : root.selected-detail.tone == "green" ? Theme.status-green
+                                            : Theme.accent-blue;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                            }
                         }
 
                         Text {
@@ -337,7 +354,7 @@ export component NotificationDrawer inherits Rectangle {
                         wrap: word-wrap;
                     }
 
-                    Text {
+                    if root.selected-detail.body != "": Text {
                         text: root.selected-detail.body;
                         font-size: 12.5px;
                         color: Theme.text-secondary;
@@ -443,8 +460,9 @@ export component NotificationDrawer inherits Rectangle {
                     for item in root.notifications: Rectangle {
                         border-radius: 10px;
                         border-width: 1px;
-                        border-color: item.level == "N4" ? Theme.status-red-border
+                        border-color: item.tone == "red" ? Theme.status-red-border
                                     : item.resolution-state == "pending" ? Theme.status-amber-border
+                                    : item.tone == "green" && !item.is-read ? Theme.status-green-border
                                     : !item.is-read ? Theme.accent-blue-border
                                     : Theme.border-subtle;
                         background: card-ta.has-hover ? Theme.bg-hover
@@ -463,9 +481,10 @@ export component NotificationDrawer inherits Rectangle {
                             Rectangle {
                                 width: 4px;
                                 border-radius: 2px;
-                                background: item.level == "N4" ? Theme.status-red
-                                          : item.level == "N3" ? Theme.status-amber-dot
-                                          : item.level == "N2" ? Theme.accent-blue
+                                background: item.tone == "red" ? Theme.status-red
+                                          : item.tone == "amber" ? Theme.status-amber-dot
+                                          : item.tone == "green" ? Theme.status-green
+                                          : item.tone == "blue" ? Theme.accent-blue
                                           : Theme.border-strong;
                             }
 
@@ -492,14 +511,30 @@ export component NotificationDrawer inherits Rectangle {
                                             background: Theme.accent-blue;
                                         }
 
-                                        Text {
-                                            text: item.level;
-                                            font-size: 10px;
-                                            font-weight: 700;
-                                            color: item.level == "N4" ? Theme.status-red
-                                                 : item.level == "N3" ? Theme.status-amber
-                                                 : Theme.accent-blue;
-                                            vertical-alignment: center;
+                                        Rectangle {
+                                            width: 22px;
+                                            height: 22px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 6px;
+                                            border-width: 1px;
+                                            border-color: item.tone == "red" ? Theme.status-red-border
+                                                        : item.tone == "amber" ? Theme.status-amber-border
+                                                        : item.tone == "green" ? Theme.status-green-border
+                                                        : Theme.accent-blue-border;
+                                            background: item.tone == "red" ? Theme.status-red-bg
+                                                      : item.tone == "amber" ? Theme.status-amber-bg
+                                                      : item.tone == "green" ? Theme.status-green-bg
+                                                      : Theme.accent-blue-soft;
+                                            VectorIcon {
+                                                kind: item.icon-kind != "" ? item.icon-kind : "info";
+                                                icon-size: 12.5px;
+                                                stroke-color: item.tone == "red" ? Theme.status-red
+                                                            : item.tone == "amber" ? Theme.status-amber
+                                                            : item.tone == "green" ? Theme.status-green
+                                                            : Theme.accent-blue;
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                            }
                                         }
 
                                         Text {
@@ -522,7 +557,7 @@ export component NotificationDrawer inherits Rectangle {
                                     }
                                 }
 
-                                Text {
+                                if item.body != "": Text {
                                     text: item.body;
                                     font-size: 11.5px;
                                     color: Theme.text-secondary;

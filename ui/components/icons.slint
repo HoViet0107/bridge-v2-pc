@@ -83,6 +83,10 @@ export component VectorIcon inherits Rectangle {
                 : root.kind == "qr" ? "M 3 3 L 9 3 L 9 9 L 3 9 Z M 15 3 L 21 3 L 21 9 L 15 9 Z M 3 15 L 9 15 L 9 21 L 3 21 Z M 15 15 L 17 15 M 19 15 L 21 15 M 15 19 L 19 19 M 21 19 L 21 21"
                 : root.kind == "sparkles" ? "M 12 3 L 13.8 8.2 L 19 10 L 13.8 11.8 L 12 17 L 10.2 11.8 L 5 10 L 10.2 8.2 Z M 19 3 L 19.7 5.3 L 22 6 L 19.7 6.7 L 19 9 L 18.3 6.7 L 16 6 L 18.3 5.3 Z"
                 : root.kind == "zap" ? "M 13 2 L 3 14 L 12 14 L 11 22 L 21 10 L 12 10 Z"
+                : root.kind == "block" ? "M 12 2 A 10 10 0 1 0 12 22 A 10 10 0 1 0 12 2 M 4.93 4.93 L 19.07 19.07"
+                : root.kind == "error-circle" ? "M 12 2 A 10 10 0 1 0 12 22 A 10 10 0 1 0 12 2 M 15 9 L 9 15 M 9 9 L 15 15"
+                : root.kind == "shield-check" ? "M 12 22 C 12 22 20 18 20 12 L 20 5 L 12 2 L 4 5 L 4 12 C 4 18 12 22 12 22 Z M 9 12 L 11 14 L 15 10"
+                : root.kind == "check-circle" ? "M 12 2 A 10 10 0 1 0 12 22 A 10 10 0 1 0 12 2 M 8 12.5 L 10.8 15.3 L 16.2 9.5"
                 : "M 12 2 A 10 10 0 1 0 12 22 A 10 10 0 1 0 12 2 M 12 16 L 12 12 M 12 8 L 12 8.1";
     }
 }

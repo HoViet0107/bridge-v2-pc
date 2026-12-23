@@ -62,16 +62,46 @@ pub fn build_ntfy_push_payload(
     } else {
         3
     };
-    let tag = match tone {
-        "red" => "rotating_light",
-        "amber" => "warning",
-        "blue" => "clipboard",
-        _ => "white_check_mark",
+    let low_title = title.to_lowercase();
+    let tag = if tone == "red" || low_title.contains("lỗi dừng") || low_title.contains("failed") {
+        "rotating_light"
+    } else if low_title.contains("· block") || low_title.contains("bị chặn") {
+        "no_entry_sign"
+    } else if low_title.contains("duyệt quyền")
+        || low_title.contains("duyệt phạm vi")
+        || low_title.contains("approval")
+        || low_title.contains("scope")
+    {
+        "lock"
+    } else if low_title.contains("chưa kết nối") || low_title.contains("disconnected") {
+        "electric_plug"
+    } else if low_title.contains("kế hoạch") || low_title.contains("plan") {
+        "memo"
+    } else if low_title.contains("nghiệm thu") || low_title.contains("accept") {
+        "clipboard"
+    } else if low_title.contains("đã trả lời")
+        || low_title.contains("khảo sát xong")
+        || low_title.contains("replied")
+    {
+        "speech_balloon"
+    } else if tone == "amber" {
+        "warning"
+    } else {
+        "white_check_mark"
+    };
+    let clean_msg = if body.trim().is_empty() {
+        if vi {
+            "Chạm để mở trong Bridge V2".to_string()
+        } else {
+            "Tap to open in Bridge V2".to_string()
+        }
+    } else {
+        body.to_string()
     };
     NtfyPushPayload {
         topic: topic.trim().to_string(),
         title: title.to_string(),
-        message: body.to_string(),
+        message: clean_msg,
         priority,
         tags: vec![tag.to_string()],
         click: deep_link.clone(),
