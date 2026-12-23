@@ -33,7 +33,7 @@ use chrono::{Local, Timelike, Utc};
 use dto::{
     project_mobile_sync_state, MobileNotificationDto, MobileSyncEventDto, MobileSyncStateDto,
 };
-use ntfy::{build_ntfy_push_payload, send_ntfy_push};
+use ntfy::{build_ntfy_push_payload_with_target, send_ntfy_push};
 use qr_svg::generate_qr_svg;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -425,6 +425,83 @@ pub fn is_cloudflare_proxied_request(headers: &HashMap<String, String>) -> bool 
         || headers
             .get("host")
             .is_some_and(|h| h.to_ascii_lowercase().contains(".trycloudflare.com"))
+}
+
+/// Validates browser `Origin` header against the strict Bridge V2 Web PWA allowlist.
+/// - Absent/empty `Origin` (native iOS Swift app, curl, Rust tests) returns `Ok(None)`.
+/// - Allowed origins (`https://hoviet0107.github.io`, localhost, loopback, Tailscale CGNAT,
+///   same-host `.trycloudflare.com`) return `Ok(Some(origin))`.
+/// - Disallowed third-party origins return `Err(origin)` to block CSWSH/CSRF.
+pub fn resolve_allowed_browser_origin(
+    headers: &HashMap<String, String>,
+) -> Result<Option<String>, String> {
+    let Some(raw) = headers.get("origin") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "https://hoviet0107.github.io" {
+        return Ok(Some(trimmed.to_string()));
+    }
+    let (scheme, rest) = if let Some(r) = lower.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return Err(trimmed.to_string());
+    };
+    if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
+        return Err(trimmed.to_string());
+    }
+    let host_only = match rest.split_once(':') {
+        Some((h, port_str)) => {
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(trimmed.to_string());
+            }
+            if port_str.parse::<u16>().is_err() {
+                return Err(trimmed.to_string());
+            }
+            h
+        }
+        None => rest,
+    };
+    if host_only == "localhost" {
+        return Ok(Some(trimmed.to_string()));
+    }
+    if scheme == "http" {
+        if let Ok(ip) = host_only.parse::<IpAddr>() {
+            if is_allowed_mobile_peer_ip(ip) {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+    }
+    if scheme == "https" && host_only.ends_with(".trycloudflare.com") {
+        if tunnel::is_safe_tunnel_hostname(host_only) {
+            if let Some(req_host) = headers.get("host") {
+                let req_host_only = req_host
+                    .trim()
+                    .to_ascii_lowercase()
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                if req_host_only == host_only {
+                    return Ok(Some(trimmed.to_string()));
+                }
+            }
+        }
+    }
+    Err(trimmed.to_string())
+}
+
+fn has_web_pwa_paired_device(devices: &[PairedMobileDevice]) -> bool {
+    devices.iter().any(|d| {
+        let low = d.device_name.to_ascii_lowercase();
+        low.contains("web") || low.contains("pwa")
+    })
 }
 
 fn url_encode_component(raw: &str) -> String {
@@ -1316,7 +1393,7 @@ impl MobileSyncController {
         let next_fp = compute_milestone_fingerprint(&snap);
         let cur_epochs = current_probe_epochs();
 
-        let (need_reconcile, new_seq) = {
+        let (need_reconcile, new_seq, prefer_web_pwa) = {
             let mut h = self.hub.lock().unwrap();
             let port_changed =
                 h.listening && !h.ephemeral_port_bound && h.bound_port != want_port;
@@ -1399,7 +1476,7 @@ impl MobileSyncController {
             if is_milestone {
                 h.milestone_seq = h.seq_id;
             }
-            (state_changed, h.seq_id)
+            (state_changed, h.seq_id, has_web_pwa_paired_device(&h.paired_devices))
         };
         self.condvar.notify_all();
 
@@ -1447,7 +1524,7 @@ impl MobileSyncController {
                 ) {
                     continue;
                 }
-                let payload = build_ntfy_push_payload(
+                let payload = build_ntfy_push_payload_with_target(
                     &ntfy_topic,
                     &n.tone,
                     &n.title,
@@ -1458,6 +1535,7 @@ impl MobileSyncController {
                     &n.target_plan_uid,
                     new_seq,
                     vi,
+                    prefer_web_pwa,
                 );
                 let srv = ntfy_server.clone();
                 handle.spawn(async move {
@@ -1469,7 +1547,7 @@ impl MobileSyncController {
 
     /// Triggers an immediate `< 0.5s` test push notification to the configured `ntfy` server & topic.
     pub fn send_test_mobile_push(&self) -> Result<(), String> {
-        let (srv, topic, seq, vi) = {
+        let (srv, topic, seq, vi, prefer_web_pwa) = {
             let h = self.hub.lock().unwrap();
             let cfg = &h.latest_snap.app_settings;
             (
@@ -1477,6 +1555,7 @@ impl MobileSyncController {
                 cfg.mobile_ntfy_topic.clone(),
                 h.seq_id,
                 !cfg.language.trim().eq_ignore_ascii_case("en"),
+                has_web_pwa_paired_device(&h.paired_devices),
             )
         };
         if topic.trim().is_empty() {
@@ -1502,7 +1581,7 @@ impl MobileSyncController {
                 self.pc_name
             )
         };
-        let payload = build_ntfy_push_payload(&topic, "green", title, &body, 0, -1, "", "", seq, vi);
+        let payload = build_ntfy_push_payload_with_target(&topic, "green", title, &body, 0, -1, "", "", seq, vi, prefer_web_pwa);
         let handle = self.runtime.tokio_handle();
         handle.spawn(async move {
             let _ = send_ntfy_push(srv, payload).await;
@@ -1731,6 +1810,7 @@ impl MobileSyncController {
                         "error": "forbidden_ip",
                         "message": "Bridge V2 Mobile Sync accepts Tailscale (100.64.0.0/10) and Loopback connections only."
                     }),
+                    None,
                 );
                 let _ = stream.shutdown(Shutdown::Both);
                 continue;
@@ -1830,13 +1910,34 @@ impl MobileSyncController {
             }
         };
 
+        // Strict browser Origin allowlist check BEFORE preflight, Tunnel Key, or WebSocket upgrade
+        let cors_origin = match resolve_allowed_browser_origin(&req.headers) {
+            Ok(opt) => opt,
+            Err(bad_origin) => {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &json!({
+                        "ok": false,
+                        "error": "forbidden_origin",
+                        "message": format!("Origin không được phép truy cập Bridge V2: {}", bad_origin)
+                    }),
+                    None,
+                );
+                return;
+            }
+        };
+        let cors_ref = cors_origin.as_deref();
+
         if req.method.eq_ignore_ascii_case("OPTIONS") {
-            let _ = write_http_json(&mut stream, 200, "OK", &json!({"ok": true}));
+            let _ = write_http_json(&mut stream, 200, "OK", &json!({"ok": true}), cors_ref);
             return;
         }
 
         // Security Gate: Any request arriving via Cloudflare Tunnel MUST carry the exact X-Bridge-Tunnel-Key
         // BEFORE reaching /api/v1/health, /api/v1/pair, /api/v1/ws, or any authenticated route.
+        // Browser WebSocket/media/SSE APIs cannot attach custom headers, so `?tk=` is accepted ONLY on those 3 routes.
         let is_cf_req = is_cloudflare_proxied_request(&req.headers);
         if is_cf_req {
             let (mode_ok, expected_key) = {
@@ -1846,10 +1947,22 @@ impl MobileSyncController {
                     h.latest_snap.app_settings.mobile_tunnel_key.clone(),
                 )
             };
+            let allow_query_tk = matches!(
+                req.path.as_str(),
+                "/api/v1/ws" | "/api/v1/step-file" | "/api/v1/events"
+            );
             let provided_key = req
                 .headers
                 .get("x-bridge-tunnel-key")
                 .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    if allow_query_tk {
+                        req.query.get("tk").map(|s| s.trim())
+                    } else {
+                        None
+                    }
+                })
                 .unwrap_or("");
             if !mode_ok
                 || expected_key.len() < 16
@@ -1864,6 +1977,7 @@ impl MobileSyncController {
                         "error": "invalid_tunnel_key",
                         "message": "Yêu cầu qua Cloudflare Tunnel thiếu hoặc sai X-Bridge-Tunnel-Key. Vui lòng quét lại mã QR trên PC."
                     }),
+                    cors_ref,
                 );
                 return;
             }
@@ -1888,13 +2002,14 @@ impl MobileSyncController {
                     "seq_id": seq_id,
                     "paired_count": paired_count,
                 }),
+                cors_ref,
             );
             return;
         }
 
         // 2. One-Time PIN / QR Pairing Endpoint
         if req.method.eq_ignore_ascii_case("POST") && req.path == "/api/v1/pair" {
-            self.handle_http_pair(&mut stream, &req.body, is_cf_req);
+            self.handle_http_pair(&mut stream, &req.body, is_cf_req, cors_ref);
             return;
         }
 
@@ -1921,6 +2036,7 @@ impl MobileSyncController {
                     "error": "unauthorized",
                     "message": "Phiên ghép đôi iPhone không hợp lệ hoặc đã bị thu hồi. Vui lòng quét lại mã QR trên PC."
                 }),
+                cors_ref,
             );
             return;
         };
@@ -1953,6 +2069,7 @@ impl MobileSyncController {
                     "events": events,
                     "state": state_opt.as_deref(),
                 }),
+                cors_ref,
             );
             return;
         }
@@ -1981,6 +2098,7 @@ impl MobileSyncController {
                     404,
                     "Not Found",
                     &json!({"ok": false, "message": "Không tìm thấy bước yêu cầu."}),
+                    cors_ref,
                 );
                 return;
             };
@@ -2037,7 +2155,7 @@ impl MobileSyncController {
                                 if meta.len() <= MAX_SERVE_BYTES {
                                     if let Ok(bytes) = std::fs::read(&cf) {
                                         let fname = cf.file_name().and_then(|n| n.to_str()).unwrap_or("evidence.bin");
-                                        let _ = write_http_binary(&mut stream, mime, fname, &bytes);
+                                        let _ = write_http_binary(&mut stream, mime, fname, &bytes, cors_ref);
                                         return;
                                     }
                                 }
@@ -2086,6 +2204,7 @@ impl MobileSyncController {
                     404,
                     "Not Found",
                     &json!({"ok": false, "message": "Không tìm thấy tệp đính kèm của bước."}),
+                    cors_ref,
                 );
                 return;
             };
@@ -2095,6 +2214,7 @@ impl MobileSyncController {
                     413,
                     "Payload Too Large",
                     &json!({"ok": false, "message": "Tệp vượt quá giới hạn truyền trực tiếp 64 MB."}),
+                    cors_ref,
                 );
                 return;
             }
@@ -2105,6 +2225,7 @@ impl MobileSyncController {
                         &att.mime_type,
                         &att.file_name,
                         &bytes,
+                        cors_ref,
                     );
                 }
                 Err(err) => {
@@ -2113,6 +2234,7 @@ impl MobileSyncController {
                         500,
                         "Internal Server Error",
                         &json!({"ok": false, "message": format!("Không đọc được tệp: {}", err)}),
+                        cors_ref,
                     );
                 }
             }
@@ -2131,6 +2253,7 @@ impl MobileSyncController {
                     400,
                     "Bad Request",
                     &json!({"ok": false, "error": "missing_ws_key"}),
+                    cors_ref,
                 );
                 return;
             };
@@ -2140,6 +2263,7 @@ impl MobileSyncController {
                     400,
                     "Bad Request",
                     &json!({"ok": false, "error": "invalid_ws_upgrade"}),
+                    cors_ref,
                 );
                 return;
             }
@@ -2168,7 +2292,7 @@ impl MobileSyncController {
                     list.push(cloned);
                 }
             }
-            self.serve_sse(stream, shutdown, device_id, since_seq, client_boot_id);
+            self.serve_sse(stream, shutdown, device_id, since_seq, client_boot_id, cors_ref);
             return;
         }
 
@@ -2182,6 +2306,7 @@ impl MobileSyncController {
                         400,
                         "Bad Request",
                         &json!({"ok": false, "message": format!("Invalid command JSON: {}", e)}),
+                        cors_ref,
                     );
                     return;
                 }
@@ -2225,7 +2350,7 @@ impl MobileSyncController {
             } else {
                 (200, "OK")
             };
-            let _ = write_http_json(&mut stream, status_code, status_text, &outcome);
+            let _ = write_http_json(&mut stream, status_code, status_text, &outcome, cors_ref);
             return;
         }
 
@@ -2234,10 +2359,17 @@ impl MobileSyncController {
             404,
             "Not Found",
             &json!({"ok": false, "error": "not_found", "path": req.path}),
+            cors_ref,
         );
     }
 
-    fn handle_http_pair(&self, stream: &mut TcpStream, body: &[u8], via_cloudflare: bool) {
+    fn handle_http_pair(
+        &self,
+        stream: &mut TcpStream,
+        body: &[u8],
+        via_cloudflare: bool,
+        cors_origin: Option<&str>,
+    ) {
         #[derive(Deserialize)]
         struct PairReq {
             #[serde(default)]
@@ -2256,6 +2388,7 @@ impl MobileSyncController {
                     400,
                     "Bad Request",
                     &json!({"ok": false, "error": "bad_json", "message": e.to_string()}),
+                    cors_origin,
                 );
                 return;
             }
@@ -2366,6 +2499,7 @@ impl MobileSyncController {
                         "error": err_code,
                         "message": msg,
                     }),
+                    cors_origin,
                 );
             }
             Ok((raw_token, device_id, next_devices)) => {
@@ -2376,6 +2510,7 @@ impl MobileSyncController {
                         500,
                         "Internal Server Error",
                         &json!({"ok": false, "error": "storage_error", "message": e}),
+                        cors_origin,
                     );
                     return;
                 }
@@ -2457,6 +2592,7 @@ impl MobileSyncController {
                         "seq_id": seq_id,
                         "state": &*state_dto,
                     }),
+                    cors_origin,
                 );
             }
         }
@@ -2727,8 +2863,13 @@ impl MobileSyncController {
         device_id: String,
         since_seq: u64,
         client_boot_id: Option<String>,
+        cors_origin: Option<&str>,
     ) {
-        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+        let cors_hdr = format_cors_headers(cors_origin);
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\n{}Connection: keep-alive\r\n\r\n",
+            cors_hdr
+        );
         if stream.write_all(headers.as_bytes()).and_then(|_| stream.flush()).is_err() {
             return;
         }
@@ -5555,11 +5696,22 @@ fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+fn format_cors_headers(cors_origin: Option<&str>) -> String {
+    match cors_origin {
+        Some(orig) if !orig.is_empty() => format!(
+            "Access-Control-Allow-Origin: {}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Bridge-Tunnel-Key\r\nAccess-Control-Expose-Headers: Content-Disposition, Content-Type\r\nAccess-Control-Max-Age: 86400\r\n",
+            orig
+        ),
+        _ => String::new(),
+    }
+}
+
 fn write_http_binary(
     stream: &mut TcpStream,
     content_type: &str,
     file_name: &str,
     bytes: &[u8],
+    cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
     let safe_name: String = file_name
         .chars()
@@ -5570,11 +5722,13 @@ fn write_http_binary(
     } else {
         safe_name.as_str()
     };
+    let cors_hdr = format_cors_headers(cors_origin);
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Disposition: inline; filename=\"{}\"\r\nCache-Control: private, max-age=60\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Disposition: inline; filename=\"{}\"\r\nCache-Control: private, max-age=60\r\n{}Connection: close\r\n\r\n",
         content_type,
         bytes.len(),
-        disp_name
+        disp_name,
+        cors_hdr
     );
     stream.write_all(head.as_bytes())?;
     stream.write_all(bytes)?;
@@ -5586,13 +5740,16 @@ fn write_http_json<T: Serialize>(
     status_code: u16,
     reason: &str,
     body_val: &T,
+    cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
     let body = serde_json::to_vec(body_val).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
+    let cors_hdr = format_cors_headers(cors_origin);
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n",
         status_code,
         reason,
-        body.len()
+        body.len(),
+        cors_hdr
     );
     stream.write_all(head.as_bytes())?;
     stream.write_all(&body)?;

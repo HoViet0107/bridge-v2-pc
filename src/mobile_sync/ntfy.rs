@@ -33,6 +33,8 @@ pub struct NtfyPushPayload {
     pub actions: Vec<NtfyActionDto>,
 }
 
+pub const DEFAULT_WEB_PWA_BASE_URL: &str = "https://hoviet0107.github.io/bridge-v2-mobile/";
+
 pub fn build_ntfy_push_payload(
     topic: &str,
     tone: &str,
@@ -45,18 +47,49 @@ pub fn build_ntfy_push_payload(
     seq_id: u64,
     vi: bool,
 ) -> NtfyPushPayload {
-    let mut deep_link = format!(
-        "bridgemobile://open?page={}&slot={}&seq={}",
+    build_ntfy_push_payload_with_target(
+        topic,
+        tone,
+        title,
+        body,
+        target_page,
+        target_slot,
+        target_task_id,
+        target_plan_uid,
+        seq_id,
+        vi,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_ntfy_push_payload_with_target(
+    topic: &str,
+    tone: &str,
+    title: &str,
+    body: &str,
+    target_page: i32,
+    target_slot: i32,
+    target_task_id: &str,
+    target_plan_uid: &str,
+    seq_id: u64,
+    vi: bool,
+    prefer_web_pwa: bool,
+) -> NtfyPushPayload {
+    let mut query = format!(
+        "?page={}&slot={}&seq={}",
         target_page, target_slot, seq_id
     );
     if !target_task_id.trim().is_empty() {
-        deep_link.push_str("&task=");
-        deep_link.push_str(target_task_id.trim());
+        query.push_str("&task=");
+        query.push_str(target_task_id.trim());
     }
     if !target_plan_uid.trim().is_empty() {
-        deep_link.push_str("&plan=");
-        deep_link.push_str(target_plan_uid.trim());
+        query.push_str("&plan=");
+        query.push_str(target_plan_uid.trim());
     }
+    let native_link = format!("bridgemobile://open{}", query);
+    let web_link = format!("{}{}", DEFAULT_WEB_PWA_BASE_URL, query);
     let priority = if matches!(tone, "amber" | "red" | "blue") {
         4
     } else {
@@ -98,23 +131,67 @@ pub fn build_ntfy_push_payload(
     } else {
         body.to_string()
     };
+    let (click, actions) = if prefer_web_pwa {
+        (
+            web_link.clone(),
+            vec![
+                NtfyActionDto {
+                    action: "view".to_string(),
+                    label: if vi {
+                        "Mở Web App".to_string()
+                    } else {
+                        "Open Web App".to_string()
+                    },
+                    url: web_link,
+                    clear: true,
+                },
+                NtfyActionDto {
+                    action: "view".to_string(),
+                    label: if vi {
+                        "Mở App iOS".to_string()
+                    } else {
+                        "Open iOS App".to_string()
+                    },
+                    url: native_link,
+                    clear: true,
+                },
+            ],
+        )
+    } else {
+        (
+            native_link.clone(),
+            vec![
+                NtfyActionDto {
+                    action: "view".to_string(),
+                    label: if vi {
+                        "Mở trong Bridge V2".to_string()
+                    } else {
+                        "Open in Bridge V2".to_string()
+                    },
+                    url: native_link,
+                    clear: true,
+                },
+                NtfyActionDto {
+                    action: "view".to_string(),
+                    label: if vi {
+                        "Mở Web App".to_string()
+                    } else {
+                        "Open Web App".to_string()
+                    },
+                    url: web_link,
+                    clear: true,
+                },
+            ],
+        )
+    };
     NtfyPushPayload {
         topic: topic.trim().to_string(),
         title: title.to_string(),
         message: clean_msg,
         priority,
         tags: vec![tag.to_string()],
-        click: deep_link.clone(),
-        actions: vec![NtfyActionDto {
-            action: "view".to_string(),
-            label: if vi {
-                "Mở trong Bridge V2".to_string()
-            } else {
-                "Open in Bridge V2".to_string()
-            },
-            url: deep_link,
-            clear: true,
-        }],
+        click,
+        actions,
     }
 }
 

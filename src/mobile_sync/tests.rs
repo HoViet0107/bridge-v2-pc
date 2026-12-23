@@ -6279,6 +6279,239 @@ fn mobile_sync_payload_stays_compact_under_heavy_workflow_and_chat_history() {
     let _ = std::fs::remove_file(db_path);
 }
 
+#[test]
+fn web_pwa_cors_preflight_ws_tk_and_ntfy_deep_link() {
+    use super::resolve_allowed_browser_origin;
+    use super::tunnel;
+    use std::collections::HashMap;
+    use std::sync::mpsc;
+
+    let (rt, store, db_path) = temp_mobile_env("web_pwa_cors_ws_ntfy");
+    let _ = rt.update_app_setting("mobile_sync_enabled", "true");
+    let _ = rt.update_app_setting("mobile_sync_mode", "cloudflare");
+    let _ = rt.update_app_setting("mobile_ntfy_enabled", "true");
+    let _ = rt.update_app_setting("mobile_ntfy_topic", "bridge_v2_web_pwa_test");
+    let _ = rt.update_app_setting("notif_quiet_hours_enabled", "false");
+    let tk = rt.snapshot().app_settings.mobile_tunnel_key.clone();
+    assert!(tk.len() >= 32, "expected auto-seeded tunnel key >= 32 chars, got {}", tk.len());
+
+    // Start local mock ntfy HTTP server
+    let ntfy_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ntfy");
+    let ntfy_port = ntfy_listener.local_addr().unwrap().port();
+    let (ntfy_tx, ntfy_rx) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        if let Ok((mut s, _)) = ntfy_listener.accept() {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = [0u8; 4096];
+            let mut raw = Vec::new();
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&raw[..sep]);
+                            let clen = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= sep + 4 + clen {
+                                let parsed: Value =
+                                    serde_json::from_slice(&raw[sep + 4..sep + 4 + clen])
+                                        .unwrap_or_default();
+                                let _ = ntfy_tx.send(parsed);
+                                let _ = s.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                                );
+                                let _ = s.flush();
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+    let _ = rt.update_app_setting("mobile_ntfy_server", &format!("http://127.0.0.1:{}", ntfy_port));
+
+    let ctrl = MobileSyncController::new(Arc::clone(&rt), store.clone(), db_path.to_string_lossy().to_string());
+    ctrl.set_test_tailscale_ip(None);
+    let port = ctrl
+        .reconcile_listener_with_settings(true, 0)
+        .expect("start mobile listener");
+    ctrl.on_runtime_snapshot(rt.snapshot(), &[]);
+
+    let send_raw = |raw: &str| -> (String, String) {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{}", port)).expect("connect");
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        s.write_all(raw.as_bytes()).expect("write");
+        let _ = s.flush();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        let txt = String::from_utf8_lossy(&out).to_string();
+        let mut parts = txt.splitn(2, "\r\n\r\n");
+        (
+            parts.next().unwrap_or("").to_string(),
+            parts.next().unwrap_or("").to_string(),
+        )
+    };
+
+    // 1. CORS OPTIONS preflight from GitHub Pages via simulated Cloudflare Tunnel (NO X-Bridge-Tunnel-Key!)
+    let (opt_hdr, opt_body) = send_raw(
+        "OPTIONS /api/v1/command HTTP/1.1\r\nHost: demo-test.trycloudflare.com\r\nCF-Ray: abc-SGN\r\nOrigin: https://hoviet0107.github.io\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: Authorization, Content-Type, X-Bridge-Tunnel-Key\r\nConnection: close\r\n\r\n",
+    );
+    assert!(opt_hdr.starts_with("HTTP/1.1 200 "), "opt_hdr={}", opt_hdr);
+    assert!(opt_hdr.contains("Access-Control-Allow-Origin: https://hoviet0107.github.io"));
+    assert!(opt_hdr.contains("X-Bridge-Tunnel-Key"));
+    assert!(opt_body.contains("\"ok\":true"));
+
+    // 2. Evil Origin rejected on preflight & API routes
+    let (evil_hdr, _) = send_raw(
+        "OPTIONS /api/v1/command HTTP/1.1\r\nHost: demo-test.trycloudflare.com\r\nCF-Ray: abc-SGN\r\nOrigin: https://evil.example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert!(evil_hdr.starts_with("HTTP/1.1 403 "), "evil_hdr={}", evil_hdr);
+    assert!(!evil_hdr.contains("Access-Control-Allow-Origin"));
+
+    // 3. Pair as "iPhone · Web PWA" with valid Origin + X-Bridge-Tunnel-Key
+    let (nonce, pin) = {
+        let h = ctrl.hub.lock().unwrap();
+        (h.pairing.nonce.clone(), h.pairing.pin_digits.clone())
+    };
+    let pair_json = serde_json::to_string(&json!({
+        "nonce": nonce,
+        "pin": pin,
+        "device_name": "iPhone · Web PWA"
+    }))
+    .unwrap();
+    let (pair_hdr, pair_body) = send_raw(&format!(
+        "POST /api/v1/pair HTTP/1.1\r\nHost: demo-test.trycloudflare.com\r\nCF-Ray: abc-SGN\r\nOrigin: https://hoviet0107.github.io\r\nX-Bridge-Tunnel-Key: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        tk,
+        pair_json.len(),
+        pair_json
+    ));
+    assert!(pair_hdr.starts_with("HTTP/1.1 200 "), "pair_hdr={}", pair_hdr);
+    assert!(pair_hdr.contains("Access-Control-Allow-Origin: https://hoviet0107.github.io"));
+    let pv: Value = serde_json::from_str(&pair_body).expect("pair json");
+    let token = pv["token"].as_str().expect("token").to_string();
+
+    // 4. Browser WebSocket upgrade via `?token=...&tk=...` with CF-Ray + allowed Origin succeeds (101)
+    let mut ws = TcpStream::connect(format!("127.0.0.1:{}", port)).expect("connect ws");
+    let _ = ws.set_read_timeout(Some(Duration::from_secs(3)));
+    let ws_req = format!(
+        "GET /api/v1/ws?token={}&tk={}&since_seq=0 HTTP/1.1\r\nHost: demo-test.trycloudflare.com\r\nCF-Ray: abc-SGN\r\nOrigin: https://hoviet0107.github.io\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        token, tk
+    );
+    ws.write_all(ws_req.as_bytes()).expect("write ws req");
+    let mut ws_hdr_buf = Vec::new();
+    let mut b = [0u8; 1];
+    while !ws_hdr_buf.ends_with(b"\r\n\r\n") && ws_hdr_buf.len() < 4096 {
+        if ws.read(&mut b).unwrap_or(0) == 0 {
+            break;
+        }
+        ws_hdr_buf.push(b[0]);
+    }
+    let ws_hdr = String::from_utf8_lossy(&ws_hdr_buf);
+    assert!(ws_hdr.starts_with("HTTP/1.1 101 "), "ws_hdr={}", ws_hdr);
+    drop(ws);
+
+    // 5. Wrong `?tk=` and evil Origin on `/api/v1/ws` are hard-rejected with 403
+    let (bad_tk_hdr, _) = send_raw(&format!(
+        "GET /api/v1/ws?token={}&tk=wrong_key_1234567890 HTTP/1.1\r\nHost: demo-test.trycloudflare.com\r\nCF-Ray: abc-SGN\r\nOrigin: https://hoviet0107.github.io\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        token
+    ));
+    assert!(bad_tk_hdr.starts_with("HTTP/1.1 403 "), "bad_tk_hdr={}", bad_tk_hdr);
+
+    let (bad_orig_ws_hdr, _) = send_raw(&format!(
+        "GET /api/v1/ws?token={}&tk={} HTTP/1.1\r\nHost: demo-test.trycloudflare.com\r\nCF-Ray: abc-SGN\r\nOrigin: https://evil.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        token, tk
+    ));
+    assert!(bad_orig_ws_hdr.starts_with("HTTP/1.1 403 "), "bad_orig_ws_hdr={}", bad_orig_ws_hdr);
+
+    // 6. Query `?tk=` must NOT bypass X-Bridge-Tunnel-Key on POST /api/v1/command
+    let (cmd_tk_hdr, _) = send_raw(&format!(
+        "POST /api/v1/command?tk={} HTTP/1.1\r\nHost: demo-test.trycloudflare.com\r\nCF-Ray: abc-SGN\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        tk, token
+    ));
+    assert!(cmd_tk_hdr.starts_with("HTTP/1.1 403 "), "cmd_tk_hdr={}", cmd_tk_hdr);
+
+    // 7. Pairing a Web PWA device makes ntfy click URL open GitHub Pages Web PWA
+    ctrl.on_runtime_snapshot(
+        rt.snapshot(),
+        &[MobileNotificationDto {
+            tone: "amber".into(),
+            title: "Quy trình 23/12 19:00 · block".into(),
+            body: "Mở để xử lý quyền".into(),
+            target_page: 1,
+            target_slot: -1,
+            target_task_id: "TASK-WEB1".into(),
+            target_turn_id: String::new(),
+            target_plan_uid: String::new(),
+            allow_sound_and_lockscreen: true,
+        }],
+    );
+    let ntfy_json = ntfy_rx
+        .recv_timeout(Duration::from_millis(1500))
+        .expect("receive ntfy push");
+    let click = ntfy_json["click"].as_str().unwrap_or("");
+    assert!(
+        click.starts_with("https://hoviet0107.github.io/bridge-v2-mobile/?page=1&slot=-1&seq=")
+            && click.contains("&task=TASK-WEB1"),
+        "unexpected click url: {}",
+        click
+    );
+    assert_eq!(ntfy_json["actions"][0]["label"], "Mở Web App");
+
+    // 8. Check BTUN1 roundtrip vector + emit deterministic verification
+    let rec = tunnel::DiscoveryRecord {
+        v: 1,
+        host: "sunny-river-demo.trycloudflare.com".into(),
+        scheme: "https".into(),
+        port: 443,
+        ts: 1798000000000,
+        boot: "boot_demo01".into(),
+    };
+    let env = tunnel::encrypt_discovery_record(&tk, &rec).expect("encrypt");
+    let dec = tunnel::decrypt_discovery_record(&tk, &env).expect("decrypt");
+    assert_eq!(dec, rec);
+
+    // 9. Verify pure-helper `resolve_allowed_browser_origin` cases
+    let mut h_gh = HashMap::new();
+    h_gh.insert("origin".into(), "https://hoviet0107.github.io".into());
+    assert_eq!(
+        resolve_allowed_browser_origin(&h_gh).unwrap(),
+        Some("https://hoviet0107.github.io".into())
+    );
+    let mut h_loc = HashMap::new();
+    h_loc.insert("origin".into(), "http://localhost:5173".into());
+    assert_eq!(
+        resolve_allowed_browser_origin(&h_loc).unwrap(),
+        Some("http://localhost:5173".into())
+    );
+    let mut h_same_cf = HashMap::new();
+    h_same_cf.insert("origin".into(), "https://abc-xyz.trycloudflare.com".into());
+    h_same_cf.insert("host".into(), "abc-xyz.trycloudflare.com".into());
+    assert_eq!(
+        resolve_allowed_browser_origin(&h_same_cf).unwrap(),
+        Some("https://abc-xyz.trycloudflare.com".into())
+    );
+    let mut h_other_cf = HashMap::new();
+    h_other_cf.insert("origin".into(), "https://attacker.trycloudflare.com".into());
+    h_other_cf.insert("host".into(), "abc-xyz.trycloudflare.com".into());
+    assert!(resolve_allowed_browser_origin(&h_other_cf).is_err());
+
+    ctrl.shutdown();
+    rt.shutdown_all();
+    let _ = std::fs::remove_file(db_path);
+}
+
 
 
 
