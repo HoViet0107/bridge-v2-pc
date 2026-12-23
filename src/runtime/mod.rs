@@ -2106,6 +2106,46 @@ impl RuntimeManager {
         Ok(updated)
     }
 
+    /// Configures fixed Web PWA login (`PC ID + Password`) using PBKDF2-HMAC-SHA256.
+    /// Never persists plaintext password; enables `mobile_sync_enabled` if currently off.
+    pub fn configure_mobile_web_password(
+        &self,
+        raw_pc_id: &str,
+        password: &str,
+    ) -> Result<String, String> {
+        let derived = crate::mobile_sync::tunnel::derive_web_password_keys(raw_pc_id, password)?;
+        let mut next = self.store.load_app_settings()?;
+        next.mobile_web_pc_id = derived.pc_id.clone();
+        next.mobile_web_pass_topic = derived.pass_topic;
+        next.mobile_web_pass_btun_key = derived.pass_btun_key;
+        next.mobile_web_pass_proof_sha256 = derived.pass_proof_sha256;
+        next.mobile_sync_enabled = true;
+        self.store.save_app_settings(&next)?;
+        let updated = self.store.load_app_settings()?;
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.snapshot.app_settings = updated;
+        }
+        self.emit();
+        Ok(derived.pc_id)
+    }
+
+    /// Disables fixed Web PWA password login while keeping `mobile_web_pc_id` intact.
+    pub fn clear_mobile_web_password(&self) -> Result<(), String> {
+        let mut next = self.store.load_app_settings()?;
+        next.mobile_web_pass_topic.clear();
+        next.mobile_web_pass_btun_key.clear();
+        next.mobile_web_pass_proof_sha256.clear();
+        self.store.save_app_settings(&next)?;
+        let updated = self.store.load_app_settings()?;
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.snapshot.app_settings = updated;
+        }
+        self.emit();
+        Ok(())
+    }
+
     pub fn reset_app_settings_to_default(&self) -> Result<AppSettingsRecord, String> {
         let updated = self.store.reset_app_settings_to_default()?;
         let default_budgets = self.store.reset_shared_budget_limits_to_default()?;

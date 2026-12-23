@@ -6512,6 +6512,221 @@ fn web_pwa_cors_preflight_ws_tk_and_ntfy_deep_link() {
     let _ = std::fs::remove_file(db_path);
 }
 
+#[test]
+fn web_password_login_btun1_discovery_lockout_and_rotation() {
+    use super::tunnel;
+    use std::sync::mpsc;
+
+    let (rt, store, db_path) = temp_mobile_env("web_pwd_login_e2e");
+    let _ = rt.update_app_setting("mobile_sync_enabled", "true");
+    let _ = rt.update_app_setting("mobile_sync_mode", "cloudflare");
+
+    // 1. Exact bit-for-bit PBKDF2-HMAC-SHA256 vector match with Web PWA (`web/src/__tests__/core.test.ts`)
+    let vec_keys = tunnel::derive_web_password_keys("MSI-Test", "MatKhau@12345").expect("derive");
+    assert_eq!(vec_keys.pc_id, "msi-test");
+    assert_eq!(vec_keys.pass_topic, "bv2p_34dc1893db51a8b1686d27e6");
+    assert_eq!(vec_keys.pass_btun_key, "b37c0a4a6b109e67f89b7efa45d8f8d68e9198ffeee16330");
+    assert_eq!(
+        vec_keys.pass_auth_proof,
+        "8cae67a5c9e5dbb1269531f36de01ec5c2206c91a035f8ec3ac84543f1d54c05"
+    );
+    assert!(tunnel::derive_web_password_keys("ab", "MatKhau@12345").is_err());
+    assert!(tunnel::derive_web_password_keys("msi-test", "short").is_err());
+
+    // 2. Local mock ntfy captures BOTH default discovery and password-derived BTUN1 discovery
+    let ntfy_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ntfy");
+    let ntfy_port = ntfy_listener.local_addr().unwrap().port();
+    let (disc_tx, disc_rx) = mpsc::channel::<(String, String)>();
+    std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut s, _)) = ntfy_listener.accept() else { break };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let mut raw = Vec::new();
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&raw[..sep]);
+                            let path = head
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("")
+                                .to_string();
+                            let clen = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= sep + 4 + clen {
+                                let body = String::from_utf8_lossy(&raw[sep + 4..sep + 4 + clen]).to_string();
+                                let _ = disc_tx.send((path, body));
+                                let _ = s.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                                );
+                                let _ = s.flush();
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+    let _ = rt.update_app_setting("mobile_ntfy_server", &format!("http://127.0.0.1:{}", ntfy_port));
+
+    // Configure password via RuntimeManager (never stores plaintext password!)
+    let saved_id = rt
+        .configure_mobile_web_password("MSI-Test", "MatKhau@12345")
+        .expect("configure password");
+    assert_eq!(saved_id, "msi-test");
+    let reloaded = store.load_app_settings().expect("reload");
+    assert_eq!(reloaded.mobile_web_pc_id, "msi-test");
+    assert_eq!(reloaded.mobile_web_pass_topic, vec_keys.pass_topic);
+    assert_eq!(reloaded.mobile_web_pass_btun_key, vec_keys.pass_btun_key);
+    assert_eq!(reloaded.mobile_web_pass_proof_sha256, vec_keys.pass_proof_sha256);
+    assert_ne!(reloaded.mobile_web_pass_proof_sha256, vec_keys.pass_auth_proof);
+    assert!(reloaded.mobile_sync_enabled);
+
+    // Ensure reset_app_settings_to_default preserves fixed Web password login
+    let after_reset = store.reset_app_settings_to_default().expect("reset");
+    assert_eq!(after_reset.mobile_web_pc_id, "msi-test");
+    assert_eq!(after_reset.mobile_web_pass_topic, vec_keys.pass_topic);
+    let _ = rt.update_app_setting("mobile_sync_enabled", "true");
+    let _ = rt.update_app_setting("mobile_sync_mode", "cloudflare");
+    let _ = rt.update_app_setting("mobile_ntfy_server", &format!("http://127.0.0.1:{}", ntfy_port));
+
+    let ctrl = MobileSyncController::new(Arc::clone(&rt), store.clone(), db_path.to_string_lossy().to_string());
+    ctrl.set_test_tailscale_ip(None);
+    let port = ctrl.reconcile_listener_with_settings(true, 0).expect("start listener");
+    ctrl.on_runtime_snapshot(rt.snapshot(), &[]);
+
+    // Publish discovery for a simulated Cloudflare host & verify password-derived BTUN1 record
+    ctrl.publish_current_discovery(Some("sunny-login-demo.trycloudflare.com"));
+    let mut got_pass_disc = false;
+    for _ in 0..2 {
+        if let Ok((_path, body)) = disc_rx.recv_timeout(Duration::from_millis(2000)) {
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                if v["topic"].as_str() == Some(vec_keys.pass_topic.as_str()) {
+                    let msg = v["message"].as_str().unwrap_or("");
+                    let rec = tunnel::decrypt_discovery_record(&vec_keys.pass_btun_key, msg)
+                        .expect("decrypt password BTUN1");
+                    assert_eq!(rec.host, "sunny-login-demo.trycloudflare.com");
+                    got_pass_disc = true;
+                }
+            }
+        }
+    }
+    assert!(got_pass_disc, "expected BTUN1 discovery on password-derived topic");
+
+    let send_raw = |raw: &str| -> (String, String) {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{}", port)).expect("connect");
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        s.write_all(raw.as_bytes()).expect("write");
+        let _ = s.flush();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        let txt = String::from_utf8_lossy(&out).to_string();
+        let mut parts = txt.splitn(2, "\r\n\r\n");
+        (
+            parts.next().unwrap_or("").to_string(),
+            parts.next().unwrap_or("").to_string(),
+        )
+    };
+
+    // 3. Valid password login via simulated Cloudflare Tunnel succeeds (200 OK)
+    let login_body = serde_json::to_string(&json!({
+        "auth_mode": "password",
+        "pc_id": "msi-test",
+        "auth_proof": vec_keys.pass_auth_proof,
+        "device_name": "iPhone · Web PWA"
+    }))
+    .unwrap();
+    let (hdr, body) = send_raw(&format!(
+        "POST /api/v1/pair HTTP/1.1\r\nHost: sunny-login-demo.trycloudflare.com\r\nCF-Ray: xyz-SGN\r\nOrigin: https://hoviet0107.github.io\r\nX-Bridge-Tunnel-Key: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        vec_keys.pass_btun_key,
+        login_body.len(),
+        login_body
+    ));
+    assert!(hdr.starts_with("HTTP/1.1 200 "), "hdr={} body={}", hdr, body);
+    let pv: Value = serde_json::from_str(&body).expect("json");
+    let token = pv["token"].as_str().expect("token").to_string();
+    let main_tk = pv["tunnel_key"].as_str().expect("tunnel_key").to_string();
+    assert_ne!(main_tk, vec_keys.pass_btun_key);
+
+    // 4. `pass_btun_key` MUST be rejected (403) on /api/v1/sync
+    let (sync_bad_hdr, _) = send_raw(&format!(
+        "GET /api/v1/sync?since_seq=0 HTTP/1.1\r\nHost: sunny-login-demo.trycloudflare.com\r\nCF-Ray: xyz-SGN\r\nOrigin: https://hoviet0107.github.io\r\nAuthorization: Bearer {}\r\nX-Bridge-Tunnel-Key: {}\r\nConnection: close\r\n\r\n",
+        token, vec_keys.pass_btun_key
+    ));
+    assert!(sync_bad_hdr.starts_with("HTTP/1.1 403 "), "sync_bad_hdr={}", sync_bad_hdr);
+
+    // 5. Wrong password 5 times locks login (429), rotating password unlocks & invalidates old password
+    let bad_body = serde_json::to_string(&json!({
+        "auth_mode": "password",
+        "pc_id": "msi-test",
+        "auth_proof": "0000000000000000000000000000000000000000000000000000000000000000",
+        "device_name": "iPhone · Web PWA"
+    }))
+    .unwrap();
+    for i in 1..=5 {
+        let (bad_hdr, _) = send_raw(&format!(
+            "POST /api/v1/pair HTTP/1.1\r\nHost: sunny-login-demo.trycloudflare.com\r\nCF-Ray: xyz-SGN\r\nOrigin: https://hoviet0107.github.io\r\nX-Bridge-Tunnel-Key: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            vec_keys.pass_btun_key,
+            bad_body.len(),
+            bad_body
+        ));
+        if i < 5 {
+            assert!(bad_hdr.starts_with("HTTP/1.1 401 "), "attempt {} hdr={}", i, bad_hdr);
+        } else {
+            assert!(bad_hdr.starts_with("HTTP/1.1 429 "), "attempt {} hdr={}", i, bad_hdr);
+        }
+    }
+
+    // Rotate password -> old password fails tunnel key gate (403), new password logs in (200)
+    let new_keys = tunnel::derive_web_password_keys("MSI-Test", "MatKhauMoi#9999").expect("new keys");
+    let _ = rt.configure_mobile_web_password("MSI-Test", "MatKhauMoi#9999").expect("rotate");
+    ctrl.reset_web_password_lockout();
+    ctrl.on_runtime_snapshot(rt.snapshot(), &[]);
+
+    let (old_hdr, _) = send_raw(&format!(
+        "POST /api/v1/pair HTTP/1.1\r\nHost: sunny-login-demo.trycloudflare.com\r\nCF-Ray: xyz-SGN\r\nOrigin: https://hoviet0107.github.io\r\nX-Bridge-Tunnel-Key: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        vec_keys.pass_btun_key,
+        login_body.len(),
+        login_body
+    ));
+    assert!(old_hdr.starts_with("HTTP/1.1 403 "), "old_hdr={}", old_hdr);
+
+    let new_body = serde_json::to_string(&json!({
+        "auth_mode": "password",
+        "pc_id": "msi-test",
+        "auth_proof": new_keys.pass_auth_proof,
+        "device_name": "iPhone · Web PWA"
+    }))
+    .unwrap();
+    let (new_hdr, _) = send_raw(&format!(
+        "POST /api/v1/pair HTTP/1.1\r\nHost: sunny-login-demo.trycloudflare.com\r\nCF-Ray: xyz-SGN\r\nOrigin: https://hoviet0107.github.io\r\nX-Bridge-Tunnel-Key: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        new_keys.pass_btun_key,
+        new_body.len(),
+        new_body
+    ));
+    assert!(new_hdr.starts_with("HTTP/1.1 200 "), "new_hdr={}", new_hdr);
+
+    ctrl.shutdown();
+    rt.shutdown_all();
+    let _ = std::fs::remove_file(db_path);
+}
+
 
 
 

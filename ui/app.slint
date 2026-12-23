@@ -505,6 +505,9 @@ export component MainWindow inherits Window {
     in-out property <bool> settings-mobile-ntfy-enabled: false;
     in-out property <string> settings-mobile-ntfy-server: "https://ntfy.sh";
     in-out property <string> settings-mobile-ntfy-topic: "";
+    in-out property <string> settings-mobile-web-pc-id-input: "";
+    in-out property <string> settings-mobile-web-password-input: "";
+    in-out property <bool> settings-mobile-web-password-enabled: false;
 
     // Shell, Project Registry & Navigation Callbacks
     callback navigate(int);
@@ -729,6 +732,8 @@ export component MainWindow inherits Window {
     callback test-mobile-push();
     callback rotate-ntfy-topic();
     callback install-or-check-cloudflared();
+    callback save-mobile-web-password(string, string);
+    callback clear-mobile-web-password();
 
     // Redesign PC Artifacts Validity Filter & Notification Drawer Callbacks
     callback art-select-validity-filter(int, string);
@@ -1261,6 +1266,9 @@ export component MainWindow inherits Window {
                         mobile-ntfy-enabled <=> root.settings-mobile-ntfy-enabled;
                         mobile-ntfy-server <=> root.settings-mobile-ntfy-server;
                         mobile-ntfy-topic <=> root.settings-mobile-ntfy-topic;
+                        mobile-web-pc-id-input <=> root.settings-mobile-web-pc-id-input;
+                        mobile-web-password-input <=> root.settings-mobile-web-password-input;
+                        mobile-web-password-enabled: root.settings-mobile-web-password-enabled;
                         select-category(idx) => { root.select-settings-category(idx); }
                         select-project(idx, id) => { root.select-project(idx, id); }
                         open-add-project => { root.open-add-project-modal(); }
@@ -1286,6 +1294,8 @@ export component MainWindow inherits Window {
                         test-mobile-push => { root.test-mobile-push(); }
                         rotate-ntfy-topic => { root.rotate-ntfy-topic(); }
                         install-or-check-cloudflared => { root.install-or-check-cloudflared(); }
+                        save-mobile-web-password(pc-id, pwd) => { root.save-mobile-web-password(pc-id, pwd); }
+                        clear-mobile-web-password() => { root.clear-mobile-web-password(); }
                         copy-text(txt) => { root.copy-text(txt); }
                     }
                 }

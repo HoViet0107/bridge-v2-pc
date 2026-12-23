@@ -208,6 +208,9 @@ export component SettingsPage inherits Rectangle {
     in-out property <bool> mobile-ntfy-enabled: false;
     in-out property <string> mobile-ntfy-server: "https://ntfy.sh";
     in-out property <string> mobile-ntfy-topic: "";
+    in-out property <string> mobile-web-pc-id-input: "";
+    in-out property <string> mobile-web-password-input: "";
+    in property <bool> mobile-web-password-enabled: false;
 
     callback select-category(int);
     callback select-project(int, string);
@@ -234,6 +237,8 @@ export component SettingsPage inherits Rectangle {
     callback test-mobile-push();
     callback rotate-ntfy-topic();
     callback install-or-check-cloudflared();
+    callback save-mobile-web-password(string, string);
+    callback clear-mobile-web-password();
     callback copy-text(string);
 
     property <[DropdownOptionModel]> theme-options: [
@@ -997,6 +1002,104 @@ export component SettingsPage inherits Rectangle {
                                         LightActionButton {
                                             text: I18n.vi ? "Áp dụng" : "Apply";
                                             clicked => { root.commit-tunable-constant("mobile_sync_port", root.mobile-sync-port-input); }
+                                        }
+                                    }
+                                }
+
+                                // Fixed Web PWA Login (PC ID + Password, supports iOS FaceID / Keychain)
+                                Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: root.mobile-web-password-enabled ? Theme.border-strong : Theme.border-subtle;
+                                    background: Theme.bg-shell;
+
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: I18n.vi
+                                                    ? "Đăng nhập Web cố định (Không cần quét QR)"
+                                                    : "Fixed Web Login (No QR Required)";
+                                                font-size: 12.5px;
+                                                font-weight: 700;
+                                                color: Theme.text-primary;
+                                                horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                            }
+                                            PillBadge {
+                                                text: root.mobile-web-password-enabled
+                                                    ? (I18n.vi ? "Đã bật mật khẩu cố định" : "Password Enabled")
+                                                    : (I18n.vi ? "Chưa đặt mật khẩu" : "Not Set");
+                                                tone: root.mobile-web-password-enabled ? "green" : "amber";
+                                            }
+                                        }
+
+                                        Text {
+                                            text: I18n.vi
+                                                ? "Mở https://hoviet0107.github.io/bridge-v2-mobile/ trên iPhone → nhập Mã PC + Mật khẩu này (FaceID tự lưu, tự dò link Cloudflare mỗi khi PC khởi động lại)."
+                                                : "Open the Web PWA on iPhone and sign in with this PC ID + Password (supports FaceID / Keychain and auto-discovers Cloudflare Tunnel).";
+                                            font-size: 11px;
+                                            color: Theme.text-muted;
+                                            wrap: word-wrap;
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                width: 128px;
+                                                text: I18n.vi ? "Mã định danh PC" : "PC ID";
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                color: Theme.text-secondary;
+                                                vertical-alignment: center;
+                                            }
+                                            LineEdit {
+                                                horizontal-stretch: 1;
+                                                height: 31px;
+                                                font-size: 12px;
+                                                placeholder-text: "vd: msi-4f8a";
+                                                text <=> root.mobile-web-pc-id-input;
+                                            }
+                                            LightActionButton {
+                                                icon: "copy";
+                                                text: I18n.vi ? "Chép" : "Copy";
+                                                clicked => { root.copy-text(root.mobile-web-pc-id-input); }
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                width: 128px;
+                                                text: I18n.vi ? "Mật khẩu (≥ 8 ký tự)" : "Password (≥ 8 chars)";
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                color: Theme.text-secondary;
+                                                vertical-alignment: center;
+                                            }
+                                            LineEdit {
+                                                horizontal-stretch: 1;
+                                                height: 31px;
+                                                font-size: 12px;
+                                                input-type: password;
+                                                placeholder-text: root.mobile-web-password-enabled
+                                                    ? (I18n.vi ? "Nhập mật khẩu mới nếu muốn đổi..." : "Enter new password to change...")
+                                                    : (I18n.vi ? "Đặt mật khẩu ít nhất 8 ký tự..." : "Set password (min 8 chars)...");
+                                                text <=> root.mobile-web-password-input;
+                                                accepted(val) => { root.save-mobile-web-password(root.mobile-web-pc-id-input, val); }
+                                            }
+                                            LightActionButton {
+                                                text: I18n.vi ? "Lưu mật khẩu" : "Save";
+                                                primary: true;
+                                                clicked => { root.save-mobile-web-password(root.mobile-web-pc-id-input, root.mobile-web-password-input); }
+                                            }
+                                            if root.mobile-web-password-enabled: LightActionButton {
+                                                text: I18n.vi ? "Tắt" : "Disable";
+                                                clicked => { root.clear-mobile-web-password(); }
+                                            }
                                         }
                                     }
                                 }

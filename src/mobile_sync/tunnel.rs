@@ -236,6 +236,76 @@ pub fn decrypt_discovery_record(tunnel_key: &str, envelope: &str) -> Result<Disc
     Ok(rec)
 }
 
+pub const WEB_PASSWORD_PBKDF2_ITERS: u32 = 60_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedWebPasswordKeys {
+    pub pc_id: String,
+    pub pass_topic: String,
+    pub pass_btun_key: String,
+    pub pass_auth_proof: String,
+    pub pass_proof_sha256: String,
+}
+
+/// Normalizes a user-chosen Web login PC ID: lowercased, keeping only `[a-z0-9._-]`, max 32 chars.
+pub fn normalize_web_pc_id(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(32)
+        .collect()
+}
+
+/// Standard RFC 2898 PBKDF2-HMAC-SHA256 returning a single 32-byte block (`dkLen = 32`).
+pub fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let iters = iterations.max(1);
+    let mut salt_block = Vec::with_capacity(salt.len() + 4);
+    salt_block.extend_from_slice(salt);
+    salt_block.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256_raw(password, &salt_block);
+    let mut t = u;
+    for _ in 1..iters {
+        u = hmac_sha256_raw(password, &u);
+        for (ti, ui) in t.iter_mut().zip(u.iter()) {
+            *ti ^= *ui;
+        }
+    }
+    t
+}
+
+/// Derives domain-separated discovery topic, `BTUN1` envelope key, and login proof from `(pc_id, password)`.
+/// Bit-for-bit identical to `web/src/core/btun1.ts:deriveWebPasswordKeys`.
+pub fn derive_web_password_keys(
+    raw_pc_id: &str,
+    password: &str,
+) -> Result<DerivedWebPasswordKeys, String> {
+    let pc_id = normalize_web_pc_id(raw_pc_id);
+    if pc_id.len() < 3 {
+        return Err("Mã định danh PC phải có từ 3 đến 32 ký tự (chữ không dấu, số, -, _, .).".into());
+    }
+    if password.chars().count() < 8 {
+        return Err("Mật khẩu cố định phải có ít nhất 8 ký tự.".into());
+    }
+    let salt = format!("bridge-v2-pass-v1|{}", pc_id);
+    let master = pbkdf2_hmac_sha256_32(
+        password.as_bytes(),
+        salt.as_bytes(),
+        WEB_PASSWORD_PBKDF2_ITERS,
+    );
+    let topic_mac = hex_lower(&hmac_sha256_raw(&master, b"discovery-topic"));
+    let btun_mac = hex_lower(&hmac_sha256_raw(&master, b"btun1-envelope-key"));
+    let proof_mac = hex_lower(&hmac_sha256_raw(&master, b"pair-login-proof"));
+    let pass_proof_sha256 = sha256_bytes(proof_mac.as_bytes());
+    Ok(DerivedWebPasswordKeys {
+        pc_id,
+        pass_topic: format!("bv2p_{}", &topic_mac[..24]),
+        pass_btun_key: btun_mac[..48].to_string(),
+        pass_auth_proof: proof_mac,
+        pass_proof_sha256,
+    })
+}
+
 pub fn bridge_local_cloudflared_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)

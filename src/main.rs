@@ -7353,6 +7353,8 @@ fn sync_runtime_projection(
             mp.paired_count.hash(&mut h);
             mp.pairing_uri.hash(&mut h);
             mp.bind_error.hash(&mut h);
+            mp.web_pc_id.hash(&mut h);
+            mp.web_password_enabled.hash(&mut h);
         }
         cfg.language.hash(&mut h);
         cfg.mobile_sync_enabled.hash(&mut h);
@@ -7476,6 +7478,10 @@ fn sync_runtime_projection(
                 mproj.paired_summary.as_str(),
             ));
             ui.set_settings_mobile_paired_count(mproj.paired_count as i32);
+            ui.set_settings_mobile_web_password_enabled(mproj.web_password_enabled);
+            if ui.get_settings_mobile_web_pc_id_input().trim().is_empty() && !mproj.web_pc_id.is_empty() {
+                ui.set_settings_mobile_web_pc_id_input(SharedString::from(mproj.web_pc_id.as_str()));
+            }
             if cfg.mobile_sync_enabled && !mproj.qr_svg.is_empty() {
                 let img = CACHED_MOBILE_QR_IMAGE.with(|cell| {
                     let mut c = cell.borrow_mut();
@@ -7496,6 +7502,13 @@ fn sync_runtime_projection(
                 "Off (Default)"
             }));
             ui.set_settings_mobile_sync_status_tone(SharedString::from("gray"));
+            if let Some(mc) = MOBILE_SYNC_CTRL.get() {
+                let mproj = mc.ui_projection(vi);
+                ui.set_settings_mobile_web_password_enabled(mproj.web_password_enabled);
+                if ui.get_settings_mobile_web_pc_id_input().trim().is_empty() && !mproj.web_pc_id.is_empty() {
+                    ui.set_settings_mobile_web_pc_id_input(SharedString::from(mproj.web_pc_id.as_str()));
+                }
+            }
         }
 
         let git_status = snap.cached_fs.gitignore_status;
@@ -14957,6 +14970,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     mobile_sync_mode: cur.mobile_sync_mode,
                     mobile_tunnel_key: cur.mobile_tunnel_key,
                     mobile_discovery_topic: cur.mobile_discovery_topic,
+                    mobile_web_pc_id: cur.mobile_web_pc_id,
+                    mobile_web_pass_topic: cur.mobile_web_pass_topic,
+                    mobile_web_pass_btun_key: cur.mobile_web_pass_btun_key,
+                    mobile_web_pass_proof_sha256: cur.mobile_web_pass_proof_sha256,
                     desktop_banner_enabled: ui.get_settings_desktop_banner_enabled(),
                     quiet_hours_enabled: ui.get_settings_quiet_hours_enabled(),
                     quiet_hours_start: sanitize_hhmm_time(
@@ -15538,6 +15555,75 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     // Stage M1 Mobile Sync & QR Pairing Callbacks (`Settings -> 2. Kết nối`)
+    {
+        let ui_weak = ui.as_weak();
+        let rt = Arc::clone(&runtime);
+        let pk = Arc::clone(&picker_state);
+        let md = Arc::clone(&md_cache);
+        let dbp = Arc::clone(&db_path_str);
+        let mc = Arc::clone(&mobile_ctrl);
+        ui.on_save_mobile_web_password(move |pc_id_s, pwd_s| {
+            let vi = is_vi(&rt.snapshot());
+            match rt.configure_mobile_web_password(pc_id_s.as_str(), pwd_s.as_str()) {
+                Ok(clean_id) => {
+                    mc.reset_web_password_lockout();
+                    let snap = rt.snapshot();
+                    mc.on_runtime_snapshot(snap.clone(), &[]);
+                    mc.publish_current_discovery(None);
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_settings_mobile_web_pc_id_input(SharedString::from(clean_id.as_str()));
+                        ui.set_settings_mobile_web_password_input(SharedString::from(""));
+                        ui.set_settings_mobile_sync_enabled(true);
+                        ui.set_settings_feedback(SharedString::from(if vi {
+                            format!(
+                                "Đã lưu mật khẩu Web cố định cho Mã PC '{}'. Mở https://hoviet0107.github.io/bridge-v2-mobile/ trên iPhone để đăng nhập & lưu FaceID.",
+                                clean_id
+                            )
+                        } else {
+                            format!("Saved fixed Web login password for PC ID '{}'.", clean_id)
+                        }));
+                        sync_runtime_projection(&ui, &snap, &pk, &md, &dbp);
+                    }
+                }
+                Err(e) => {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_settings_feedback(SharedString::from(e));
+                    }
+                }
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let rt = Arc::clone(&runtime);
+        let pk = Arc::clone(&picker_state);
+        let md = Arc::clone(&md_cache);
+        let dbp = Arc::clone(&db_path_str);
+        let mc = Arc::clone(&mobile_ctrl);
+        ui.on_clear_mobile_web_password(move || {
+            let vi = is_vi(&rt.snapshot());
+            let msg = match rt.clear_mobile_web_password() {
+                Ok(()) => {
+                    mc.reset_web_password_lockout();
+                    let snap = rt.snapshot();
+                    mc.on_runtime_snapshot(snap, &[]);
+                    if vi {
+                        "Đã tắt đăng nhập Web bằng mật khẩu cố định."
+                    } else {
+                        "Disabled fixed Web password login."
+                    }
+                    .to_string()
+                }
+                Err(e) => e,
+            };
+            let snap = rt.snapshot();
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_settings_mobile_web_password_input(SharedString::from(""));
+                ui.set_settings_feedback(SharedString::from(msg));
+                sync_runtime_projection(&ui, &snap, &pk, &md, &dbp);
+            }
+        });
+    }
     {
         let ui_weak = ui.as_weak();
         let rt = Arc::clone(&runtime);

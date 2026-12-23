@@ -135,6 +135,34 @@ pub fn sanitize_mobile_discovery_topic(raw: &str) -> String {
     }
 }
 
+pub fn generate_default_web_pc_id() -> String {
+    let host_part: String = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "pc".to_string())
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect();
+    let base = if host_part.is_empty() {
+        "pc".to_string()
+    } else {
+        host_part
+    };
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    format!("{}-{}", base, &suffix[..4])
+}
+
+pub fn sanitize_mobile_web_pc_id(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(32)
+        .collect()
+}
+
 pub fn sanitize_hhmm_time(raw: &str, fallback: &str) -> String {
     let trimmed = raw.trim();
     if let Some((hh, mm)) = trimmed.split_once(':') {
@@ -345,6 +373,11 @@ pub struct AppSettingsRecord {
     pub mobile_sync_mode: String,             // "cloudflare" | "tailscale"
     pub mobile_tunnel_key: String,            // auto-seeded 48 hex chars (192-bit)
     pub mobile_discovery_topic: String,       // auto-seeded bmdisc_<32hex>
+    // Fixed Web Login (PC ID + Password derived via PBKDF2-HMAC-SHA256; never stores plaintext password)
+    pub mobile_web_pc_id: String,
+    pub mobile_web_pass_topic: String,
+    pub mobile_web_pass_btun_key: String,
+    pub mobile_web_pass_proof_sha256: String,
     // Bridge V2 PC/Mobile Notification Center & Quiet Hours (`PC-NOTIF-08 / PC-NOTIF-09`)
     pub desktop_banner_enabled: bool,
     pub quiet_hours_enabled: bool,
@@ -396,6 +429,10 @@ impl Default for AppSettingsRecord {
             mobile_sync_mode: "cloudflare".to_string(),
             mobile_tunnel_key: String::new(),
             mobile_discovery_topic: String::new(),
+            mobile_web_pc_id: String::new(),
+            mobile_web_pass_topic: String::new(),
+            mobile_web_pass_btun_key: String::new(),
+            mobile_web_pass_proof_sha256: String::new(),
             desktop_banner_enabled: true,
             quiet_hours_enabled: false,
             quiet_hours_start: "23:00".to_string(),
@@ -4168,6 +4205,21 @@ impl StateStore {
                         rec.mobile_discovery_topic = sanitize_mobile_discovery_topic(&v);
                     }
                 }
+                "mobile_web_pc_id" => {
+                    let clean = sanitize_mobile_web_pc_id(&v);
+                    if clean.len() >= 3 {
+                        rec.mobile_web_pc_id = clean;
+                    }
+                }
+                "mobile_web_pass_topic" => {
+                    rec.mobile_web_pass_topic = v.trim().to_string();
+                }
+                "mobile_web_pass_btun_key" => {
+                    rec.mobile_web_pass_btun_key = v.trim().to_string();
+                }
+                "mobile_web_pass_proof_sha256" => {
+                    rec.mobile_web_pass_proof_sha256 = v.trim().to_ascii_lowercase();
+                }
                 "desktop_banner_enabled" => rec.desktop_banner_enabled = v != "false" && v != "0",
                 "quiet_hours_enabled" => rec.quiet_hours_enabled = v != "false" && v != "0",
                 "quiet_hours_start" => {
@@ -4225,6 +4277,18 @@ impl StateStore {
                 params![seeded, Utc::now().to_rfc3339()],
             );
             rec.mobile_discovery_topic = seeded;
+        }
+        if rec.mobile_web_pc_id.trim().len() < 3 {
+            let seeded = generate_default_web_pc_id();
+            let _ = conn.execute(
+                "INSERT INTO app_settings (key, value, updated_at)
+                 VALUES ('mobile_web_pc_id', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at",
+                params![seeded, Utc::now().to_rfc3339()],
+            );
+            rec.mobile_web_pc_id = seeded;
         }
         rec.mobile_sync_mode = sanitize_mobile_sync_mode(&rec.mobile_sync_mode);
         Ok(rec)
@@ -4425,9 +4489,16 @@ impl StateStore {
         } else {
             sanitize_mobile_discovery_topic(&rec.mobile_discovery_topic)
         };
+        let clean_web_pc_id = {
+            let c = sanitize_mobile_web_pc_id(&rec.mobile_web_pc_id);
+            if c.len() >= 3 { c } else { generate_default_web_pc_id() }
+        };
+        let clean_web_pass_topic = rec.mobile_web_pass_topic.trim().to_string();
+        let clean_web_pass_btun_key = rec.mobile_web_pass_btun_key.trim().to_string();
+        let clean_web_pass_proof = rec.mobile_web_pass_proof_sha256.trim().to_ascii_lowercase();
         let clean_qh_start = sanitize_hhmm_time(&rec.quiet_hours_start, "23:00");
         let clean_qh_end = sanitize_hhmm_time(&rec.quiet_hours_end, "07:00");
-        let pairs: [(&str, &str); 45] = [
+        let pairs: [(&str, &str); 49] = [
             ("language", rec.language.as_str()),
             ("startup_behavior", rec.startup_behavior.as_str()),
             ("last_active_page", last_page_str.as_str()),
@@ -4466,6 +4537,10 @@ impl StateStore {
             ("mobile_sync_mode", clean_sync_mode.as_str()),
             ("mobile_tunnel_key", clean_tunnel_key.as_str()),
             ("mobile_discovery_topic", clean_discovery_topic.as_str()),
+            ("mobile_web_pc_id", clean_web_pc_id.as_str()),
+            ("mobile_web_pass_topic", clean_web_pass_topic.as_str()),
+            ("mobile_web_pass_btun_key", clean_web_pass_btun_key.as_str()),
+            ("mobile_web_pass_proof_sha256", clean_web_pass_proof.as_str()),
             ("desktop_banner_enabled", if rec.desktop_banner_enabled { "true" } else { "false" }),
             ("quiet_hours_enabled", if rec.quiet_hours_enabled { "true" } else { "false" }),
             ("quiet_hours_start", clean_qh_start.as_str()),
@@ -4535,10 +4610,19 @@ impl StateStore {
             } else {
                 defaults.mobile_discovery_topic = generate_random_discovery_topic();
             }
+            defaults.mobile_web_pc_id = if cur.mobile_web_pc_id.trim().len() >= 3 {
+                cur.mobile_web_pc_id
+            } else {
+                generate_default_web_pc_id()
+            };
+            defaults.mobile_web_pass_topic = cur.mobile_web_pass_topic;
+            defaults.mobile_web_pass_btun_key = cur.mobile_web_pass_btun_key;
+            defaults.mobile_web_pass_proof_sha256 = cur.mobile_web_pass_proof_sha256;
         } else {
             defaults.mobile_ntfy_topic = generate_random_ntfy_topic();
             defaults.mobile_tunnel_key = generate_random_tunnel_key();
             defaults.mobile_discovery_topic = generate_random_discovery_topic();
+            defaults.mobile_web_pc_id = generate_default_web_pc_id();
         }
         Self::save_app_settings_with_conn(&mut conn, &defaults)?;
         Ok(defaults)

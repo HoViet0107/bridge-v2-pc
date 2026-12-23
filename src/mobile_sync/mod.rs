@@ -563,6 +563,8 @@ pub struct MobileSyncUiProjection {
     pub cloudflare_status: String,
     pub cloudflare_error: String,
     pub cloudflared_installed: bool,
+    pub web_pc_id: String,
+    pub web_password_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -625,6 +627,8 @@ struct HubState {
     seen_translation_errors: HashMap<String, String>,
     domain_revisions: std::collections::BTreeMap<String, u64>,
     sync_hub: crate::orchestration::v31_hardening::SyncHubState,
+    web_pass_failed_attempts: u32,
+    web_pass_locked_until_ms: i64,
 }
 
 struct ActiveDaemonInstance {
@@ -773,6 +777,8 @@ impl MobileSyncController {
                     command_journal: HashMap::new(),
                     device_views: HashMap::new(),
                 },
+                web_pass_failed_attempts: 0,
+                web_pass_locked_until_ms: 0,
             }),
             condvar: Condvar::new(),
             reconcile_lock: Mutex::new(()),
@@ -1017,7 +1023,7 @@ impl MobileSyncController {
     }
 
     pub fn publish_current_discovery(&self, explicit_host: Option<&str>) {
-        let (server, disc_topic, tunnel_key, host, boot_id) = {
+        let (server, disc_topic, tunnel_key, pass_topic, pass_btun_key, host, boot_id) = {
             let h = self.hub.lock().unwrap();
             let host_str = explicit_host
                 .map(ToString::to_string)
@@ -1026,11 +1032,13 @@ impl MobileSyncController {
                 h.latest_snap.app_settings.mobile_ntfy_server.clone(),
                 h.latest_snap.app_settings.mobile_discovery_topic.clone(),
                 h.latest_snap.app_settings.mobile_tunnel_key.clone(),
+                h.latest_snap.app_settings.mobile_web_pass_topic.clone(),
+                h.latest_snap.app_settings.mobile_web_pass_btun_key.clone(),
                 host_str,
                 self.server_boot_id.clone(),
             )
         };
-        if host.trim().is_empty() || disc_topic.trim().is_empty() || tunnel_key.trim().len() < 16 {
+        if host.trim().is_empty() {
             return;
         }
         let rec = tunnel::DiscoveryRecord {
@@ -1041,13 +1049,29 @@ impl MobileSyncController {
             ts: Utc::now().timestamp(),
             boot: boot_id,
         };
-        let Ok(envelope) = tunnel::encrypt_discovery_record(&tunnel_key, &rec) else {
-            return;
-        };
         let handle = self.runtime.tokio_handle();
-        handle.spawn(async move {
-            let _ = ntfy::publish_silent_discovery(server, disc_topic, envelope).await;
-        });
+        if !disc_topic.trim().is_empty() && tunnel_key.trim().len() >= 16 {
+            if let Ok(envelope) = tunnel::encrypt_discovery_record(&tunnel_key, &rec) {
+                let srv = server.clone();
+                handle.spawn(async move {
+                    let _ = ntfy::publish_silent_discovery(srv, disc_topic, envelope).await;
+                });
+            }
+        }
+        if !pass_topic.trim().is_empty() && pass_btun_key.trim().len() >= 32 {
+            if let Ok(envelope) = tunnel::encrypt_discovery_record(&pass_btun_key, &rec) {
+                let srv = server;
+                handle.spawn(async move {
+                    let _ = ntfy::publish_silent_discovery(srv, pass_topic, envelope).await;
+                });
+            }
+        }
+    }
+
+    pub fn reset_web_password_lockout(&self) {
+        let mut h = self.hub.lock().unwrap();
+        h.web_pass_failed_attempts = 0;
+        h.web_pass_locked_until_ms = 0;
     }
 
     fn reconcile_tunnel_supervisor(self: &Arc<Self>, actual_port: u16, sync_mode: &str) {
@@ -1665,6 +1689,19 @@ impl MobileSyncController {
             cloudflare_status: h.cloudflare_status.clone(),
             cloudflare_error: h.cloudflare_error.clone(),
             cloudflared_installed: h.cloudflared_installed,
+            web_pc_id: h.latest_snap.app_settings.mobile_web_pc_id.clone(),
+            web_password_enabled: !h
+                .latest_snap
+                .app_settings
+                .mobile_web_pass_proof_sha256
+                .trim()
+                .is_empty()
+                && !h
+                    .latest_snap
+                    .app_settings
+                    .mobile_web_pass_topic
+                    .trim()
+                    .is_empty(),
         }
     }
 
@@ -1940,11 +1977,12 @@ impl MobileSyncController {
         // Browser WebSocket/media/SSE APIs cannot attach custom headers, so `?tk=` is accepted ONLY on those 3 routes.
         let is_cf_req = is_cloudflare_proxied_request(&req.headers);
         if is_cf_req {
-            let (mode_ok, expected_key) = {
+            let (mode_ok, expected_key, pass_btun_key) = {
                 let h = self.hub.lock().unwrap();
                 (
                     h.sync_mode == "cloudflare",
                     h.latest_snap.app_settings.mobile_tunnel_key.clone(),
+                    h.latest_snap.app_settings.mobile_web_pass_btun_key.clone(),
                 )
             };
             let allow_query_tk = matches!(
@@ -1964,10 +2002,14 @@ impl MobileSyncController {
                     }
                 })
                 .unwrap_or("");
-            if !mode_ok
-                || expected_key.len() < 16
-                || !constant_time_eq(provided_key.as_bytes(), expected_key.as_bytes())
-            {
+            let matches_main_key = expected_key.len() >= 16
+                && constant_time_eq(provided_key.as_bytes(), expected_key.as_bytes());
+            let is_pair_post =
+                req.method.eq_ignore_ascii_case("POST") && req.path == "/api/v1/pair";
+            let matches_pass_key = is_pair_post
+                && pass_btun_key.len() >= 32
+                && constant_time_eq(provided_key.as_bytes(), pass_btun_key.as_bytes());
+            if !mode_ok || (!matches_main_key && !matches_pass_key) {
                 let _ = write_http_json(
                     &mut stream,
                     403,
@@ -1975,7 +2017,7 @@ impl MobileSyncController {
                     &json!({
                         "ok": false,
                         "error": "invalid_tunnel_key",
-                        "message": "Yêu cầu qua Cloudflare Tunnel thiếu hoặc sai X-Bridge-Tunnel-Key. Vui lòng quét lại mã QR trên PC."
+                        "message": "Yêu cầu qua Cloudflare Tunnel thiếu hoặc sai X-Bridge-Tunnel-Key. Vui lòng kiểm tra mật khẩu Web hoặc quét lại mã QR trên PC."
                     }),
                     cors_ref,
                 );
@@ -2378,6 +2420,12 @@ impl MobileSyncController {
             pin: String,
             #[serde(default)]
             device_name: String,
+            #[serde(default)]
+            auth_mode: String,
+            #[serde(default)]
+            pc_id: String,
+            #[serde(default)]
+            auth_proof: String,
         }
 
         let req: PairReq = match serde_json::from_slice(body) {
@@ -2405,6 +2453,8 @@ impl MobileSyncController {
             }
         };
 
+        let is_password_mode =
+            req.auth_mode.trim().eq_ignore_ascii_case("password") || !req.auth_proof.trim().is_empty();
         let now_ms = Utc::now().timestamp_millis();
         let pair_attempt = {
             let mut h = self.hub.lock().unwrap();
@@ -2415,7 +2465,95 @@ impl MobileSyncController {
                 .trim()
                 .eq_ignore_ascii_case("en");
 
-            if h.pairing.is_locked() {
+            if is_password_mode {
+                if h.web_pass_locked_until_ms > 0 && now_ms < h.web_pass_locked_until_ms {
+                    let wait_secs = ((h.web_pass_locked_until_ms - now_ms) + 999) / 1000;
+                    Err((
+                        429,
+                        "Too Many Requests",
+                        "password_locked",
+                        if vi {
+                            format!("Đăng nhập sai quá nhiều lần. Vui lòng thử lại sau {} giây.", wait_secs)
+                        } else {
+                            format!("Too many wrong password attempts. Try again in {}s.", wait_secs)
+                        },
+                    ))
+                } else {
+                    if h.web_pass_locked_until_ms > 0 && now_ms >= h.web_pass_locked_until_ms {
+                        h.web_pass_failed_attempts = 0;
+                        h.web_pass_locked_until_ms = 0;
+                    }
+                    let expected_pc_id = h.latest_snap.app_settings.mobile_web_pc_id.trim().to_ascii_lowercase();
+                    let expected_proof_hash = h.latest_snap.app_settings.mobile_web_pass_proof_sha256.trim().to_ascii_lowercase();
+                    if expected_proof_hash.len() != 64 {
+                        Err((
+                            401,
+                            "Unauthorized",
+                            "password_disabled",
+                            if vi {
+                                "Máy tính PC chưa đặt Mật khẩu Web cố định trong Cài đặt → 2. Kết nối.".to_string()
+                            } else {
+                                "Fixed Web Password is not configured on PC Settings.".to_string()
+                            },
+                        ))
+                    } else {
+                        let req_pc_id = tunnel::normalize_web_pc_id(&req.pc_id);
+                        let req_proof_hash = sha256_bytes(req.auth_proof.trim().as_bytes());
+                        let pc_ok = !expected_pc_id.is_empty() && req_pc_id == expected_pc_id;
+                        let proof_ok = !req.auth_proof.trim().is_empty()
+                            && constant_time_eq(req_proof_hash.as_bytes(), expected_proof_hash.as_bytes());
+                        if !pc_ok || !proof_ok {
+                            h.web_pass_failed_attempts = h.web_pass_failed_attempts.saturating_add(1);
+                            if h.web_pass_failed_attempts >= MAX_PAIRING_FAILED_ATTEMPTS {
+                                h.web_pass_locked_until_ms = now_ms + 60_000;
+                                Err((
+                                    429,
+                                    "Too Many Requests",
+                                    "password_locked",
+                                    if vi {
+                                        "Nhập sai mật khẩu 5 lần — tạm khóa đăng nhập 60 giây.".to_string()
+                                    } else {
+                                        "5 wrong password attempts — login locked for 60s.".to_string()
+                                    },
+                                ))
+                            } else {
+                                let rem = MAX_PAIRING_FAILED_ATTEMPTS.saturating_sub(h.web_pass_failed_attempts);
+                                Err((
+                                    401,
+                                    "Unauthorized",
+                                    "invalid_credentials",
+                                    if vi {
+                                        format!("Sai Mã PC hoặc mật khẩu (còn {} lần thử).", rem)
+                                    } else {
+                                        format!("Invalid PC ID or password ({} attempt(s) remaining).", rem)
+                                    },
+                                ))
+                            }
+                        } else {
+                            h.web_pass_failed_attempts = 0;
+                            h.web_pass_locked_until_ms = 0;
+                            let raw_token = format!(
+                                "bm_live_{}{}",
+                                Uuid::new_v4().simple(),
+                                Uuid::new_v4().simple()
+                            );
+                            let token_sha256 = sha256_bytes(raw_token.as_bytes());
+                            let device_id = format!("dev_{}", &Uuid::new_v4().simple().to_string()[..12]);
+                            let now_iso = Utc::now().to_rfc3339();
+                            let new_dev = PairedMobileDevice {
+                                device_id: device_id.clone(),
+                                device_name: clean_device_name,
+                                token_sha256,
+                                paired_at: now_iso.clone(),
+                                last_seen_at: now_iso,
+                            };
+                            let mut next_devices = h.paired_devices.clone();
+                            next_devices.push(new_dev);
+                            Ok((raw_token, device_id, next_devices))
+                        }
+                    }
+                }
+            } else if h.pairing.is_locked() {
                 Err((
                     429,
                     "Too Many Requests",
