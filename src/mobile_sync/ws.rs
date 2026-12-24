@@ -130,8 +130,19 @@ pub fn read_ws_frame<R: Read>(reader: &mut R) -> io::Result<WsFrame> {
     let mut frag_buf: Vec<u8> = Vec::new();
 
     loop {
-        let mut hdr = [0u8; 2];
-        reader.read_exact(&mut hdr)?;
+        // Read byte 0 using `read()` instead of `read_exact()` so a 500ms `SO_RCVTIMEO`
+        // idle timeout on a quiet socket never discards a partially received header byte.
+        let mut first = [0u8; 1];
+        let n = reader.read(&mut first)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "WebSocket stream closed",
+            ));
+        }
+        let mut second = [0u8; 1];
+        reader.read_exact(&mut second)?;
+        let hdr = [first[0], second[0]];
         let fin = (hdr[0] & 0x80) != 0;
         let opcode = hdr[0] & 0x0F;
         let masked = (hdr[1] & 0x80) != 0;

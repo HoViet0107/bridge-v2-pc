@@ -1000,6 +1000,8 @@ pub struct MobileSyncStateDto {
     pub v31_mode_suggestion: String,
     #[serde(default = "default_v31_survey_target")]
     pub v31_survey_target: String,
+    #[serde(default)]
+    pub group_history_has_more: bool,
 }
 
 fn default_v31_survey_target() -> String {
@@ -1025,6 +1027,7 @@ const MAX_MOBILE_PROJECT_TASKS: usize = 40;
 const MAX_MOBILE_FAVORITES: usize = 50;
 const MAX_MOBILE_SLOT_MESSAGES: usize = 16;
 const MAX_MOBILE_GROUP_MESSAGES: usize = 36;
+const MAX_MOBILE_HISTORY_WINDOW_BONUS: usize = 200;
 const INLINE_RECENT_CHAT_MSG_MAX_BYTES: usize = 20_480;
 const INLINE_RECENT_SECONDARY_SLOT_MSG_MAX_BYTES: usize = 3_072;
 const INLINE_OLDER_CHAT_MSG_MAX_BYTES: usize = 768;
@@ -1032,6 +1035,33 @@ const INLINE_STEP_EVIDENCE_MAX_BYTES: usize = 8_192;
 const INLINE_OLDER_STEP_EVIDENCE_MAX_BYTES: usize = 1_024;
 const INLINE_ARTIFACT_LIST_SUMMARY_MAX_BYTES: usize = 800;
 const MAX_MOBILE_ARTIFACTS_LIST: usize = 40;
+
+static MOBILE_HISTORY_WINDOW_BONUS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub fn mobile_history_window_bonus() -> usize {
+    MOBILE_HISTORY_WINDOW_BONUS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn bump_mobile_history_window_bonus(delta: usize) -> usize {
+    let mut cur = mobile_history_window_bonus();
+    loop {
+        let next = cur.saturating_add(delta).min(MAX_MOBILE_HISTORY_WINDOW_BONUS);
+        match MOBILE_HISTORY_WINDOW_BONUS.compare_exchange_weak(
+            cur,
+            next,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+pub fn reset_mobile_history_window_bonus() {
+    MOBILE_HISTORY_WINDOW_BONUS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
 
 pub fn is_internal_da2_audit_message(uid: &str, meta: &str, body: &str) -> bool {
     uid.starts_with("da2-audit:")
@@ -1066,7 +1096,16 @@ fn truncate_utf8_preview(s: &str, max_bytes: usize) -> (String, bool) {
             end = nl_pos;
         }
     }
-    (s[..end].to_string(), true)
+    let mut preview = s[..end].to_string();
+    // Close any unclosed fenced code block so collapsed Markdown previews never swallow subsequent UI text.
+    let fence_count = preview
+        .lines()
+        .filter(|line| line.trim_start().starts_with("```"))
+        .count();
+    if fence_count % 2 == 1 {
+        preview.push_str("\n```");
+    }
+    (preview, true)
 }
 
 fn is_vi_cfg(cfg: &AppSettingsRecord) -> bool {
@@ -5959,7 +5998,8 @@ fn project_slot_dto(
             sid != SlotId::Codex || !is_internal_da2_audit_message(&m.message_uid, &m.meta, &m.body)
         })
         .collect();
-    let start_idx = visible_msgs.len().saturating_sub(MAX_MOBILE_SLOT_MESSAGES);
+    let slot_cap = MAX_MOBILE_SLOT_MESSAGES.saturating_add(mobile_history_window_bonus());
+    let start_idx = visible_msgs.len().saturating_sub(slot_cap);
     let msg_slice = &visible_msgs[start_idx..];
     let slice_len = msg_slice.len();
     let messages: Vec<MobileMessageDto> = msg_slice
@@ -6226,7 +6266,10 @@ pub fn project_mobile_sync_state(
         }
     }
     raw_group.sort_by_key(|(_, m)| (m.created_at_ms, m.id));
-    let grp_start = raw_group.len().saturating_sub(MAX_MOBILE_GROUP_MESSAGES);
+    let grp_cap = MAX_MOBILE_GROUP_MESSAGES.saturating_add(mobile_history_window_bonus());
+    let grp_start = raw_group.len().saturating_sub(grp_cap);
+    let group_history_has_more =
+        grp_start > 0 || SlotId::ALL.iter().any(|&sid| snap.slot(sid).history_has_more);
     let grp_slice = &raw_group[grp_start..];
     let grp_len = grp_slice.len();
     let group_messages: Vec<MobileMessageDto> = grp_slice
@@ -8516,7 +8559,7 @@ pub fn project_mobile_sync_state(
         allow_subagent_direct_call: false,
         domain_revisions: {
             let mut revs = std::collections::BTreeMap::new();
-            for d in ["workflow", "chat", "grants", "artifacts", "commit"] {
+            for d in ["workflow", "chat", "grants", "artifacts", "commit", "quality"] {
                 revs.insert(d.to_string(), 1);
             }
             revs
@@ -8538,6 +8581,7 @@ pub fn project_mobile_sync_state(
         } else {
             snap.v31.survey_target.clone()
         },
+        group_history_has_more,
     }
 }
 

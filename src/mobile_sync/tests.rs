@@ -6727,6 +6727,348 @@ fn web_password_login_btun1_discovery_lockout_and_rotation() {
     let _ = std::fs::remove_file(db_path);
 }
 
+#[test]
+fn async_reply_milestone_domains_and_ws_read_safety() {
+    use super::dto::project_mobile_sync_state;
+    use super::resolve_full_translatable_text;
+    use crate::runtime::{LiveMessage, SlotId};
+    use crate::storage::MessageTranslationRecord;
+    use std::io::Cursor;
+
+    let (rt, store, db_path) = temp_mobile_env("web_sync_milestone_fix");
+    let ctrl = MobileSyncController::new(
+        Arc::clone(&rt),
+        store.clone(),
+        db_path.to_string_lossy().to_string(),
+    );
+    ctrl.set_test_tailscale_ip(None);
+    let port = ctrl
+        .reconcile_listener_with_settings(true, 0)
+        .expect("bind ephemeral loopback port");
+    rt.update_app_setting("mobile_sync_enabled", "true")
+        .expect("enable mobile sync in settings");
+    let pin = ctrl.ui_projection(false).pin_display.replace('-', "");
+    let (_, pair_val) = http_raw_request(
+        port,
+        "POST",
+        "/api/v1/pair",
+        None,
+        Some(&json!({ "pin": pin, "device_name": "iPhone Web Test" })),
+    );
+    let token = pair_val["token"].as_str().expect("pair token").to_string();
+
+    // 1. All 6 canonical domain_revisions must be initialized >= 1 in both projection and sync DTO
+    let init_dto = project_mobile_sync_state(
+        &ctrl.server_boot_id,
+        1,
+        &ctrl.pc_name,
+        "",
+        &db_path.to_string_lossy(),
+        &[],
+        &rt.snapshot(),
+        &ctrl.plan_cache,
+    );
+    for d in ["workflow", "chat", "grants", "artifacts", "commit", "quality"] {
+        assert!(
+            init_dto.domain_revisions.get(d).copied().unwrap_or(0) >= 1,
+            "domain {} must start >= 1",
+            d
+        );
+    }
+
+    // 2. Non-Codex slot (Hydrogen / Survey mode) reply completion must bump milestone_seq and deliver via /api/v1/sync
+    let mut snap1 = rt.snapshot();
+    snap1.slot_mut(SlotId::Hydrogen).messages.push(LiveMessage {
+        id: 101,
+        message_uid: "uid-h-user".into(),
+        native_turn_id: String::new(),
+        native_item_id: String::new(),
+        slot_id: "hydrogen".into(),
+        sender_kind: "you".into(),
+        author: "Bạn".into(),
+        model_badge: String::new(),
+        meta: String::new(),
+        body: "Khảo sát kiến trúc".into(),
+        provenance: "live".into(),
+        status: "completed".into(),
+        status_text: String::new(),
+        streaming: false,
+        seq_order: 1,
+        created_at_ms: 1_700_000_001_000,
+    });
+    snap1.slot_mut(SlotId::Hydrogen).messages.push(LiveMessage {
+        id: 102,
+        message_uid: "uid-h-agent".into(),
+        native_turn_id: String::new(),
+        native_item_id: String::new(),
+        slot_id: "hydrogen".into(),
+        sender_kind: "agent".into(),
+        author: "Hydrogen".into(),
+        model_badge: "gemini-4-hydrogen".into(),
+        meta: String::new(),
+        body: String::new(),
+        provenance: "live".into(),
+        status: "streaming".into(),
+        status_text: "Đang khảo sát...".into(),
+        streaming: true,
+        seq_order: 2,
+        created_at_ms: 1_700_000_001_500,
+    });
+    ctrl.on_runtime_snapshot(snap1.clone(), &[]);
+    let seq_streaming = ctrl.hub.lock().unwrap().seq_id;
+
+    // Complete Hydrogen reply (streaming -> false, full body)
+    let mut snap2 = snap1.clone();
+    if let Some(m) = snap2
+        .slot_mut(SlotId::Hydrogen)
+        .messages
+        .iter_mut()
+        .find(|m| m.id == 102)
+    {
+        m.streaming = false;
+        m.status = "completed".into();
+        m.status_text.clear();
+        m.body = "Kết quả khảo sát hoàn tất từ Hydrogen.".into();
+    }
+    ctrl.on_runtime_snapshot(snap2.clone(), &[]);
+    let (status, sync_val) = http_raw_request(
+        port,
+        "GET",
+        &format!("/api/v1/sync?since_seq={}", seq_streaming),
+        Some(&token),
+        None,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(sync_val["up_to_date"], json!(false));
+    assert!(sync_val["seq_id"].as_u64().unwrap() > seq_streaming);
+    let grp = sync_val["state"]["group_messages"].as_array().expect("group_messages");
+    assert!(grp.iter().any(|m| m["body"] == "Kết quả khảo sát hoàn tất từ Hydrogen."));
+
+    // 3. Async light_analyses & workflow_acceptances changes must bump milestone_seq
+    let seq_before_analysis = ctrl.hub.lock().unwrap().seq_id;
+    let mut snap3 = snap2.clone();
+    snap3.streamlined.light_analyses.insert(
+        "step:TASK-1".into(),
+        crate::runtime::streamlined_wf::LightAnalysisDto {
+            key: "step:TASK-1".into(),
+            target_kind: "step".into(),
+            agent_label: "Helium".into(),
+            status: "ready".into(),
+            analysis_vi: "Phân tích xong bước 1.".into(),
+            updated_at_label: "06:55".into(),
+        },
+    );
+    ctrl.on_runtime_snapshot(snap3.clone(), &[]);
+    let seq_after_analysis = ctrl.hub.lock().unwrap().seq_id;
+    assert!(seq_after_analysis > seq_before_analysis);
+
+    let mut snap4 = snap3.clone();
+    snap4.streamlined.workflow_acceptances.insert(
+        "TASK-1".into(),
+        crate::runtime::streamlined_wf::WorkflowAcceptanceState {
+            acceptance_mode: "dev_video".into(),
+            scenario_vi: "Test dev".into(),
+            selected_video_id: "v0_0000".into(),
+            status: "passed".into(),
+            active_slot_id: "carbon".into(),
+            progress_line: "Hoàn tất".into(),
+            report_markdown: "PASS 100%".into(),
+            verdict_summary_vi: "Đạt".into(),
+            evidence_files_count: 2,
+            tested_video_label: "0000.mp4".into(),
+            updated_at_label: "06:56".into(),
+        },
+    );
+    ctrl.on_runtime_snapshot(snap4, &[]);
+    assert!(ctrl.hub.lock().unwrap().seq_id > seq_after_analysis);
+
+    // 4. Truncated older message closes unclosed code fence & preserves full read_full_message + translation
+    let long_body = format!(
+        "Phần mở đầu báo cáo dài\n```rust\n{}\n```\nPHAN_CUOI_DUY_NHAT_998877",
+        "let x = 42; // dong ma rat dai de vuot nguong cat\n".repeat(45)
+    );
+    assert!(long_body.len() > 2_000);
+    let mut snap_long = rt.snapshot();
+    for i in 0..42u64 {
+        let is_target_old = i == 10;
+        let is_empty_uid = i == 11;
+        let body = if is_target_old || is_empty_uid {
+            long_body.clone()
+        } else {
+            format!("tin-nhan-{}", i)
+        };
+        snap_long.slot_mut(SlotId::Codex).messages.push(LiveMessage {
+            id: 500 + i,
+            message_uid: if is_empty_uid {
+                String::new()
+            } else {
+                format!("uid-long-{}", i)
+            },
+            native_turn_id: String::new(),
+            native_item_id: String::new(),
+            slot_id: "codex".into(),
+            sender_kind: "agent".into(),
+            author: "Codex".into(),
+            model_badge: "gpt-5".into(),
+            meta: String::new(),
+            body,
+            provenance: "live".into(),
+            status: "completed".into(),
+            status_text: String::new(),
+            streaming: false,
+            seq_order: i as i64,
+            created_at_ms: 1_700_000_010_000 + (i as i64 * 100),
+        });
+    }
+    snap_long.translations.insert(
+        "msg:codex:uid-long-10".into(),
+        MessageTranslationRecord {
+            source_key: "msg:codex:uid-long-10".into(),
+            source_hash: "h".into(),
+            translated_vi: "BAN_DICH_DAY_DU_CHUAN".into(),
+            updated_at: "2026-12-24T00:00:00Z".into(),
+        },
+    );
+    let dto_long = project_mobile_sync_state(
+        &ctrl.server_boot_id,
+        10,
+        &ctrl.pc_name,
+        "",
+        &db_path.to_string_lossy(),
+        &[],
+        &snap_long,
+        &ctrl.plan_cache,
+    );
+    assert!(dto_long.group_history_has_more);
+    assert_eq!(dto_long.group_messages.len(), 36);
+    let old_msg = dto_long
+        .group_messages
+        .iter()
+        .find(|m| m.message_uid == "uid-long-10")
+        .expect("uid-long-10 in group_messages");
+    assert!(old_msg.body_truncated);
+    let fence_count = old_msg
+        .body
+        .lines()
+        .filter(|l| l.trim_start().starts_with("```"))
+        .count();
+    assert_eq!(fence_count % 2, 0, "Truncated preview must close open code fences");
+
+    // Verify resolve_full_translatable_text returns full untruncated body (not preview)
+    let resolved_tr = resolve_full_translatable_text(
+        &snap_long,
+        &store,
+        "",
+        "msg:codex:uid-long-10",
+        &json!({ "slot_id": "codex", "message_uid": "uid-long-10", "message_id": 510 }),
+        &old_msg.body,
+    );
+    assert!(resolved_tr.contains("PHAN_CUOI_DUY_NHAT_998877"));
+
+    // Verify load_older_history group window bonus expands group_messages beyond 36
+    let prev_len = dto_long.group_messages.len();
+    let next_bonus = super::dto::bump_mobile_history_window_bonus(40);
+    assert!(next_bonus >= 40);
+    let dto_expanded = project_mobile_sync_state(
+        &ctrl.server_boot_id,
+        11,
+        &ctrl.pc_name,
+        "",
+        &db_path.to_string_lossy(),
+        &[],
+        &snap_long,
+        &ctrl.plan_cache,
+    );
+    assert!(dto_expanded.group_messages.len() > prev_len);
+    assert_eq!(dto_expanded.group_messages.len(), 42);
+    let empty_uid_msg = dto_expanded
+        .group_messages
+        .iter()
+        .find(|m| m.id == 511)
+        .expect("empty uid msg");
+    assert_eq!(empty_uid_msg.message_uid, "511");
+
+    // 5. Verify ws.rs read_ws_frame properly decodes a valid masked client text frame
+    let payload = br#"{"type":"ping"}"#;
+    let mask = [0x11u8, 0x22, 0x33, 0x44];
+    let mut raw_ws = vec![0x81u8, 0x80u8 | payload.len() as u8];
+    raw_ws.extend_from_slice(&mask);
+    for (i, b) in payload.iter().enumerate() {
+        raw_ws.push(b ^ mask[i & 3]);
+    }
+    let mut cursor = Cursor::new(raw_ws);
+    match read_ws_frame(&mut cursor).expect("decode masked ws frame") {
+        WsFrame::Text(txt) => assert_eq!(txt, r#"{"type":"ping"}"#),
+        other => panic!("unexpected frame: {:?}", other),
+    }
+
+    ctrl.shutdown();
+    rt.shutdown_all();
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[test]
+fn read_full_message_prefers_slot_handles_empty_uid_and_sqlite_fallback() {
+    use crate::runtime::SlotId;
+    use crate::storage::PersistedMessageRecord;
+
+    let (rt, store, db_path) = temp_mobile_env("read_full_msg_fix");
+    let ctrl = MobileSyncController::new(
+        Arc::clone(&rt),
+        store.clone(),
+        db_path.to_string_lossy().to_string(),
+    );
+    let long_tail = "TAIL_MARKER_COMPLETE_XYZ123";
+    let full_text = format!("{}\n{}", "Chi tiết dài ".repeat(200), long_tail);
+    let sess_id = "sess-hist-001";
+    store
+        .upsert_conversation_message(&PersistedMessageRecord {
+            provider: "agy".into(),
+            native_session_id: sess_id.into(),
+            slot_id: "carbon".into(),
+            message_uid: "sqlite-old-uid".into(),
+            native_turn_id: String::new(),
+            native_item_id: String::new(),
+            operation_id: String::new(),
+            role: "agent".into(),
+            author: "Carbon".into(),
+            meta: String::new(),
+            content_md: full_text.clone(),
+            seq_order: 1,
+            status: "completed".into(),
+            provenance: "native".into(),
+            created_at: "2026-12-24T00:00:00Z".into(),
+        })
+        .expect("insert sqlite message");
+
+    // Seed RAM with an active carbon session so SQLite fallback uses `s.provider` ("agy")
+    rt.set_slot_connected_for_test(SlotId::Carbon, sess_id);
+    let res = ctrl.dispatch_action_inner(
+        "dev-test",
+        "read_full_message",
+        &json!({ "slot_id": "carbon", "message_uid": "sqlite-old-uid" }),
+    );
+    let (_, data) = res.expect("sqlite fallback read_full_message");
+    let data = data.expect("data payload");
+    assert_eq!(data["message_uid"], "sqlite-old-uid");
+    assert!(data["body"].as_str().unwrap().contains(long_tail));
+
+    // Confirm `translate_text` resolves full body from SQLite too
+    let resolved = super::resolve_full_translatable_text(
+        &rt.snapshot(),
+        &store,
+        "",
+        "msg:carbon:sqlite-old-uid",
+        &json!({ "slot_id": "carbon", "message_uid": "sqlite-old-uid" }),
+        "truncated preview",
+    );
+    assert!(resolved.contains(long_tail));
+
+    ctrl.shutdown();
+    rt.shutdown_all();
+    let _ = std::fs::remove_file(db_path);
+}
+
 
 
 

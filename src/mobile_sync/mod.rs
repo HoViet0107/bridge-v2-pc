@@ -131,17 +131,26 @@ fn compute_milestone_fingerprint(snap: &RuntimeSnapshot) -> u64 {
         sv.active_session_id.hash(&mut h);
         sv.selected_session_id.hash(&mut h);
         sv.error.hash(&mut h);
+        sv.history_loading.hash(&mut h);
+        sv.history_has_more.hash(&mut h);
         sv.messages.len().hash(&mut h);
-        if let Some(last) = sv.messages.last() {
-            last.id.hash(&mut h);
-            last.sender_kind.hash(&mut h);
-            last.status.hash(&mut h);
-            last.streaming.hash(&mut h);
-            if !last.streaming && sid == SlotId::Codex {
-                last.body.len().hash(&mut h);
+        for m in sv.messages.iter().rev().take(3) {
+            m.id.hash(&mut h);
+            m.sender_kind.hash(&mut h);
+            m.status.hash(&mut h);
+            m.streaming.hash(&mut h);
+            if !m.streaming {
+                m.body.len().hash(&mut h);
             }
         }
     }
+    snap.quota_refreshing.hash(&mut h);
+    snap.codex_env.refreshing_sessions.hash(&mut h);
+    snap.agy_env.refreshing_sessions.hash(&mut h);
+    snap.codex_env.discovered_sessions.len().hash(&mut h);
+    snap.agy_env.discovered_sessions.len().hash(&mut h);
+    snap.v31.next_context_seq.hash(&mut h);
+    dto::mobile_history_window_bonus().hash(&mut h);
     let ctrl = &snap.orchestration.control;
     format!("{:?}", ctrl.control_state).hash(&mut h);
     format!("{:?}", ctrl.execution_mode).hash(&mut h);
@@ -270,6 +279,30 @@ fn compute_milestone_fingerprint(snap: &RuntimeSnapshot) -> u64 {
     }
     snap.streamlined.dismissed_commits.len().hash(&mut h);
     snap.streamlined.dismissed_replans.len().hash(&mut h);
+    snap.streamlined.light_analyses.len().hash(&mut h);
+    for (k, v) in &snap.streamlined.light_analyses {
+        k.hash(&mut h);
+        v.status.hash(&mut h);
+        v.analysis_vi.len().hash(&mut h);
+        v.updated_at_label.hash(&mut h);
+    }
+    snap.streamlined.workflow_acceptances.len().hash(&mut h);
+    for (k, v) in &snap.streamlined.workflow_acceptances {
+        k.hash(&mut h);
+        v.status.hash(&mut h);
+        v.selected_video_id.hash(&mut h);
+        v.progress_line.hash(&mut h);
+        v.verdict_summary_vi.len().hash(&mut h);
+        v.report_markdown.len().hash(&mut h);
+        v.evidence_files_count.hash(&mut h);
+        v.updated_at_label.hash(&mut h);
+    }
+    snap.streamlined.rejected_permissions.len().hash(&mut h);
+    for (k, v) in &snap.streamlined.rejected_permissions {
+        k.hash(&mut h);
+        v.rejected_items_summary.len().hash(&mut h);
+        v.rejected_at_ms.hash(&mut h);
+    }
     h.finish()
 }
 
@@ -687,6 +720,7 @@ impl MobileSyncController {
         store: StateStore,
         state_db_path: String,
     ) -> Arc<Self> {
+        dto::reset_mobile_history_window_bonus();
         let initial_snap = runtime.snapshot_arc();
         let codex_msgs = &initial_snap.slot(SlotId::Codex).messages;
         let initial_harvest_key = (
@@ -3768,11 +3802,19 @@ impl MobileSyncController {
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                let text = payload
+                let raw_text = payload
                     .get("text")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                let text = resolve_full_translatable_text(
+                    &snap,
+                    &self.store,
+                    &ws,
+                    &source_key,
+                    payload,
+                    &raw_text,
+                );
                 if source_key.is_empty() || text.trim().is_empty() {
                     return Err("Thiếu source_key hoặc nội dung cần dịch.".into());
                 }
@@ -3787,8 +3829,29 @@ impl MobileSyncController {
                 ))
             }
             "load_older_history" => {
-                let slot = Self::parse_slot_arg(payload, "slot_id")?;
-                rt.load_older_history(slot);
+                let target_raw = payload
+                    .get("slot_id")
+                    .or_else(|| payload.get("target"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let is_group = target_raw.is_empty()
+                    || target_raw.eq_ignore_ascii_case("group")
+                    || target_raw.eq_ignore_ascii_case("general");
+                if is_group {
+                    for &sid in &SlotId::ALL {
+                        if snap.slot(sid).history_has_more
+                            || !snap.slot(sid).active_session_id.is_empty()
+                        {
+                            rt.load_older_history(sid);
+                        }
+                    }
+                    dto::bump_mobile_history_window_bonus(40);
+                } else {
+                    let slot = Self::parse_slot_arg(payload, "slot_id")?;
+                    rt.load_older_history(slot);
+                    dto::bump_mobile_history_window_bonus(32);
+                }
                 Ok(("Đang tải lịch sử cũ hơn...".into(), None))
             }
 
@@ -4099,48 +4162,90 @@ impl MobileSyncController {
                     .get("message_id")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let mut found: Option<(String, String, String)> = None;
+                let preferred_slot = payload
+                    .get("slot_id")
+                    .and_then(Value::as_str)
+                    .and_then(SlotId::from_id_str);
+                let mut slot_order: Vec<SlotId> = Vec::with_capacity(SlotId::ALL.len());
+                if let Some(ps) = preferred_slot {
+                    slot_order.push(ps);
+                }
                 for &sid in &SlotId::ALL {
-                    if let Some(m) = snap.slot(sid).messages.iter().find(|m| {
-                        (!target_uid.is_empty() && m.message_uid == target_uid)
+                    if Some(sid) != preferred_slot {
+                        slot_order.push(sid);
+                    }
+                }
+                let mut found: Option<(String, String, String)> = None;
+                for sid in &slot_order {
+                    if let Some(m) = snap.slot(*sid).messages.iter().find(|m| {
+                        (!target_uid.is_empty()
+                            && (m.message_uid == target_uid || m.id.to_string() == target_uid))
                             || (target_id > 0 && m.id == target_id)
                     }) {
-                        let clean = if sid == SlotId::Codex && m.body.contains("bridge-plan") {
+                        let clean = if *sid == SlotId::Codex && m.body.contains("bridge-plan") {
                             crate::orchestration::plan::extract_plan_from_markdown(&m.body, &ws).0
                         } else {
                             m.body.clone()
                         };
-                        let tr_key = if !m.message_uid.is_empty() {
-                            format!("msg:{}", m.message_uid)
+                        let uid_part = if m.message_uid.is_empty() {
+                            m.id.to_string()
                         } else {
-                            format!("msg:{}:{}", sid.id_str(), m.id)
+                            m.message_uid.clone()
                         };
+                        let canonical_key = format!("msg:{}:{}", sid.id_str(), uid_part);
+                        let legacy_key = format!("msg:{}", m.message_uid);
                         let tr = snap
                             .translations
-                            .get(&tr_key)
+                            .get(&canonical_key)
+                            .or_else(|| {
+                                if !m.message_uid.is_empty() {
+                                    snap.translations.get(&legacy_key)
+                                } else {
+                                    None
+                                }
+                            })
                             .map(|r| r.translated_vi.clone())
                             .unwrap_or_default();
-                        found = Some((m.message_uid.clone(), clean, tr));
+                        found = Some((uid_part, clean, tr));
                         break;
                     }
                 }
                 if found.is_none() && !target_uid.is_empty() {
-                    for &sid in &SlotId::ALL {
-                        let sess_id = {
-                            let s = snap.slot(sid);
-                            if !s.active_session_id.is_empty() {
-                                &s.active_session_id
-                            } else {
-                                &s.selected_session_id
-                            }
+                    for sid in &slot_order {
+                        let s = snap.slot(*sid);
+                        let sess_id = if !s.active_session_id.is_empty() {
+                            &s.active_session_id
+                        } else {
+                            &s.selected_session_id
                         };
                         if let Ok(rows) = self.store.load_conversation_messages(
-                            sid.default_provider().as_str(),
+                            s.provider.as_str(),
                             sess_id,
-                            500,
+                            2000,
                         ) {
                             if let Some(r) = rows.into_iter().find(|r| r.message_uid == target_uid) {
-                                found = Some((r.message_uid, r.content_md, String::new()));
+                                let clean = if *sid == SlotId::Codex
+                                    && r.role == "agent"
+                                    && r.content_md.contains("bridge-plan")
+                                {
+                                    crate::orchestration::plan::extract_plan_from_markdown(
+                                        &r.content_md,
+                                        &ws,
+                                    )
+                                    .0
+                                } else {
+                                    r.content_md
+                                };
+                                let canonical_key =
+                                    format!("msg:{}:{}", sid.id_str(), r.message_uid);
+                                let legacy_key = format!("msg:{}", r.message_uid);
+                                let tr = snap
+                                    .translations
+                                    .get(&canonical_key)
+                                    .or_else(|| snap.translations.get(&legacy_key))
+                                    .map(|rec| rec.translated_vi.clone())
+                                    .unwrap_or_default();
+                                found = Some((r.message_uid, clean, tr));
                                 break;
                             }
                         }
@@ -4149,10 +4254,15 @@ impl MobileSyncController {
                 let Some((uid, body, tr_vi)) = found else {
                     return Err("Không tìm thấy tin nhắn đầy đủ trong bộ nhớ hoặc lịch sử SQLite.".into());
                 };
+                let resp_uid = if uid.is_empty() {
+                    target_uid.to_string()
+                } else {
+                    uid
+                };
                 Ok((
                     "Đã tải đầy đủ nội dung tin nhắn.".into(),
                     Some(json!({
-                        "message_uid": uid,
+                        "message_uid": resp_uid,
                         "body": body,
                         "translated_vi": tr_vi
                     })),
@@ -5787,10 +5897,20 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, String
         query.insert(url_decode_component(k), url_decode_component(v));
     }
 
-    let mut headers = HashMap::new();
+    let mut headers: HashMap<String, String> = HashMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            headers
+                .entry(key)
+                .and_modify(|existing| {
+                    if !existing.is_empty() && !val.is_empty() {
+                        existing.push_str(", ");
+                    }
+                    existing.push_str(val);
+                })
+                .or_insert_with(|| val.to_string());
         }
     }
 
@@ -5907,4 +6027,131 @@ fn resolve_luna_available_for_mobile(rt: &RuntimeManager, payload: &Value) -> bo
 #[cfg(not(test))]
 fn resolve_luna_available_for_mobile(rt: &RuntimeManager, _payload: &Value) -> bool {
     rt.v31_is_luna_low_runtime_available()
+}
+
+/// Resolves the full untruncated message or workflow report body on PC before translation,
+/// ensuring truncated previews sent by mobile clients are never translated in place of full text.
+fn resolve_full_translatable_text(
+    snap: &RuntimeSnapshot,
+    store: &StateStore,
+    ws: &str,
+    source_key: &str,
+    payload: &Value,
+    fallback_text: &str,
+) -> String {
+    if let Some(rest) = source_key.strip_prefix("msg:") {
+        let (key_slot, key_uid) = match rest.split_once(':') {
+            Some((s, u)) => (SlotId::from_id_str(s.trim()), u.trim()),
+            None => (None, rest.trim()),
+        };
+        let preferred_slot = key_slot.or_else(|| {
+            payload
+                .get("slot_id")
+                .and_then(Value::as_str)
+                .and_then(SlotId::from_id_str)
+        });
+        let target_uid = payload
+            .get("message_uid")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key_uid);
+        let target_id = payload
+            .get("message_id")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if !target_uid.is_empty() || target_id > 0 {
+            let mut slot_order: Vec<SlotId> = Vec::with_capacity(SlotId::ALL.len());
+            if let Some(ps) = preferred_slot {
+                slot_order.push(ps);
+            }
+            for &sid in &SlotId::ALL {
+                if Some(sid) != preferred_slot {
+                    slot_order.push(sid);
+                }
+            }
+            for sid in &slot_order {
+                if let Some(m) = snap.slot(*sid).messages.iter().find(|m| {
+                    (!target_uid.is_empty()
+                        && (m.message_uid == target_uid || m.id.to_string() == target_uid))
+                        || (target_id > 0 && m.id == target_id)
+                }) {
+                    let clean = if *sid == SlotId::Codex && m.body.contains("bridge-plan") {
+                        crate::orchestration::plan::extract_plan_from_markdown(&m.body, ws).0
+                    } else {
+                        m.body.clone()
+                    };
+                    if !clean.trim().is_empty() {
+                        return clean;
+                    }
+                }
+            }
+            if !target_uid.is_empty() {
+                for sid in &slot_order {
+                    let s = snap.slot(*sid);
+                    let sess_id = if !s.active_session_id.is_empty() {
+                        &s.active_session_id
+                    } else {
+                        &s.selected_session_id
+                    };
+                    if let Ok(rows) =
+                        store.load_conversation_messages(s.provider.as_str(), sess_id, 2000)
+                    {
+                        if let Some(r) = rows.into_iter().find(|r| r.message_uid == target_uid) {
+                            let clean = if *sid == SlotId::Codex
+                                && r.role == "agent"
+                                && r.content_md.contains("bridge-plan")
+                            {
+                                crate::orchestration::plan::extract_plan_from_markdown(
+                                    &r.content_md,
+                                    ws,
+                                )
+                                .0
+                            } else {
+                                r.content_md
+                            };
+                            if !clean.trim().is_empty() {
+                                return clean;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some(att_id) = source_key.strip_prefix("ev_att:") {
+        let att_id = att_id.trim();
+        if let Some(att) = snap
+            .orchestration
+            .attempts
+            .iter()
+            .find(|a| a.attempt_id == att_id)
+        {
+            let full = if !att.outcome_summary.trim().is_empty() {
+                &att.outcome_summary
+            } else {
+                &att.error_detail
+            };
+            if !full.trim().is_empty() {
+                return full.clone();
+            }
+        }
+    } else if let Some(op_id) = source_key.strip_prefix("ev:") {
+        let op_id = op_id.trim();
+        if let Some(op) = snap
+            .orchestration
+            .operations
+            .iter()
+            .find(|o| o.operation_id == op_id)
+        {
+            let full = if !op.evidence_summary.trim().is_empty() {
+                &op.evidence_summary
+            } else {
+                &op.blocker_reason
+            };
+            if !full.trim().is_empty() {
+                return full.clone();
+            }
+        }
+    }
+    fallback_text.to_string()
 }
