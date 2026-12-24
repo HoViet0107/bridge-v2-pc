@@ -1,4 +1,5 @@
 pub mod bridge_docs;
+pub mod chat_images;
 pub mod commit_luna;
 pub mod streamlined_wf;
 pub mod v31_ops;
@@ -7686,7 +7687,27 @@ fn dispatch_direct_turn_with_handles(
             if eval.outcome != PermissionOutcome::Allowed {
                 return Err(eval.explanation);
             }
-            let ctx = g.try_begin_turn(slot_id, &prompt, pre_seq_seed)?;
+            let mut ctx = g.try_begin_turn(slot_id, &prompt, pre_seq_seed)?;
+            if let Some(ref cm) = ctx_meta {
+                if !cm.images.is_empty() {
+                    let ids: Vec<String> = cm.images.iter().map(|i| i.image_id.clone()).collect();
+                    ctx.user_record.meta =
+                        crate::runtime::chat_images::append_chat_images_to_meta(
+                            &ctx.user_record.meta,
+                            &ids,
+                        );
+                    let user_uid_match = ctx.user_record.message_uid.clone();
+                    if let Some(lm) = g
+                        .snapshot
+                        .slot_mut(slot_id)
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.message_uid == user_uid_match)
+                    {
+                        lm.meta = ctx.user_record.meta.clone();
+                    }
+                }
+            }
             if mark_codex_delegation && slot_id == SlotId::Codex {
                 g.delegation_pending_ops.insert(ctx.op_id.clone());
             }
@@ -7859,6 +7880,24 @@ fn dispatch_direct_turn_with_handles(
             };
 
             let effective_wire_prompt = wire_prompt_override.unwrap_or_else(|| prompt_clean.clone());
+            let (codex_image_paths, agy_image_pairs): (Vec<String>, Vec<(String, String)>) = ctx_meta
+                .as_ref()
+                .map(|cm| {
+                    let paths = cm
+                        .images
+                        .iter()
+                        .take(crate::runtime::chat_images::MAX_CHAT_IMAGES_PER_MESSAGE)
+                        .map(|i| i.abs_path.clone())
+                        .collect();
+                    let pairs = cm
+                        .images
+                        .iter()
+                        .take(crate::runtime::chat_images::MAX_CHAT_IMAGES_PER_MESSAGE)
+                        .map(|i| (i.mime_type.clone(), i.abs_path.clone()))
+                        .collect();
+                    (paths, pairs)
+                })
+                .unwrap_or_default();
 
             #[cfg(test)]
             let test_override = direct_test_fn.map(|tfn| {
@@ -7876,8 +7915,9 @@ fn dispatch_direct_turn_with_handles(
                 match guard.as_mut() {
                     Some(SlotHandle::Codex(conn)) => {
                         // AAH-R10: Never auto-switch or override Codex's native thread model/effort!
-                        conn.send_message(
+                        conn.send_message_with_images(
                             &effective_wire_prompt,
+                            &codex_image_paths,
                             None,
                             None,
                             cached_quota.as_ref(),
@@ -7932,8 +7972,9 @@ fn dispatch_direct_turn_with_handles(
                             "DirectManualChat",
                             lang_vi_direct,
                         );
-                        conn.send_message(
+                        conn.send_message_with_images(
                             &effective_wire_prompt,
+                            &agy_image_pairs,
                             resolved_eff.as_deref(),
                             &direct_policy,
                             None,
@@ -8114,6 +8155,16 @@ fn dispatch_direct_turn_with_handles(
                                 .latest_git_head_by_project
                                 .insert(meta.project_key.clone(), observed_short_git_head.clone());
                         }
+                        let prompt_for_ledger = if meta.images.is_empty() {
+                            meta.visible_prompt
+                        } else {
+                            let refs: Vec<&str> = meta
+                                .images
+                                .iter()
+                                .map(|i| i.rel_path.as_str())
+                                .collect();
+                            format!("{} (Ảnh đính kèm: {})", meta.visible_prompt, refs.join(", "))
+                        };
                         let entry = crate::orchestration::v31_hardening::ProjectContextEntry {
                             seq,
                             project_key: meta.project_key.clone(),
@@ -8123,7 +8174,7 @@ fn dispatch_direct_turn_with_handles(
                             source_session_id: dispatched_session_id.clone(),
                             actor_label: meta.actor_label,
                             user_prompt: crate::runtime::v31_ops::smart_preserve_head_and_conclusion(
-                                &meta.visible_prompt,
+                                &prompt_for_ledger,
                                 800,
                             ),
                             summary_body: crate::runtime::v31_ops::smart_preserve_head_and_conclusion(
@@ -17220,12 +17271,21 @@ fn reconcile_history_messages(
     let now_str = Utc::now().to_rfc3339();
 
     for (idx, hm) in native_items.into_iter().enumerate() {
-        let norm_role = if hm.sender_kind == "you" {
+        let norm_body = hm.body.trim();
+        let is_machine_prompt = hm.sender_kind == "you"
+            && crate::mobile_sync::dto::is_internal_bridge_machine_prompt("", "", norm_body);
+        let norm_role = if is_machine_prompt {
+            "bridge"
+        } else if hm.sender_kind == "you" {
             "you"
         } else {
             "agent"
         };
-        let norm_body = hm.body.trim();
+        let norm_clean_user = if norm_role == "you" {
+            crate::mobile_sync::dto::clean_visible_user_message_body(norm_body)
+        } else {
+            String::new()
+        };
         let uid = if !hm.native_item_id.is_empty() {
             format!("nat:{}:{}:{}", provider, session_id, hm.native_item_id)
         } else {
@@ -17256,7 +17316,12 @@ fn reconcile_history_messages(
                     continue;
                 }
                 let m = &existing[i];
-                if m.sender_kind == norm_role && m.body.trim() == norm_body {
+                let body_matches = m.body.trim() == norm_body
+                    || (norm_role == "you"
+                        && m.sender_kind == "you"
+                        && crate::mobile_sync::dto::clean_visible_user_message_body(&m.body)
+                            == norm_clean_user);
+                if m.sender_kind == norm_role && body_matches {
                     matched_idx = Some(i);
                     local_scan_idx = i + 1;
                     break;
@@ -17281,7 +17346,9 @@ fn reconcile_history_messages(
                 "Native History".to_string()
             }
         });
-        let author = if norm_role == "you" {
+        let author = if norm_role == "bridge" {
+            "Bridge Orchestrator".to_string()
+        } else if norm_role == "you" {
             "You (Product Authority)".to_string()
         } else {
             slot_id.display_name().to_string()

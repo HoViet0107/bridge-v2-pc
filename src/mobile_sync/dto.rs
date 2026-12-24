@@ -108,6 +108,14 @@ pub struct MobilePlanCardDto {
     pub acceptance_scenario_vi: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileChatImageDto {
+    pub image_id: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub download_url: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MobileMessageDto {
     pub id: u64,
@@ -166,6 +174,8 @@ pub struct MobileMessageDto {
     pub body_truncated: bool,
     #[serde(default)]
     pub full_body_bytes: usize,
+    #[serde(default)]
+    pub images: Vec<MobileChatImageDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1074,6 +1084,78 @@ pub fn is_internal_da2_audit_message(uid: &str, meta: &str, body: &str) -> bool 
     uid.starts_with("da2-audit:")
         || meta.starts_with("DA2 Permission Audit")
         || body.trim_start().starts_with("**[DA2 Permission Review")
+}
+
+/// Returns `true` for internal Bridge machine prompts that must never appear as human bubbles in `Kênh Chung`.
+pub fn is_internal_bridge_machine_prompt(uid: &str, meta: &str, body: &str) -> bool {
+    if is_internal_da2_audit_message(uid, meta, body) {
+        return true;
+    }
+    let trimmed = body.trim_start();
+    const MACHINE_PREFIXES: &[&str] = &[
+        "[Bridge Governance v",
+        "[Bridge V2 ·",
+        "[ Bridge V2",
+        "[KIỂM THỬ NGHIỆM THU",
+        "[PHÂN TÍCH LƯỢT",
+        "[PHÂN TÍCH BƯỚC",
+        "[ĐIỀU CHỈNH KẾ HOẠCH QUY TRÌNH",
+        "**[DA2 Permission Review",
+    ];
+    MACHINE_PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+/// Strips wire-only context / handover / mode / image-path headers when native session replay
+/// surfaces them inside a `"you"` message.
+pub fn clean_visible_user_message_body(body: &str) -> String {
+    let mut cur = body.trim_start();
+    loop {
+        let before = cur;
+        if cur.starts_with("[VAI TRÒ: CARBON COORDINATOR — CHỈ ĐỌC]") {
+            if let Some(pos) = cur.find("\n\n") {
+                cur = cur[pos + 2..].trim_start();
+            }
+        }
+        if cur.starts_with("[BÀN GIAO NGỮ CẢNH ĐIỀU PHỐI") {
+            if let Some(pos) = cur.find("[KẾT THÚC BÀN GIAO]") {
+                cur = cur[pos + "[KẾT THÚC BÀN GIAO]".len()..].trim_start();
+            }
+        }
+        if cur.starts_with("[SỔ NGỮ CẢNH CHUNG DỰ ÁN")
+            || cur.starts_with("[NGỮ CẢNH KHẢO SÁT")
+            || cur.starts_with("[SHARED PROJECT CONTEXT")
+        {
+            if let Some(pos) = cur.find("[KẾT THÚC NGỮ CẢNH KẾ THỪA]") {
+                cur = cur[pos + "[KẾT THÚC NGỮ CẢNH KẾ THỪA]".len()..].trim_start();
+            } else if let Some(pos) = cur.find("[END INHERITED CONTEXT]") {
+                cur = cur[pos + "[END INHERITED CONTEXT]".len()..].trim_start();
+            }
+        }
+        if cur.starts_with("[ĐÍNH KÈM ẢNH TỪ NGƯỜI DÙNG") {
+            if let Some(pos) = cur.find("[KẾT THÚC ĐÍNH KÈM ẢNH]") {
+                cur = cur[pos + "[KẾT THÚC ĐÍNH KÈM ẢNH]".len()..].trim_start();
+            }
+        }
+        if cur.starts_with("[CHẾ ĐỘ: ") {
+            let search_cap = cur.len().min(420);
+            let mut end = search_cap;
+            while end > 0 && !cur.is_char_boundary(end) {
+                end -= 1;
+            }
+            if let Some(pos) = cur[..end].find("]\n\n") {
+                cur = cur[pos + 3..].trim_start();
+            }
+        }
+        if cur == before {
+            break;
+        }
+    }
+    let cleaned = cur.trim();
+    if cleaned.is_empty() {
+        body.trim().to_string()
+    } else {
+        cleaned.to_string()
+    }
 }
 
 pub fn format_task_created_short_label(rfc3339: &str) -> String {
@@ -5810,6 +5892,8 @@ pub(crate) fn project_message_dto(
         } else {
             crate::orchestration::plan::extract_plan_from_markdown(&m.body, active_ws)
         }
+    } else if m.sender_kind == "you" {
+        (clean_visible_user_message_body(&m.body), None)
     } else {
         (m.body.clone(), None)
     };
@@ -5894,6 +5978,17 @@ pub(crate) fn project_message_dto(
         }
     }
 
+    let images: Vec<MobileChatImageDto> =
+        crate::runtime::chat_images::parse_chat_image_ids_from_meta(&m.meta)
+            .into_iter()
+            .map(|id| MobileChatImageDto {
+                file_name: id.clone(),
+                mime_type: crate::runtime::chat_images::mime_from_image_ext(&id).to_string(),
+                download_url: format!("/api/v1/chat-image?id={}", id),
+                image_id: id,
+            })
+            .collect();
+
     MobileMessageDto {
         id: m.id,
         message_uid: uid_part,
@@ -5931,6 +6026,7 @@ pub(crate) fn project_message_dto(
         report_verdict_tone: report_sum.verdict_tone,
         body_truncated,
         full_body_bytes,
+        images,
     }
 }
 
@@ -6266,7 +6362,7 @@ pub fn project_mobile_sync_state(
     for &sid in &SlotId::ALL {
         for m in &snap.slot(sid).messages {
             if m.sender_kind != "bridge"
-                && !is_internal_da2_audit_message(&m.message_uid, &m.meta, &m.body)
+                && !is_internal_bridge_machine_prompt(&m.message_uid, &m.meta, &m.body)
             {
                 raw_group.push((sid, m));
             }

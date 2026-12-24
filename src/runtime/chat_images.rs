@@ -1,0 +1,338 @@
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+pub const MAX_CHAT_IMAGES_PER_MESSAGE: usize = 10;
+pub const MAX_CHAT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+pub const CHAT_UPLOADS_REL_DIR: &str = ".bridge/chat_uploads";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatImageAttachment {
+    pub image_id: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub abs_path: String,
+    pub rel_path: String,
+    pub size_bytes: u64,
+}
+
+/// Detects MIME type and canonical extension using magic bytes (never trusts client headers).
+pub fn detect_chat_image_magic(bytes: &[u8]) -> Result<(&'static str, &'static str), String> {
+    if bytes.is_empty() {
+        return Err("Tệp ảnh rỗng.".into());
+    }
+    if bytes.len() > MAX_CHAT_IMAGE_BYTES {
+        return Err("Ảnh vượt quá dung lượng tối đa 8 MB.".into());
+    }
+    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Ok(("image/png", "png"));
+    }
+    if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
+        return Ok(("image/jpeg", "jpg"));
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Ok(("image/webp", "webp"));
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Ok(("image/gif", "gif"));
+    }
+    Err("Định dạng tệp không phải ảnh hợp lệ (chỉ hỗ trợ PNG, JPEG, WEBP, GIF).".into())
+}
+
+pub fn mime_from_image_ext(path_or_id: &str) -> &'static str {
+    let low = path_or_id.to_ascii_lowercase();
+    if low.ends_with(".png") {
+        "image/png"
+    } else if low.ends_with(".webp") {
+        "image/webp"
+    } else if low.ends_with(".gif") {
+        "image/gif"
+    } else {
+        "image/jpeg"
+    }
+}
+
+pub fn is_safe_chat_image_id(id: &str) -> bool {
+    let s = id.trim();
+    if s.is_empty() || s.len() > 120 || !s.starts_with("img_") || s.contains("..") {
+        return false;
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    let low = s.to_ascii_lowercase();
+    low.ends_with(".png")
+        || low.ends_with(".jpg")
+        || low.ends_with(".jpeg")
+        || low.ends_with(".webp")
+        || low.ends_with(".gif")
+}
+
+pub fn sanitize_image_display_name(raw: &str, fallback_ext: &str) -> String {
+    let base = Path::new(raw.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\r' | '\n'))
+        .take(80)
+        .collect();
+    if cleaned.trim().is_empty() {
+        format!("image.{}", fallback_ext)
+    } else {
+        cleaned.trim().to_string()
+    }
+}
+
+pub fn save_uploaded_chat_image(
+    workspace_path: &str,
+    orig_name: &str,
+    bytes: &[u8],
+) -> Result<ChatImageAttachment, String> {
+    let ws = workspace_path.trim();
+    if ws.is_empty() || !Path::new(ws).is_dir() {
+        return Err("Thư mục workspace hiện tại chưa hợp lệ để lưu ảnh.".into());
+    }
+    let (mime_type, ext) = detect_chat_image_magic(bytes)?;
+    let uploads_dir = PathBuf::from(ws).join(".bridge").join("chat_uploads");
+    std::fs::create_dir_all(&uploads_dir)
+        .map_err(|e| format!("Không tạo được thư mục lưu ảnh chat: {}", e))?;
+
+    let image_id = format!(
+        "img_{}_{}.{}",
+        Utc::now().format("%Y%m%d_%H%M%S"),
+        &Uuid::new_v4().simple().to_string()[..8],
+        ext
+    );
+    let dest_path = uploads_dir.join(&image_id);
+    let tmp_path = uploads_dir.join(format!("{}.tmp", image_id));
+    std::fs::write(&tmp_path, bytes)
+        .map_err(|e| format!("Không ghi được tệp ảnh tạm: {}", e))?;
+    if let Err(e) = std::fs::rename(&tmp_path, &dest_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Không lưu được tệp ảnh: {}", e));
+    }
+
+    let canon_abs = std::fs::canonicalize(&dest_path)
+        .unwrap_or_else(|_| dest_path.clone())
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+
+    Ok(ChatImageAttachment {
+        file_name: sanitize_image_display_name(orig_name, ext),
+        mime_type: mime_type.to_string(),
+        rel_path: format!("{}/{}", CHAT_UPLOADS_REL_DIR, image_id),
+        abs_path: canon_abs,
+        size_bytes: bytes.len() as u64,
+        image_id,
+    })
+}
+
+pub fn resolve_chat_image_in_workspace(
+    workspace_path: &str,
+    image_id: &str,
+) -> Result<ChatImageAttachment, String> {
+    let trimmed = image_id.trim();
+    if !is_safe_chat_image_id(trimmed) {
+        return Err(format!("Mã ảnh không hợp lệ: '{}'.", trimmed));
+    }
+    let ws = workspace_path.trim();
+    if ws.is_empty() {
+        return Err("Chưa có workspace để tải ảnh.".into());
+    }
+    let uploads_dir = PathBuf::from(ws).join(".bridge").join("chat_uploads");
+    let canon_uploads = std::fs::canonicalize(&uploads_dir)
+        .map_err(|_| "Chưa tìm thấy thư mục ảnh chat trong workspace.".to_string())?;
+    let target = uploads_dir.join(trimmed);
+    let canon_file = std::fs::canonicalize(&target)
+        .map_err(|_| format!("Không tìm thấy tệp ảnh '{}'.", trimmed))?;
+    if !canon_file.starts_with(&canon_uploads) || !canon_file.is_file() {
+        return Err("Đường dẫn ảnh nằm ngoài thư mục cho phép.".into());
+    }
+    let meta = std::fs::metadata(&canon_file)
+        .map_err(|e| format!("Không đọc được thông tin tệp ảnh: {}", e))?;
+    if meta.len() > MAX_CHAT_IMAGE_BYTES as u64 {
+        return Err("Ảnh vượt quá dung lượng tối đa 8 MB.".into());
+    }
+    let abs_path = canon_file
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+    Ok(ChatImageAttachment {
+        image_id: trimmed.to_string(),
+        file_name: trimmed.to_string(),
+        mime_type: mime_from_image_ext(trimmed).to_string(),
+        abs_path,
+        rel_path: format!("{}/{}", CHAT_UPLOADS_REL_DIR, trimmed),
+        size_bytes: meta.len(),
+    })
+}
+
+pub fn append_chat_images_to_meta(base_meta: &str, image_ids: &[String]) -> String {
+    let valid: Vec<&str> = image_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| is_safe_chat_image_id(s))
+        .take(MAX_CHAT_IMAGES_PER_MESSAGE)
+        .collect();
+    if valid.is_empty() {
+        return base_meta.to_string();
+    }
+    let tag = format!("IMAGES={}", valid.join(","));
+    if base_meta.trim().is_empty() {
+        tag
+    } else {
+        format!("{} · {}", base_meta.trim(), tag)
+    }
+}
+
+pub fn parse_chat_image_ids_from_meta(meta: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in meta.split('·') {
+        let p = part.trim();
+        if let Some(rest) = p.strip_prefix("IMAGES=") {
+            for raw_id in rest.split(',') {
+                let id = raw_id.trim();
+                if is_safe_chat_image_id(id) && !out.iter().any(|x| x == id) {
+                    out.push(id.to_string());
+                    if out.len() >= MAX_CHAT_IMAGES_PER_MESSAGE {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn build_chat_image_wire_prefix(images: &[ChatImageAttachment]) -> String {
+    if images.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "[ĐÍNH KÈM ẢNH TỪ NGƯỜI DÙNG ({} ảnh lưu trong workspace)]:\n",
+        images.len()
+    );
+    for img in images.iter().take(MAX_CHAT_IMAGES_PER_MESSAGE) {
+        out.push_str(&format!("- {}\n", img.rel_path));
+    }
+    out.push_str("[KẾT THÚC ĐÍNH KÈM ẢNH]\n\n");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::agy::build_agy_prompt_blocks;
+    use crate::adapters::codex::build_codex_turn_input;
+    use crate::mobile_sync::dto::{
+        clean_visible_user_message_body, is_internal_bridge_machine_prompt,
+    };
+
+    #[test]
+    fn chat_image_magic_and_safety_checks() {
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 1];
+        assert_eq!(detect_chat_image_magic(&png).unwrap(), ("image/png", "png"));
+
+        let jpg = [0xFFu8, 0xD8, 0xFF, 0xE0, 0, 1];
+        assert_eq!(detect_chat_image_magic(&jpg).unwrap(), ("image/jpeg", "jpg"));
+
+        let webp = b"RIFF1234WEBPxxxx";
+        assert_eq!(detect_chat_image_magic(webp).unwrap(), ("image/webp", "webp"));
+
+        let gif = b"GIF89a1234";
+        assert_eq!(detect_chat_image_magic(gif).unwrap(), ("image/gif", "gif"));
+
+        assert!(detect_chat_image_magic(b"not-an-image").is_err());
+        assert!(detect_chat_image_magic(&[]).is_err());
+        let too_big = vec![0xFFu8; MAX_CHAT_IMAGE_BYTES + 1];
+        assert!(detect_chat_image_magic(&too_big).is_err());
+
+        assert!(is_safe_chat_image_id("img_20261224_175501_a1b2c3d4.jpg"));
+        assert!(!is_safe_chat_image_id("../evil.png"));
+        assert!(!is_safe_chat_image_id("img_123.exe"));
+        assert!(!is_safe_chat_image_id("bad_name.png"));
+    }
+
+    #[test]
+    fn chat_images_meta_round_trip_caps_at_ten() {
+        let ids: Vec<String> = (0..12)
+            .map(|i| format!("img_20261224_180000_{:08}.jpg", i))
+            .collect();
+        let meta = append_chat_images_to_meta("To Codex · ab12cd34", &ids);
+        let parsed = parse_chat_image_ids_from_meta(&meta);
+        assert_eq!(parsed.len(), 10);
+        assert_eq!(parsed[0], ids[0]);
+        assert_eq!(parsed[9], ids[9]);
+    }
+
+    #[test]
+    fn machine_prompt_filter_and_wire_header_stripper() {
+        assert!(is_internal_bridge_machine_prompt(
+            "",
+            "",
+            "[Bridge Governance v4.0.1 | Slot: Neon | Role: Executor]\n..."
+        ));
+        assert!(is_internal_bridge_machine_prompt(
+            "",
+            "",
+            "[KIỂM THỬ NGHIỆM THU THỰC TẾ — TASK-20261223-2244-98B9]\nBạn là Carbon..."
+        ));
+        assert!(!is_internal_bridge_machine_prompt(
+            "",
+            "",
+            "hãy kiểm tra giúp tôi lỗi nút lưu"
+        ));
+
+        let wrapped = "[VAI TRÒ: CARBON COORDINATOR — CHỈ ĐỌC]\nHướng dẫn.\n\n\
+            [BÀN GIAO NGỮ CẢNH ĐIỀU PHỐI (Codex → Carbon) — MỘT LẦN KHI TIẾP QUẢN]:\n- cũ\n[KẾT THÚC BÀN GIAO]\n\n\
+            [SỔ NGỮ CẢNH CHUNG DỰ ÁN]\n- khảo sát\n[KẾT THÚC NGỮ CẢNH KẾ THỪA]\n\n\
+            [ĐÍNH KÈM ẢNH TỪ NGƯỜI DÙNG (1 ảnh lưu trong workspace)]:\n- .bridge/chat_uploads/img_1.jpg\n[KẾT THÚC ĐÍNH KÈM ẢNH]\n\n\
+            [CHẾ ĐỘ: Khảo sát — CHỈ ĐỌC]\n\n\
+            Câu hỏi thật của người dùng";
+        assert_eq!(
+            clean_visible_user_message_body(wrapped),
+            "Câu hỏi thật của người dùng"
+        );
+    }
+
+    #[test]
+    fn codex_and_agy_multimodal_payload_builders() {
+        let paths: Vec<String> = (0..12).map(|i| format!("C:/tmp/img_{}.png", i)).collect();
+        let codex_items = build_codex_turn_input("phân tích ảnh", &paths);
+        assert_eq!(codex_items.len(), 11);
+        assert_eq!(codex_items[0]["type"], "localImage");
+        assert_eq!(codex_items[0]["path"], "C:/tmp/img_0.png");
+        assert_eq!(codex_items[10]["type"], "text");
+        assert_eq!(codex_items[10]["text"], "phân tích ảnh");
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("bridge_img_test_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let img_path = tmp_dir.join("tiny.png");
+        let png_bytes = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        std::fs::write(&img_path, png_bytes).unwrap();
+        let blocks = build_agy_prompt_blocks(
+            "xem ảnh",
+            &[("image/png".to_string(), img_path.to_string_lossy().to_string())],
+        )
+        .unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["mimeType"], "image/png");
+        assert_eq!(
+            blocks[0]["data"],
+            crate::mobile_sync::ws::base64_encode(&png_bytes)
+        );
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "xem ảnh");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

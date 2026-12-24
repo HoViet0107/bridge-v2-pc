@@ -453,6 +453,22 @@ pub struct CodexConnection {
     alive: bool,
 }
 
+/// Builds Codex `turn/start` `input` items (`localImage` + `text`) matching `v2/UserInput.ts`.
+pub(crate) fn build_codex_turn_input(prompt_text: &str, image_paths: &[String]) -> Vec<Value> {
+    let mut items: Vec<Value> = Vec::with_capacity(image_paths.len().min(10) + 1);
+    for p in image_paths
+        .iter()
+        .take(crate::runtime::chat_images::MAX_CHAT_IMAGES_PER_MESSAGE)
+    {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            items.push(json!({ "type": "localImage", "path": trimmed }));
+        }
+    }
+    items.push(json!({ "type": "text", "text": prompt_text }));
+    items
+}
+
 impl CodexConnection {
     /// Connects to either an existing `thread_id` (via `thread/read` guard + `thread/resume`)
     /// or starts a fresh conversation thread (via `thread/start`) when `thread_id` is `None`.
@@ -751,6 +767,7 @@ impl CodexConnection {
         self.thread_title = Some(trimmed.to_string());
     }
 
+
     /// Sends one message on the existing persistent thread and streams deltas until `turn/completed`.
     /// Omits `model` and `reasoningEffort` unless explicitly requested by user slot configuration.
     /// Skips the synchronous pre-turn `account/rateLimits/read` RPC (`0ms` overhead) whenever
@@ -759,6 +776,28 @@ impl CodexConnection {
     pub async fn send_message(
         &mut self,
         prompt_text: &str,
+        requested_model: Option<&str>,
+        requested_effort: Option<&str>,
+        cached_quota: Option<&QuotaSnapshot>,
+        event_tx: mpsc::Sender<TurnEvent>,
+        cancel_rx: oneshot::Receiver<()>,
+    ) -> TurnOutcome {
+        self.send_message_with_images(
+            prompt_text,
+            &[],
+            requested_model,
+            requested_effort,
+            cached_quota,
+            event_tx,
+            cancel_rx,
+        )
+        .await
+    }
+
+    pub async fn send_message_with_images(
+        &mut self,
+        prompt_text: &str,
+        image_paths: &[String],
         requested_model: Option<&str>,
         requested_effort: Option<&str>,
         cached_quota: Option<&QuotaSnapshot>,
@@ -816,12 +855,13 @@ impl CodexConnection {
         }
 
         // Strictly read-only sandbox; include model/reasoningEffort ONLY if explicitly requested.
+        let input_items = build_codex_turn_input(prompt_text, image_paths);
         let mut start_params = json!({
             "threadId": self.thread_id,
             "cwd": self.cwd,
             "sandboxPolicy": { "type": "readOnly", "networkAccess": false },
             "approvalPolicy": "on-request",
-            "input": [{ "type": "text", "text": prompt_text }]
+            "input": Value::Array(input_items)
         });
         if let Some(m) = requested_model.map(str::trim).filter(|s| !s.is_empty()) {
             start_params["model"] = json!(m);

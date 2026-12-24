@@ -3099,11 +3099,18 @@ fn build_group_chat_messages(snap: &RuntimeSnapshot) -> Vec<runtime::LiveMessage
     for &sid in &SlotId::ALL {
         for m in &snap.slot(sid).messages {
             if m.sender_kind == "bridge"
-                || mobile_sync::dto::is_internal_da2_audit_message(&m.message_uid, &m.meta, &m.body)
+                || mobile_sync::dto::is_internal_bridge_machine_prompt(
+                    &m.message_uid,
+                    &m.meta,
+                    &m.body,
+                )
             {
                 continue;
             }
             let mut item = m.clone();
+            if item.sender_kind == "you" {
+                item.body = mobile_sync::dto::clean_visible_user_message_body(&item.body);
+            }
             if item.slot_id.trim().is_empty() {
                 item.slot_id = sid.id_str().to_string();
             }
@@ -6936,7 +6943,7 @@ fn sync_runtime_projection(
                     // Detect `bridge-plan` (or `json` with title + target_paths) on completed Codex assistant messages,
                     // cached per `(m.id, m.body.len(), workspace_path)` (`Stage 4B AUD-13`) so completed messages
                     // never re-parse or touch NTFS canonicalization on subsequent streaming token deltas!
-                    let (prose_body, plan_opt) =
+                    let (mut prose_body, plan_opt) =
                         if !m.streaming
                             && m.sender_kind == "agent"
                             && matches!(m.slot_id.as_str(), "codex" | "carbon")
@@ -6946,9 +6953,26 @@ fn sync_runtime_projection(
                                 &m.body,
                                 &sel_proj_for_plan.workspace_path,
                             )
+                        } else if m.sender_kind == "you" {
+                            (mobile_sync::dto::clean_visible_user_message_body(&m.body), None)
                         } else {
                             (m.body.clone(), None)
                         };
+                    if m.sender_kind == "you" {
+                        let img_ids =
+                            runtime::chat_images::parse_chat_image_ids_from_meta(&m.meta);
+                        if !img_ids.is_empty() {
+                            prose_body = format!(
+                                "{}\n\n📎 {}",
+                                prose_body,
+                                if vi {
+                                    format!("Đính kèm {} ảnh", img_ids.len())
+                                } else {
+                                    format!("{} image(s) attached", img_ids.len())
+                                }
+                            );
+                        }
+                    }
 
                     let blocks = if m.sender_kind == "you" {
                         ModelRc::new(VecModel::from(Vec::<MdBlockModel>::new()))
@@ -10586,6 +10610,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let picker_state = Arc::new(Mutex::new(PickerUiState::default()));
     let md_cache = Arc::new(Mutex::new(MarkdownRenderCache::default()));
     let draft_store = Rc::new(RefCell::new(SlotDraftStore::default()));
+    let staged_chat_images: Arc<std::sync::Mutex<Vec<runtime::chat_images::ChatImageAttachment>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
     let ui_sync_queue = Arc::new(CoalescedUiSyncQueue::new());
 
     let store = StateStore::open_default().expect("Failed initializing Bridge V2 SQLite store");
@@ -11952,9 +11978,121 @@ fn main() -> Result<(), slint::PlatformError> {
     // Interaction Send / Plan Mode / Plan Card / Cancel / Pending Actions Callbacks
     {
         let ui_weak = ui.as_weak();
+        let rt = Arc::clone(&runtime);
+        let staged = Arc::clone(&staged_chat_images);
+        ui.on_pick_chat_images(move || {
+            let snap = rt.snapshot();
+            let (_, sel_proj) = selected_project_from_snap(&snap);
+            let ws = sel_proj.workspace_path.clone();
+            let existing_count = staged.lock().unwrap().len();
+            if existing_count >= runtime::chat_images::MAX_CHAT_IMAGES_PER_MESSAGE {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_interaction_error_text(SharedString::from(
+                        "Tối đa 10 ảnh cho mỗi tin nhắn.",
+                    ));
+                }
+                return;
+            }
+            let ui_w = ui_weak.clone();
+            let staged_bg = Arc::clone(&staged);
+            std::thread::spawn(move || {
+                #[cfg(windows)]
+                let picked_paths: Vec<String> = {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    let ps_script = "\
+                        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                        Add-Type -AssemblyName System.Windows.Forms; \
+                        $dlg = New-Object System.Windows.Forms.OpenFileDialog; \
+                        $dlg.Multiselect = $true; \
+                        $dlg.Title = 'Chọn ảnh đính kèm (tối đa 10 ảnh)'; \
+                        $dlg.Filter = 'Images (*.png;*.jpg;*.jpeg;*.webp;*.gif)|*.png;*.jpg;*.jpeg;*.webp;*.gif'; \
+                        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
+                            foreach ($f in $dlg.FileNames) { [Console]::Out.WriteLine($f) } \
+                        }";
+                    std::process::Command::new("powershell.exe")
+                        .args(["-NoProfile", "-Sta", "-WindowStyle", "Hidden", "-Command", ps_script])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| {
+                            String::from_utf8_lossy(&o.stdout)
+                                .lines()
+                                .map(|l| l.trim().to_string())
+                                .filter(|l| !l.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                #[cfg(not(windows))]
+                let picked_paths: Vec<String> = Vec::new();
+                if picked_paths.is_empty() {
+                    return;
+                }
+                let mut notice = String::new();
+                let (count, summary) = {
+                    let mut list = staged_bg.lock().unwrap();
+                    let remaining = runtime::chat_images::MAX_CHAT_IMAGES_PER_MESSAGE
+                        .saturating_sub(list.len());
+                    if picked_paths.len() > remaining {
+                        notice = "Tối đa 10 ảnh cho mỗi tin nhắn (đã lấy đủ 10 ảnh đầu).".to_string();
+                    }
+                    for path in picked_paths.into_iter().take(remaining) {
+                        let name = std::path::Path::new(&path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image.jpg")
+                            .to_string();
+                        match std::fs::read(&path) {
+                            Ok(bytes) => {
+                                match runtime::chat_images::save_uploaded_chat_image(&ws, &name, &bytes) {
+                                    Ok(att) => list.push(att),
+                                    Err(e) => notice = e,
+                                }
+                            }
+                            Err(e) => notice = format!("Không đọc được ảnh '{}': {}", name, e),
+                        }
+                    }
+                    let names: Vec<String> = list.iter().take(3).map(|a| a.file_name.clone()).collect();
+                    let sum = if list.len() > 3 {
+                        format!("{}, +{}", names.join(", "), list.len() - 3)
+                    } else {
+                        names.join(", ")
+                    };
+                    (list.len() as i32, sum)
+                };
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_w.upgrade() {
+                        ui.set_interaction_staged_image_count(count);
+                        ui.set_interaction_staged_image_summary(SharedString::from(summary));
+                        if !notice.is_empty() {
+                            ui.set_interaction_error_text(SharedString::from(notice));
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let staged = Arc::clone(&staged_chat_images);
+        ui.on_clear_chat_images(move || {
+            staged.lock().unwrap().clear();
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_interaction_staged_image_count(0);
+                ui.set_interaction_staged_image_summary(SharedString::new());
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
         let st = Rc::clone(&state);
         let rt = Arc::clone(&runtime);
         let drafts = Rc::clone(&draft_store);
+        let staged = Arc::clone(&staged_chat_images);
         ui.on_send_interaction_message(move || {
             let is_group = st.borrow().interaction_group_chat;
             let snap = rt.snapshot();
@@ -11976,6 +12114,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     return;
                 }
                 let raw_prompt = ui.get_interaction_draft().to_string();
+                let images_to_send: Vec<runtime::chat_images::ChatImageAttachment> =
+                    staged.lock().unwrap().clone();
+                if raw_prompt.trim().is_empty() && images_to_send.is_empty() {
+                    return;
+                }
                 let chat_mode = ui.get_interaction_chat_mode().to_string();
                 let plan_wrapped = if chat_mode == "plan" && !raw_prompt.trim().is_empty() {
                     Some(append_plan_mode_instruction_with_docs(
@@ -11989,7 +12132,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     None
                 };
                 let survey_target_owned = ui.get_interaction_survey_target().to_string();
-                let send_res = rt.v31_send_general_chat_ext(
+                let send_res = rt.v31_send_general_chat_with_images(
                     "general",
                     &chat_mode,
                     if chat_mode == "survey" {
@@ -12000,11 +12143,15 @@ fn main() -> Result<(), slint::PlatformError> {
                     raw_prompt,
                     plan_wrapped,
                     &ws,
+                    images_to_send,
                 );
                 match send_res {
                     Ok(_) => {
                         drafts.borrow_mut().clear(target_slot, &sid);
+                        staged.lock().unwrap().clear();
                         ui.set_interaction_draft(SharedString::new());
+                        ui.set_interaction_staged_image_count(0);
+                        ui.set_interaction_staged_image_summary(SharedString::new());
                         ui.set_expanded_editor_open(false);
                         let fresh = rt.snapshot();
                         sync_v31_projection(&ui, &fresh);

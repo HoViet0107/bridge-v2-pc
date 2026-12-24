@@ -178,6 +178,10 @@ export component MainWindow inherits Window {
     in-out property <string> interaction-quota-warning: "";
     in-out property <string> interaction-error-text: "";
     in-out property <string> interaction-draft: "";
+    in-out property <int> interaction-staged-image-count: 0;
+    in-out property <string> interaction-staged-image-summary: "";
+    callback pick-chat-images();
+    callback clear-chat-images();
     in-out property <bool> interaction-metadata-collapsed: false;
     in-out property <bool> interaction-ask-plan-mode: false;
     in-out property <string> interaction-chat-mode: "exchange";
@@ -983,6 +987,10 @@ export component MainWindow inherits Window {
                         dismiss-pending-context => { root.dismiss-pending-context(); }
                         open-orchestrator-flowcard(wf, st) => { root.open-orchestrator-flowcard(wf, st); }
                         draft-text <=> root.interaction-draft;
+                        staged-image-count: root.interaction-staged-image-count;
+                        staged-image-summary: root.interaction-staged-image-summary;
+                        pick-chat-images => { root.pick-chat-images(); }
+                        clear-chat-images => { root.clear-chat-images(); }
                         select-target-slot(idx) => { root.select-target-slot(idx); }
                         select-target-slot-option(idx, id) => { root.select-target-slot-option(idx, id); }
                         select-project(idx, id) => { root.select-project(idx, id); }

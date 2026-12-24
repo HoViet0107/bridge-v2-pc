@@ -588,6 +588,7 @@ pub struct DirectTurnContextMeta {
     pub forwarded_max_seq: u64,
     pub handover_watermark_key: String,
     pub handover_watermark_seq: u64,
+    pub images: Vec<crate::runtime::chat_images::ChatImageAttachment>,
 }
 
 #[derive(Debug, Clone)]
@@ -1388,10 +1389,45 @@ impl RuntimeManager {
         plan_wrapped_prompt: Option<String>,
         workspace: &str,
     ) -> Result<(Option<GeneralChatMode>, SlotId), String> {
+        self.v31_send_general_chat_with_images(
+            channel_id,
+            mode_raw,
+            survey_target_override,
+            raw_prompt,
+            plan_wrapped_prompt,
+            workspace,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn v31_send_general_chat_with_images(
+        &self,
+        channel_id: &str,
+        mode_raw: &str,
+        survey_target_override: Option<&str>,
+        raw_prompt: String,
+        plan_wrapped_prompt: Option<String>,
+        workspace: &str,
+        images: Vec<crate::runtime::chat_images::ChatImageAttachment>,
+    ) -> Result<(Option<GeneralChatMode>, SlotId), String> {
+        if images.len() > crate::runtime::chat_images::MAX_CHAT_IMAGES_PER_MESSAGE {
+            return Err("Mỗi tin nhắn chỉ được đính kèm tối đa 10 ảnh.".into());
+        }
         let mode = GeneralChatMode::from_str_lossy(mode_raw);
+        let effective_raw = if raw_prompt.trim().is_empty() && !images.is_empty() {
+            "Hãy xem và phân tích hình ảnh đính kèm.".to_string()
+        } else {
+            raw_prompt.clone()
+        };
         let (final_prompt, suggestion) =
-            prepare_general_chat_prompt(channel_id, mode, &raw_prompt, plan_wrapped_prompt)?;
-        let visible_prompt = raw_prompt.trim().to_string();
+            prepare_general_chat_prompt(channel_id, mode, &effective_raw, plan_wrapped_prompt)?;
+        let visible_prompt = if raw_prompt.trim().is_empty() && !images.is_empty() {
+            format!("[Đính kèm {} ảnh]", images.len())
+        } else {
+            raw_prompt.trim().to_string()
+        };
+        let image_wire_prefix = crate::runtime::chat_images::build_chat_image_wire_prefix(&images);
 
         let (target_slot, delta_ctx, project_key, actor_label, carbon_coord_header) = {
             let mut g = self.inner.lock().unwrap();
@@ -1456,8 +1492,11 @@ Nếu người dùng yêu cầu lập kế hoạch (```bridge-plan ...```), luô
             })
             .unwrap_or_default();
         let wire_prompt = match &delta_ctx {
-            Some(d) => format!("{}{}{}", carbon_coord_header, d.wire_prefix, final_prompt),
-            None => format!("{}{}", carbon_coord_header, final_prompt),
+            Some(d) => format!(
+                "{}{}{}{}",
+                carbon_coord_header, d.wire_prefix, image_wire_prefix, final_prompt
+            ),
+            None => format!("{}{}{}", carbon_coord_header, image_wire_prefix, final_prompt),
         };
         let ctx_meta = DirectTurnContextMeta {
             project_key,
@@ -1468,6 +1507,7 @@ Nếu người dùng yêu cầu lập kế hoạch (```bridge-plan ...```), luô
             forwarded_max_seq,
             handover_watermark_key: ho_wm_key,
             handover_watermark_seq: ho_wm_seq,
+            images,
         };
         self.send_message_with_wire_prompt_and_ctx(
             target_slot,

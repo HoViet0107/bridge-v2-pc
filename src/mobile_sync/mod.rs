@@ -2021,7 +2021,7 @@ impl MobileSyncController {
             };
             let allow_query_tk = matches!(
                 req.path.as_str(),
-                "/api/v1/ws" | "/api/v1/step-file" | "/api/v1/events"
+                "/api/v1/ws" | "/api/v1/step-file" | "/api/v1/chat-image" | "/api/v1/events"
             );
             let provided_key = req
                 .headers
@@ -2310,6 +2310,144 @@ impl MobileSyncController {
                         500,
                         "Internal Server Error",
                         &json!({"ok": false, "message": format!("Không đọc được tệp: {}", err)}),
+                        cors_ref,
+                    );
+                }
+            }
+            return;
+        }
+
+        // 3C. Authenticated Chat Image Upload & Delivery (`POST/GET /api/v1/chat-image`)
+        if req.method.eq_ignore_ascii_case("POST") && req.path == "/api/v1/chat-image" {
+            let snap = self.runtime.snapshot();
+            let (_, _, ws) = Self::active_project_and_ws(&snap);
+            let orig_name = req
+                .query
+                .get("name")
+                .map(|s| s.trim())
+                .unwrap_or("image.jpg");
+            let ct = req
+                .headers
+                .get("content-type")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let bytes = if ct.starts_with("application/json") {
+                match serde_json::from_slice::<Value>(&req.body) {
+                    Ok(v) => {
+                        let b64 = v
+                            .get("data_base64")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        match decode_base64_simple(b64) {
+                            Ok(b) => b,
+                            Err(msg) => {
+                                let _ = write_http_json(
+                                    &mut stream,
+                                    400,
+                                    "Bad Request",
+                                    &json!({"ok": false, "message": msg}),
+                                    cors_ref,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = write_http_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &json!({"ok": false, "message": format!("JSON ảnh không hợp lệ: {}", e)}),
+                            cors_ref,
+                        );
+                        return;
+                    }
+                }
+            } else {
+                req.body.clone()
+            };
+            match crate::runtime::chat_images::save_uploaded_chat_image(&ws, orig_name, &bytes) {
+                Ok(att) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &json!({
+                            "ok": true,
+                            "image_id": att.image_id,
+                            "file_name": att.file_name,
+                            "mime_type": att.mime_type,
+                            "size_bytes": att.size_bytes,
+                            "rel_path": att.rel_path,
+                            "download_url": format!("/api/v1/chat-image?id={}", att.image_id)
+                        }),
+                        cors_ref,
+                    );
+                }
+                Err(msg) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "message": msg}),
+                        cors_ref,
+                    );
+                }
+            }
+            return;
+        }
+        if req.method.eq_ignore_ascii_case("GET") && req.path == "/api/v1/chat-image" {
+            let image_id = req.query.get("id").map(|s| s.trim()).unwrap_or("");
+            if !crate::runtime::chat_images::is_safe_chat_image_id(image_id) {
+                let _ = write_http_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({"ok": false, "message": "Mã ảnh không hợp lệ."}),
+                    cors_ref,
+                );
+                return;
+            }
+            let snap = self.runtime.snapshot();
+            let (_, _, active_ws) = Self::active_project_and_ws(&snap);
+            let mut candidates: Vec<String> = vec![active_ws];
+            for p in &snap.registered_projects {
+                if !p.workspace_path.trim().is_empty()
+                    && !candidates.iter().any(|c| c == &p.workspace_path)
+                {
+                    candidates.push(p.workspace_path.clone());
+                }
+            }
+            let found = candidates.into_iter().find_map(|ws| {
+                crate::runtime::chat_images::resolve_chat_image_in_workspace(&ws, image_id).ok()
+            });
+            let Some(att) = found else {
+                let _ = write_http_json(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &json!({"ok": false, "message": "Không tìm thấy ảnh đính kèm."}),
+                    cors_ref,
+                );
+                return;
+            };
+            match std::fs::read(&att.abs_path) {
+                Ok(bytes) => {
+                    let _ = write_http_binary(
+                        &mut stream,
+                        &att.mime_type,
+                        &att.file_name,
+                        &bytes,
+                        cors_ref,
+                    );
+                }
+                Err(e) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &json!({"ok": false, "message": format!("Không đọc được tệp ảnh: {}", e)}),
                         cors_ref,
                     );
                 }
@@ -3602,12 +3740,36 @@ impl MobileSyncController {
                     .or_else(|| payload.get("prompt"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if raw_text.trim().is_empty() {
+                let image_ids: Vec<String> = payload
+                    .get("image_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if image_ids.len() > crate::runtime::chat_images::MAX_CHAT_IMAGES_PER_MESSAGE {
+                    return Err(if vi {
+                        "Mỗi tin nhắn chỉ được đính kèm tối đa 10 ảnh.".into()
+                    } else {
+                        "Maximum 10 images per message.".into()
+                    });
+                }
+                if raw_text.trim().is_empty() && image_ids.is_empty() {
                     return Err(if vi {
                         "Nội dung tin nhắn không được để trống.".into()
                     } else {
                         "Message text cannot be empty.".into()
                     });
+                }
+                let mut resolved_images = Vec::with_capacity(image_ids.len());
+                for id in &image_ids {
+                    resolved_images.push(
+                        crate::runtime::chat_images::resolve_chat_image_in_workspace(&ws, id)?,
+                    );
                 }
                 let ask_plan = payload
                     .get("ask_plan")
@@ -3648,13 +3810,14 @@ impl MobileSyncController {
                 } else {
                     None
                 };
-                let (suggestion, actual_slot) = rt.v31_send_general_chat_ext(
+                let (suggestion, actual_slot) = rt.v31_send_general_chat_with_images(
                     channel_for_v31,
                     mode_raw,
                     survey_target_opt,
                     raw_text.to_string(),
                     plan_wrapped,
                     &ws,
+                    resolved_images,
                 )?;
                 Ok((
                     if vi {
@@ -4184,6 +4347,8 @@ impl MobileSyncController {
                     }) {
                         let clean = if *sid == SlotId::Codex && m.body.contains("bridge-plan") {
                             crate::orchestration::plan::extract_plan_from_markdown(&m.body, &ws).0
+                        } else if m.sender_kind == "you" {
+                            crate::mobile_sync::dto::clean_visible_user_message_body(&m.body)
                         } else {
                             m.body.clone()
                         };
@@ -4233,6 +4398,10 @@ impl MobileSyncController {
                                         &ws,
                                     )
                                     .0
+                                } else if r.role == "you" {
+                                    crate::mobile_sync::dto::clean_visible_user_message_body(
+                                        &r.content_md,
+                                    )
                                 } else {
                                     r.content_md
                                 };
@@ -5919,8 +6088,17 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, String
         .get("content-length")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
-    if content_len > 256 * 1024 {
-        return Err("HTTP body exceeds 256 KB limit".into());
+    let max_body_bytes = if method.eq_ignore_ascii_case("POST") && raw_path == "/api/v1/chat-image" {
+        crate::runtime::chat_images::MAX_CHAT_IMAGE_BYTES + 64 * 1024
+    } else {
+        256 * 1024
+    };
+    if content_len > max_body_bytes {
+        return Err(if max_body_bytes > 256 * 1024 {
+            "HTTP image body exceeds 8 MB limit".into()
+        } else {
+            "HTTP body exceeds 256 KB limit".into()
+        });
     }
 
     let body_start = header_end + 4;
@@ -5953,6 +6131,44 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, String
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn decode_base64_simple(input: &str) -> Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    if cleaned.len() % 4 != 0 {
+        return Err("Dữ liệu base64 không hợp lệ.".into());
+    }
+    fn val(b: u8) -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("Ký tự base64 không hợp lệ.".into()),
+        }
+    }
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for chunk in cleaned.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn format_cors_headers(cors_origin: Option<&str>) -> String {

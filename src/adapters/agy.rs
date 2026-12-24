@@ -3283,6 +3283,33 @@ pub struct AgyConnection {
     alive: bool,
 }
 
+/// Builds AGY ACP `session/prompt` content blocks (`image` base64 blocks followed by `text`).
+pub(crate) fn build_agy_prompt_blocks(
+    prompt_text: &str,
+    images: &[(String, String)],
+) -> Result<Vec<Value>, String> {
+    let mut blocks: Vec<Value> = Vec::with_capacity(images.len().min(10) + 1);
+    for (mime, abs_path) in images.iter().take(crate::runtime::chat_images::MAX_CHAT_IMAGES_PER_MESSAGE) {
+        let p = abs_path.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let bytes = std::fs::read(p)
+            .map_err(|e| format!("Không đọc được ảnh đính kèm '{}': {}", p, e))?;
+        if bytes.len() > crate::runtime::chat_images::MAX_CHAT_IMAGE_BYTES {
+            return Err("Ảnh đính kèm vượt quá dung lượng tối đa 8 MB.".into());
+        }
+        let b64 = crate::mobile_sync::ws::base64_encode(&bytes);
+        blocks.push(json!({
+            "type": "image",
+            "mimeType": if mime.trim().is_empty() { "image/jpeg" } else { mime.trim() },
+            "data": b64,
+        }));
+    }
+    blocks.push(json!({ "type": "text", "text": prompt_text }));
+    Ok(blocks)
+}
+
 impl AgyConnection {
     /// Connects to an existing AGY session (`session/resume`) or initializes a new session (`session/new`).
     /// Applies requested model/effort via `session/set_config_option` and verifies the effective values.
@@ -3729,6 +3756,28 @@ impl AgyConnection {
         permission_policy: &NativeTurnPermissionPolicy,
         escalation_tx: Option<mpsc::Sender<LivePermissionEscalationMsg>>,
         event_tx: mpsc::Sender<TurnEvent>,
+        cancel_rx: oneshot::Receiver<()>,
+    ) -> TurnOutcome {
+        self.send_message_with_images(
+            prompt_text,
+            &[],
+            requested_effort,
+            permission_policy,
+            escalation_tx,
+            event_tx,
+            cancel_rx,
+        )
+        .await
+    }
+
+    pub async fn send_message_with_images(
+        &mut self,
+        prompt_text: &str,
+        images: &[(String, String)],
+        requested_effort: Option<&str>,
+        permission_policy: &NativeTurnPermissionPolicy,
+        escalation_tx: Option<mpsc::Sender<LivePermissionEscalationMsg>>,
+        event_tx: mpsc::Sender<TurnEvent>,
         mut cancel_rx: oneshot::Receiver<()>,
     ) -> TurnOutcome {
         let reused_connection = self.turns_executed > 0;
@@ -3781,6 +3830,24 @@ impl AgyConnection {
             }
         }
 
+        let prompt_blocks = match build_agy_prompt_blocks(prompt_text, images) {
+            Ok(b) => b,
+            Err(detail) => {
+                return TurnOutcome {
+                    turn_id: String::new(),
+                    end_kind: TurnEndKind::Failed,
+                    final_text: String::new(),
+                    model_observed: self.model_observed.clone(),
+                    effort_observed: self.effort_observed.clone(),
+                    quota_snapshot: None,
+                    error_detail: Some(detail),
+                    uncertain_dispatch: false,
+                    process_exited: false,
+                    reused_connection,
+                };
+            }
+        };
+
         let turn_id = format!("acp-turn-{}", Uuid::new_v4().simple());
         self.turns_executed += 1;
         let prompt_req_id = match self
@@ -3789,7 +3856,7 @@ impl AgyConnection {
                 "session/prompt",
                 json!({
                     "sessionId": self.session_id,
-                    "prompt": [{ "type": "text", "text": prompt_text }]
+                    "prompt": Value::Array(prompt_blocks)
                 }),
             )
             .await
