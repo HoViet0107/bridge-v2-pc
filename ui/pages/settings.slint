@@ -125,6 +125,7 @@ export component SettingsPage inherits Rectangle {
     // Durable App Settings (`app_settings`)
     in property <int> language-index: 0;
     in property <int> startup-index: 0;
+    in property <string> coordinator-agent: "codex";
     in-out property <bool> auto-save-layout: true;
     in-out property <bool> notifications-enabled: true;
     in-out property <bool> sound-notifications-enabled: true;
@@ -1247,15 +1248,79 @@ export component SettingsPage inherits Rectangle {
                         // -------------------------------------------------
                         // 2: Agents
                         // -------------------------------------------------
-                        if root.selected-category-index == 2: SettingsCard {
-                            card-title: I18n.vi ? "Đội hình 6 Slot Đặc vụ (PAS01–PAS05 + Helium)" : "Agent Roster (PAS01–PAS05 + Helium)";
-                            card-icon: "agents";
-                            lock-label: I18n.vi ? "Khóa cứng PAS01–05" : "PAS01–05 Locked";
+                        if root.selected-category-index == 2: VerticalLayout {
+                            spacing: 14px;
+                            alignment: start;
 
-                            for slot in root.agent-slots: SettingsRow {
-                                label: slot.slot-number + " · " + slot.name;
-                                hint: slot.provider-label + " · " + slot.model-label + " (" + slot.effort-label + ")";
-                                PillBadge { text: slot.connection-status; tone: slot.connection-tone; show-dot: true; }
+                            SettingsCard {
+                                card-title: I18n.vi ? "Đặc vụ Điều phối chính (Coordinator)" : "Primary Coordinator Agent";
+                                card-icon: "sparkles";
+
+                                SettingsRow {
+                                    label: I18n.vi ? "Đặc vụ đảm nhiệm Kênh Chung & Điều phối" : "General Chat & Workflow Coordinator";
+                                    hint: I18n.vi
+                                        ? "Tự động điều hướng Trao đổi, Lập kế hoạch, Điều chỉnh kế hoạch & Thẩm định quyền (bàn giao đủ ngữ cảnh 2 chiều)"
+                                        : "Routes General Chat, Planning, Plan Adjustment & DA2 Arbitration with two-way context handover";
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Rectangle {
+                                            height: 28px;
+                                            border-radius: 8px;
+                                            border-width: 1px;
+                                            border-color: root.coordinator-agent != "carbon" ? Theme.accent-blue : Theme.border-strong;
+                                            background: root.coordinator-agent != "carbon" ? Theme.accent-blue : Theme.bg-subtle;
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                Text {
+                                                    text: "01 · Codex";
+                                                    font-size: 11.5px;
+                                                    font-weight: 700;
+                                                    color: root.coordinator-agent != "carbon" ? #ffffff : Theme.text-primary;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.update-setting("coordinator_agent", "codex"); }
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 28px;
+                                            border-radius: 8px;
+                                            border-width: 1px;
+                                            border-color: root.coordinator-agent == "carbon" ? Theme.accent-blue : Theme.border-strong;
+                                            background: root.coordinator-agent == "carbon" ? Theme.accent-blue : Theme.bg-subtle;
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                Text {
+                                                    text: "04 · Carbon";
+                                                    font-size: 11.5px;
+                                                    font-weight: 700;
+                                                    color: root.coordinator-agent == "carbon" ? #ffffff : Theme.text-primary;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.update-setting("coordinator_agent", "carbon"); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            SettingsCard {
+                                card-title: I18n.vi ? "Đội hình 6 Slot Đặc vụ (PAS01–PAS05 + Helium)" : "Agent Roster (PAS01–PAS05 + Helium)";
+                                card-icon: "agents";
+                                lock-label: I18n.vi ? "Khóa cứng PAS01–05" : "PAS01–05 Locked";
+
+                                for slot in root.agent-slots: SettingsRow {
+                                    label: slot.slot-number + " · " + slot.name;
+                                    hint: slot.provider-label + " · " + slot.model-label + " (" + slot.effort-label + ")";
+                                    PillBadge { text: slot.connection-status; tone: slot.connection-tone; show-dot: true; }
+                                }
                             }
                         }
 
@@ -1272,10 +1337,60 @@ export component SettingsPage inherits Rectangle {
 
                                 SettingsRow {
                                     label: I18n.vi ? "Điều phối viên trưởng" : "Orchestration Coordinator";
-                                    hint: I18n.vi
-                                        ? "Slot 1 · Codex giữ thẩm quyền kỹ thuật, lập kế hoạch và nghiệm thu kỹ thuật bắt buộc cuối cùng"
-                                        : "Slot 1 · Codex Technical Authority frames tasks and performs mandatory final review";
-                                    PillBadge { text: I18n.vi ? "Codex (Giám sát)" : "Codex (Coordinator)"; tone: "blue"; }
+                                    hint: root.coordinator-agent == "carbon"
+                                        ? (I18n.vi
+                                            ? "04 · Carbon (AGY) đang thay thế tạm thời ở chế độ chỉ đọc: lập kế hoạch, điều chỉnh kế hoạch & thẩm định quyền"
+                                            : "04 · Carbon (AGY) is active in read-only coordinator mode for planning, adjustment & DA2 arbitration")
+                                        : (I18n.vi
+                                            ? "01 · Codex giữ thẩm quyền kỹ thuật, lập kế hoạch và nghiệm thu kỹ thuật bắt buộc cuối cùng"
+                                            : "01 · Codex Technical Authority frames tasks and performs mandatory final review");
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Rectangle {
+                                            height: 28px;
+                                            border-radius: 8px;
+                                            border-width: 1px;
+                                            border-color: root.coordinator-agent != "carbon" ? Theme.accent-blue : Theme.border-strong;
+                                            background: root.coordinator-agent != "carbon" ? Theme.accent-blue : Theme.bg-subtle;
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                Text {
+                                                    text: "01 · Codex";
+                                                    font-size: 11.5px;
+                                                    font-weight: 700;
+                                                    color: root.coordinator-agent != "carbon" ? #ffffff : Theme.text-primary;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.update-setting("coordinator_agent", "codex"); }
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 28px;
+                                            border-radius: 8px;
+                                            border-width: 1px;
+                                            border-color: root.coordinator-agent == "carbon" ? Theme.accent-blue : Theme.border-strong;
+                                            background: root.coordinator-agent == "carbon" ? Theme.accent-blue : Theme.bg-subtle;
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                Text {
+                                                    text: "04 · Carbon";
+                                                    font-size: 11.5px;
+                                                    font-weight: 700;
+                                                    color: root.coordinator-agent == "carbon" ? #ffffff : Theme.text-primary;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.update-setting("coordinator_agent", "carbon"); }
+                                            }
+                                        }
+                                    }
                                 }
 
                                 SettingsRow {

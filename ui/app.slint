@@ -182,6 +182,8 @@ export component MainWindow inherits Window {
     in-out property <bool> interaction-ask-plan-mode: false;
     in-out property <string> interaction-chat-mode: "exchange";
     in-out property <string> interaction-survey-target: "auto";
+    in-out property <string> settings-coordinator-agent: "codex";
+    in property <bool> codex-quota-exhausted: false;
     in-out property <string> interaction-mode-suggestion: "";
     in-out property <string> interaction-pending-context-summary: "";
     callback select-survey-target(string);
@@ -965,9 +967,12 @@ export component MainWindow inherits Window {
                         ask-plan-mode <=> root.interaction-ask-plan-mode;
                         chat-mode <=> root.interaction-chat-mode;
                         survey-target <=> root.interaction-survey-target;
+                        coordinator-agent: root.settings-coordinator-agent;
+                        codex-quota-exhausted: root.codex-quota-exhausted;
                         mode-suggestion: root.interaction-mode-suggestion;
                         pending-context-summary: root.interaction-pending-context-summary;
                         select-survey-target(t) => { root.select-survey-target(t); }
+                        switch-coordinator-agent(id) => { root.update-app-setting("coordinator_agent", id); }
                         chat-mode-changed(m) => { root.chat-mode-changed(m); }
                         active-channel-is-orchestrator: root.active-channel-is-orchestrator;
                         active-orchestrator-workflow-id: root.active-orchestrator-workflow-id;
@@ -988,7 +993,7 @@ export component MainWindow inherits Window {
                         send-message => { root.send-interaction-message(); }
                         cancel-active => { root.cancel-active-operation(); }
                         open-agents => { root.open-agents-page(); }
-                        new-codex-thread => { root.create-new-session-for-slot(0); }
+                        new-codex-thread => { root.create-new-session-for-slot(root.settings-coordinator-agent == "carbon" ? 3 : 0); }
                         approve-plan-and-start(uid) => { root.approve-plan-and-start(uid); }
                         create-plan-only(uid) => { root.create-plan-only(uid); }
                         request-plan-revision(title) => { root.request-plan-revision(title); }
@@ -1189,6 +1194,7 @@ export component MainWindow inherits Window {
                         exec-mode-label: root.exec-mode-label;
                         language-index: root.settings-language-index;
                         startup-index: root.settings-startup-index;
+                        coordinator-agent: root.settings-coordinator-agent;
                         auto-save-layout <=> root.settings-auto-save-layout;
                         notifications-enabled <=> root.settings-notifications;
                         sound-notifications-enabled <=> root.settings-sound-notifications;

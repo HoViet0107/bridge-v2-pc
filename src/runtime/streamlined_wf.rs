@@ -4221,7 +4221,9 @@ impl RuntimeManager {
             let has_mock = false;
             #[cfg(test)]
             let has_mock = self.test_codex_da2_fn.lock().unwrap().is_some();
-            let c_slot = g.snapshot.slot(SlotId::Codex);
+            let coord_slot = g.snapshot.active_coordinator_slot();
+            let coord_name = coord_slot.display_name();
+            let c_slot = g.snapshot.slot(coord_slot);
             let can_call = has_mock
                 || (c_slot.connection_state == SlotConnectionState::Connected
                     && c_slot.operation_state == SlotOperationState::Idle);
@@ -4232,7 +4234,7 @@ impl RuntimeManager {
             );
             let prompt = format!(
                 "[Bridge V2 · ĐIỀU CHỈNH KẾ HOẠCH TRỰC TIẾP TRONG QUY TRÌNH — CHỈ ĐỌC]\n\
-Bạn là Codex (Kiến trúc sư điều phối). KHÔNG sửa file, KHÔNG gọi tool ghi.\n\
+Bạn là {} (Kiến trúc sư điều phối). KHÔNG sửa file, KHÔNG gọi tool ghi.\n\
 Hãy điều chỉnh kế hoạch **từ Bước {} trở về sau** dựa CHẶT trên các bước đã làm và đạt bên dưới.\n\
 KHÔNG sửa đổi hay lặp lại phần đã xong của Bước 1..{}. KHÔNG dùng lại các quyền/tệp mà người dùng đã TỪ CHỐI.\n\n\
 ### Yêu cầu điều chỉnh từ người dùng:\n{}\n\n\
@@ -4241,6 +4243,7 @@ KHÔNG sửa đổi hay lặp lại phần đã xong của Bước 1..{}. KHÔNG
 ### Các bước CÒN LẠI cần điều chỉnh/thay thế/bổ sung:\n{}\n\
 Trả về DUY NHẤT 1 khối JSON chuẩn:\n\
 ```json\n{{\n  \"bridge_plan_adjustment_v1\": true,\n  \"reason_vi\": \"<1-2 câu tiếng Việt ngắn gọn giải thích kế hoạch điều chỉnh dựa trên các bước đã đạt>\",\n  \"proposed_tail_steps\": [\n    {{\n      \"title\": \"<tên bước tiếng Việt rõ ràng>\",\n      \"objective\": \"<mục tiêu cụ thể kế thừa bước trước>\",\n      \"target_paths\": [\"path/to/file\"]\n    }}\n  ]\n}}\n```",
+                coord_name,
                 from_num,
                 split_idx,
                 if user_req_clean.is_empty() {
@@ -4305,7 +4308,7 @@ Trả về DUY NHẤT 1 khối JSON chuẩn:\n\
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Codex đã điều chỉnh kế hoạch dựa trên các bước đã hoàn thành.")
+                    .unwrap_or("Đặc vụ điều phối đã điều chỉnh kế hoạch dựa trên các bước đã hoàn thành.")
                     .to_string();
                 let arr = v.get("proposed_tail_steps")?.as_array()?;
                 let mut tail_steps = Vec::new();

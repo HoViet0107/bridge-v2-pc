@@ -3592,7 +3592,7 @@ impl MobileSyncController {
                     .unwrap_or("group")
                     .trim();
                 let slot = if target_raw.eq_ignore_ascii_case("group") || target_raw.is_empty() {
-                    SlotId::Codex
+                    snap.active_coordinator_slot()
                 } else {
                     SlotId::from_id_str(target_raw)
                         .ok_or_else(|| format!("Slot không hợp lệ: '{}'", target_raw))?
@@ -4954,6 +4954,7 @@ impl MobileSyncController {
                     return Err("Thiếu project_id.".into());
                 }
                 let sel = rt.select_registered_project(pid)?;
+                rt.auto_connect_core_agents(sel.workspace_path.clone());
                 Ok((format!("Đã chuyển sang dự án '{}'.", sel.name), None))
             }
             "register_project" => {

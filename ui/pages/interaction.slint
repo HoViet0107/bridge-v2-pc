@@ -149,6 +149,8 @@ export component InteractionPage inherits Rectangle {
     in-out property <bool> ask-plan-mode: false;
     in-out property <string> chat-mode: "exchange";
     in-out property <string> survey-target: "auto";
+    in property <string> coordinator-agent: "codex";
+    in property <bool> codex-quota-exhausted: false;
     in property <string> mode-suggestion: "";
     in property <string> pending-context-summary: "";
     in-out property <string> draft-text: "";
@@ -157,6 +159,7 @@ export component InteractionPage inherits Rectangle {
     in property <string> active-orchestrator-step-id: "";
     in property <string> active-orchestrator-recovery-id: "";
     callback select-survey-target(string);
+    callback switch-coordinator-agent(string);
     callback chat-mode-changed(string);
     callback accept-mode-suggestion(string);
     callback dismiss-mode-suggestion();
@@ -2239,8 +2242,115 @@ export component InteractionPage inherits Rectangle {
                             }
                         }
                     }
+
+                    // Spacer / divider before quick coordinator switcher
+                    Rectangle { width: 1px; height: 16px; background: Theme.border-subtle; y: 4px; }
+
+                    Text {
+                        text: I18n.vi ? "Điều phối:" : "Coord:";
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        height: 23px;
+                        border-radius: 11.5px;
+                        border-width: 1px;
+                        border-color: root.coordinator-agent != "carbon" ? Theme.accent-blue : Theme.border-strong;
+                        background: root.coordinator-agent != "carbon" ? Theme.accent-blue-soft : Theme.bg-subtle;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: "01 · Codex";
+                                font-size: 10.5px;
+                                font-weight: 700;
+                                color: root.coordinator-agent != "carbon" ? Theme.accent-blue : Theme.text-secondary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.switch-coordinator-agent("codex"); }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 23px;
+                        border-radius: 11.5px;
+                        border-width: 1px;
+                        border-color: root.coordinator-agent == "carbon" ? Theme.accent-blue : Theme.border-strong;
+                        background: root.coordinator-agent == "carbon" ? Theme.accent-blue-soft : Theme.bg-subtle;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: "04 · Carbon";
+                                font-size: 10.5px;
+                                font-weight: 700;
+                                color: root.coordinator-agent == "carbon" ? Theme.accent-blue : Theme.text-secondary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.switch-coordinator-agent("carbon"); }
+                        }
+                    }
                 }
                 } // end horizontal ScrollView
+
+                if root.coordinator-agent != "carbon" && root.codex-quota-exhausted: Rectangle {
+                    height: 32px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #f59e0b;
+                    background: #fffbeb;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 6px;
+                        spacing: 8px;
+                        alignment: space-between;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: I18n.vi
+                                ? "⚠ Codex đã hết hạn mức (quota/token). Chuyển sang 04 · Carbon để tiếp quản kèm đầy đủ ngữ cảnh bàn giao?"
+                                : "⚠ Codex quota exhausted. Switch to 04 · Carbon with full context handover?";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: #92400e;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Rectangle {
+                            height: 22px;
+                            y: 5px;
+                            border-radius: 6px;
+                            background: #d97706;
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 9px;
+                                Text {
+                                    text: I18n.vi ? "Chuyển sang Carbon" : "Switch to Carbon";
+                                    font-size: 10.5px;
+                                    font-weight: 700;
+                                    color: #ffffff;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.switch-coordinator-agent("carbon"); }
+                            }
+                        }
+                    }
+                }
 
                 if root.chat-mode == "survey": HorizontalLayout {
                     height: 26px;
@@ -2465,15 +2575,15 @@ export component InteractionPage inherits Rectangle {
                 Text {
                     text: root.chat-mode == "plan"
                         ? (I18n.vi
-                            ? ("Codex sẽ phân tích '" + root.selected-project-name + "' & trả về Thẻ Kế hoạch Quy trình đa đặc vụ.")
-                            : ("Codex will analyze '" + root.selected-project-name + "' & return an interactive Workflow Plan Card."))
+                            ? ((root.coordinator-agent == "carbon" ? "Carbon" : "Codex") + " sẽ phân tích '" + root.selected-project-name + "' & trả về Thẻ Kế hoạch Quy trình đa đặc vụ.")
+                            : ((root.coordinator-agent == "carbon" ? "Carbon" : "Codex") + " will analyze '" + root.selected-project-name + "' & return an interactive Workflow Plan Card."))
                         : root.chat-mode == "survey"
                         ? (I18n.vi
                             ? "Chế độ Khảo sát: gửi thẳng tới Hydrogen / Helium (chỉ đọc); tự động nối ngữ cảnh 2 chiều với Trao đổi & Lập kế hoạch."
                             : "Survey mode: dispatches directly to Hydrogen / Helium (read-only); syncs delta context both ways with Exchange & Plan.")
                         : (I18n.vi
-                            ? "Chế độ Trao đổi (mặc định): trò chuyện thường, không tự đổi chế độ hay tạo workflow. Điều chỉnh kế hoạch nằm trong trang Quy trình."
-                            : "Exchange mode (default): plain chat. Plan adjustment lives inside Workflows.");
+                            ? ("Chế độ Trao đổi (mặc định · Điều phối: " + (root.coordinator-agent == "carbon" ? "Carbon" : "Codex") + "): trò chuyện thường, không tự đổi chế độ hay tạo workflow. Điều chỉnh kế hoạch nằm trong trang Quy trình.")
+                            : ("Exchange mode (default · Coordinator: " + (root.coordinator-agent == "carbon" ? "Carbon" : "Codex") + "): plain chat. Plan adjustment lives inside Workflows."));
                     font-size: 11px;
                     color: root.chat-mode == "plan" ? Theme.accent-blue : Theme.text-muted;
                     overflow: elide;
@@ -2497,8 +2607,8 @@ export component InteractionPage inherits Rectangle {
                         horizontal-stretch: 1;
                         min-width: 0px;
                         text: I18n.vi
-                            ? "Lịch sử chỉ đọc — chỉ Kênh chung — Codex được phép nhập liệu"
-                            : "Read-only history — send messages in General — Codex channel only";
+                            ? ("Lịch sử chỉ đọc — chỉ Kênh chung — " + (root.coordinator-agent == "carbon" ? "Carbon" : "Codex") + " được phép nhập liệu")
+                            : ("Read-only history — send messages in General — " + (root.coordinator-agent == "carbon" ? "Carbon" : "Codex") + " channel only");
                         font-size: 12px;
                         color: Theme.text-muted;
                         vertical-alignment: center;

@@ -609,6 +609,66 @@ impl RuntimeSnapshot {
         &mut self.slots[slot_id.as_index()]
     }
 
+    pub fn is_carbon_coordinator(&self) -> bool {
+        self.app_settings
+            .coordinator_agent
+            .trim()
+            .eq_ignore_ascii_case("carbon")
+    }
+
+    pub fn active_coordinator_slot(&self) -> SlotId {
+        if self.is_carbon_coordinator() {
+            SlotId::Carbon
+        } else {
+            SlotId::Codex
+        }
+    }
+
+    pub fn active_coordinator_name(&self) -> &'static str {
+        if self.is_carbon_coordinator() {
+            "Carbon"
+        } else {
+            "Codex"
+        }
+    }
+
+    pub fn codex_quota_exhausted(&self) -> bool {
+        if self
+            .codex_env
+            .quota_snapshot
+            .as_ref()
+            .is_some_and(|q| q.is_quota_exhausted())
+        {
+            return true;
+        }
+        let c = self.slot(SlotId::Codex);
+        if let Some(err) = c.error.as_deref() {
+            let low = err.to_ascii_lowercase();
+            if low.contains("quota")
+                || low.contains("rate limit")
+                || low.contains("usage limit")
+                || low.contains("limit reached")
+                || low.contains("insufficient_quota")
+                || low.contains("429")
+            {
+                return true;
+            }
+        }
+        if let Some(last_err) = c.messages.iter().rev().find(|m| m.sender_kind == "error") {
+            let low = last_err.body.to_ascii_lowercase();
+            if low.contains("quota")
+                || low.contains("rate limit")
+                || low.contains("usage limit")
+                || low.contains("limit reached")
+                || low.contains("insufficient_quota")
+                || low.contains("429")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn has_any_orchestration_busy(&self) -> bool {
         self.active_operations() > 0
             || self.codex_mediating_permission
@@ -2089,6 +2149,22 @@ impl RuntimeManager {
             self.refresh_cached_workspace_fs_info();
         }
         self.emit();
+        #[cfg(not(test))]
+        if clean_key == "coordinator_agent" {
+            let (coord_slot, active_ws) = {
+                let g = self.inner.lock().unwrap();
+                let ws = g
+                    .snapshot
+                    .registered_projects
+                    .iter()
+                    .find(|p| p.is_selected)
+                    .map(|p| p.workspace_path.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| g.snapshot.app_settings.default_workspace_path.clone());
+                (g.snapshot.active_coordinator_slot(), ws)
+            };
+            self.ensure_slot_connected_or_created(coord_slot, active_ws);
+        }
         Ok(updated)
     }
 
@@ -3309,6 +3385,72 @@ impl RuntimeManager {
         self.emit();
     }
 
+    /// Ensures a slot is connected (resuming its bound session if valid, or creating a fresh one once
+    /// if unbound or stale/unavailable). Safely no-ops if already Connected/Connecting/Reconnecting or busy.
+    pub fn ensure_slot_connected_or_created(&self, slot_id: SlotId, workspace: String) {
+        self.ensure_slot_connected_or_created_with_delay(slot_id, workspace, 0);
+    }
+
+    fn ensure_slot_connected_or_created_with_delay(
+        &self,
+        slot_id: SlotId,
+        workspace: String,
+        start_delay_ms: u64,
+    ) {
+        let target_opt = {
+            let g = self.inner.lock().unwrap();
+            let s = g.snapshot.slot(slot_id);
+            if matches!(
+                s.connection_state,
+                SlotConnectionState::Connected
+                    | SlotConnectionState::Connecting
+                    | SlotConnectionState::Reconnecting
+            ) || s.operation_state.blocks_mutation()
+            {
+                return;
+            }
+            let raw_id = if !s.selected_session_id.trim().is_empty() {
+                s.selected_session_id.trim().to_string()
+            } else {
+                String::new()
+            };
+            if !raw_id.is_empty()
+                && g.check_duplicate_session_owner(slot_id, s.provider, &raw_id)
+                    .is_ok()
+            {
+                Some(raw_id)
+            } else {
+                None
+            }
+        };
+        let _ = self.spawn_slot_connect_opts(
+            slot_id,
+            workspace,
+            target_opt,
+            false,
+            None,
+            true,
+            start_delay_ms,
+        );
+    }
+
+    /// Automatically connects the 4 core Bridge agents (`Codex`, `Hydrogen`, `Neon`, `Carbon`)
+    /// in the background with a 150ms stagger between AGY slots.
+    pub fn auto_connect_core_agents(&self, workspace: String) {
+        if workspace.trim().is_empty() {
+            return;
+        }
+        let schedule: [(SlotId, u64); 4] = [
+            (SlotId::Codex, 0),
+            (SlotId::Hydrogen, 0),
+            (SlotId::Neon, 150),
+            (SlotId::Carbon, 300),
+        ];
+        for (slot_id, delay_ms) in schedule {
+            self.ensure_slot_connected_or_created_with_delay(slot_id, workspace.clone(), delay_ms);
+        }
+    }
+
     /// Single atomic connection launcher guaranteeing every attempt reaches a terminal state.
     fn spawn_slot_connect(
         &self,
@@ -3317,6 +3459,28 @@ impl RuntimeManager {
         target_session_id: Option<String>,
         is_reconnect: bool,
         custom_new_label: Option<String>,
+    ) -> Result<(), String> {
+        self.spawn_slot_connect_opts(
+            slot_id,
+            workspace,
+            target_session_id,
+            is_reconnect,
+            custom_new_label,
+            false,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_slot_connect_opts(
+        &self,
+        slot_id: SlotId,
+        workspace: String,
+        target_session_id: Option<String>,
+        is_reconnect: bool,
+        custom_new_label: Option<String>,
+        auto_fallback_fresh_on_unavailable: bool,
+        start_delay_ms: u64,
     ) -> Result<(), String> {
         let cwd = resolve_safe_cwd(&workspace);
         let (provider, req_model, req_effort, epoch) = {
@@ -3405,6 +3569,16 @@ impl RuntimeManager {
                 }
             });
             // Shut down any old Bridge-owned child process for THIS slot only.
+            if start_delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(start_delay_ms)).await;
+                let still_mine = {
+                    let g = inner.lock().unwrap();
+                    g.connect_epoch.get(&slot_id).copied().unwrap_or(0) == epoch
+                };
+                if !still_mine {
+                    return;
+                }
+            }
             if let Some(old) = handle_slot.lock().await.take() {
                 old.shutdown().await;
             }
@@ -3416,10 +3590,23 @@ impl RuntimeManager {
 
             match provider {
                 ProviderKind::Codex => {
-                    match CodexConnection::connect(&cwd, target).await {
+                    let mut used_target = target;
+                    let codex_conn_res = match CodexConnection::connect(&cwd, used_target).await {
+                        Ok(c) => Ok(c),
+                        Err(err)
+                            if auto_fallback_fresh_on_unavailable
+                                && used_target.is_some()
+                                && is_stale_session_connect_error(&err) =>
+                        {
+                            used_target = None;
+                            CodexConnection::connect(&cwd, None).await
+                        }
+                        Err(err) => Err(err),
+                    };
+                    match codex_conn_res {
                         Ok(mut conn) => {
                             let tid = conn.thread_id().to_string();
-                            let new_label_opt = if target.is_none() {
+                            let new_label_opt = if used_target.is_none() {
                                 let proj_name = {
                                     let g = inner.lock().unwrap();
                                     active_project_short_name(&g.snapshot, &cwd)
@@ -3462,7 +3649,7 @@ impl RuntimeManager {
 
                             *handle_slot.lock().await = Some(SlotHandle::Codex(conn));
 
-                            let should_fetch_turns = target.is_some() && history.is_empty();
+                            let should_fetch_turns = used_target.is_some() && history.is_empty();
                             let (snap, persisted, initial_batch) = {
                                 let mut g = inner.lock().unwrap();
                                 if quota.is_some() {
@@ -3641,7 +3828,21 @@ impl RuntimeManager {
                         Some(req_effort.as_str())
                     };
 
-                    match AgyConnection::connect(&cwd, target, rm_opt, re_opt).await {
+                    let mut used_target = target;
+                    let agy_conn_res =
+                        match AgyConnection::connect(&cwd, used_target, rm_opt, re_opt).await {
+                            Ok(c) => Ok(c),
+                            Err(err)
+                                if auto_fallback_fresh_on_unavailable
+                                    && used_target.is_some()
+                                    && is_stale_session_connect_error(&err) =>
+                            {
+                                used_target = None;
+                                AgyConnection::connect(&cwd, None, rm_opt, re_opt).await
+                            }
+                            Err(err) => Err(err),
+                        };
+                    match agy_conn_res {
                         Ok(mut conn) => {
                             // Defense-in-depth: if the resumed/new AGY session reported an Orchestrator model
                             // or drifted off the slot's expected fixed Gemini 4 model, switch it immediately!
@@ -3660,7 +3861,7 @@ impl RuntimeManager {
                             }
 
                             let sid = conn.session_id().to_string();
-                            let new_label_opt = if target.is_none() {
+                            let new_label_opt = if used_target.is_none() {
                                 let proj_name = {
                                     let g = inner.lock().unwrap();
                                     active_project_short_name(&g.snapshot, &cwd)
@@ -3802,7 +4003,7 @@ impl RuntimeManager {
                                 };
 
                                 let s = g.snapshot.slot_mut(slot_id);
-                                s.history_notice = if target.is_none() || replayed_count > 0 {
+                                s.history_notice = if used_target.is_none() || replayed_count > 0 {
                                     String::new()
                                 } else if !used_session_load {
                                     if s.messages.is_empty() {
@@ -4869,9 +5070,11 @@ impl RuntimeManager {
         F: FnOnce(Result<String, String>) + Send + 'static,
     {
         let (task, head_op, vi) = self.locate_active_recoverable_head_op()?;
-        let (banner_msg, mut pre_cancel_rx) = {
+        let (coord_slot, banner_msg, mut pre_cancel_rx) = {
             let mut g = self.inner.lock().unwrap();
-            let c_slot = g.snapshot.slot(SlotId::Codex);
+            let coord_slot = g.snapshot.active_coordinator_slot();
+            let coord_name = coord_slot.display_name();
+            let c_slot = g.snapshot.slot(coord_slot);
             #[cfg(not(test))]
             let has_mock = false;
             #[cfg(test)]
@@ -4881,50 +5084,49 @@ impl RuntimeManager {
                     || c_slot.operation_state != SlotOperationState::Idle)
             {
                 return Err(if vi {
-                    "Slot 1 · Codex chưa kết nối hoặc đang bận. Vui lòng kết nối Codex trước hoặc dùng nút 'Tôi Cấp quyền & Chạy lại Bước'.".into()
+                    format!("{} chưa kết nối hoặc đang bận. Vui lòng kết nối {} trước hoặc dùng nút 'Tôi Cấp quyền & Chạy lại Bước'.", coord_name, coord_name)
                 } else {
-                    "Slot 1 · Codex is not Connected & Idle. Connect Codex first or use 'Grant Scope & Retry'.".into()
+                    format!("{} is not Connected & Idle. Connect {} first or use 'Grant Scope & Retry'.", coord_name, coord_name)
                 });
             }
             if !has_mock
-                && g.snapshot
-                    .codex_env
-                    .quota_snapshot
-                    .as_ref()
-                    .is_some_and(|q| q.is_quota_exhausted())
+                && coord_slot == SlotId::Codex
+                && g.snapshot.codex_quota_exhausted()
             {
                 return Err(if vi {
-                    "Hạn mức Slot 1 · Codex hiện đã chạm trần.".into()
+                    "Hạn mức Slot 1 · Codex hiện đã chạm trần. Bạn có thể chuyển Đặc vụ Điều phối chính sang Carbon trong Cài đặt.".into()
                 } else {
-                    "Slot 1 · Codex quota is exhausted.".into()
+                    "Slot 1 · Codex quota is exhausted. Switch Primary Coordinator to Carbon in Settings.".into()
                 });
             }
             g.auto_da2_postblock_attempts.remove(&head_op.operation_id);
             g.in_turn_da3_escalated_ops.remove(&head_op.operation_id);
             let msg = if vi {
                 format!(
-                    "⏳ Codex (DA2) đang đánh giá bước dừng {} ({}) trong phạm vi dự án (không tốn ngân sách Sửa đổi 5/5)...",
+                    "⏳ {} (DA2) đang đánh giá bước dừng {} ({}) trong phạm vi dự án (không tốn ngân sách Sửa đổi 5/5)...",
+                    coord_name,
                     head_op.operation_id,
                     head_op.slot_id.display_name()
                 )
             } else {
                 format!(
-                    "⏳ Codex (DA2) evaluating halted step {} ({}) (zero 5/5 Revision budget burn)...",
+                    "⏳ {} (DA2) evaluating halted step {} ({}) (zero 5/5 Revision budget burn)...",
+                    coord_name,
                     head_op.operation_id,
                     head_op.slot_id.display_name()
                 )
             };
             let (pre_cancel_tx, pre_cancel_rx) = oneshot::channel::<()>();
-            g.cancels.insert(SlotId::Codex, pre_cancel_tx);
+            g.cancels.insert(coord_slot, pre_cancel_tx);
             g.snapshot.codex_mediating_permission = true;
             g.snapshot.codex_mediating_banner_text = msg.clone();
             g.codex_da2_active = true;
-            let c_mut = g.snapshot.slot_mut(SlotId::Codex);
+            let c_mut = g.snapshot.slot_mut(coord_slot);
             c_mut.operation_state = SlotOperationState::Sending;
-            c_mut.current_assignment = "Codex (DA2) Permission Arbitration".into();
+            c_mut.current_assignment = format!("{} (DA2) Permission Arbitration", coord_name);
             g.orchestration.control.last_feedback = msg.clone();
             g.sync_orchestration_snapshot();
-            (msg, pre_cancel_rx)
+            (coord_slot, msg, pre_cancel_rx)
         };
         self.emit();
 
@@ -4943,16 +5145,20 @@ impl RuntimeManager {
                         g.codex_da2_active = false;
                         g.snapshot.codex_mediating_permission = false;
                         g.snapshot.codex_mediating_banner_text.clear();
-                        g.cancels.remove(&SlotId::Codex);
-                        let c_mut = g.snapshot.slot_mut(SlotId::Codex);
+                        g.cancels.remove(&coord_slot);
+                        let c_mut = g.snapshot.slot_mut(coord_slot);
                         if matches!(
                             c_mut.operation_state,
                             SlotOperationState::Sending | SlotOperationState::Cancelling
                         ) {
                             c_mut.operation_state = SlotOperationState::Idle;
                         }
-                        if c_mut.current_assignment.contains("Codex (DA2)") {
-                            c_mut.current_assignment = "Idle (Chief Supervisor)".into();
+                        if c_mut.current_assignment.contains("(DA2)") {
+                            c_mut.current_assignment = if coord_slot == SlotId::Codex {
+                                "Idle (Chief Supervisor)".into()
+                            } else {
+                                "Idle".into()
+                            };
                         }
                         g.snapshot.clone()
                     };
@@ -7318,10 +7524,11 @@ impl RuntimeManager {
                     .into(),
             );
         }
+        let coord_slot = self.inner.lock().unwrap().snapshot.active_coordinator_slot();
         if let Some(plan_prompt) = ask_plan_instruction {
-            return self.send_message(SlotId::Codex, plan_prompt, workspace);
+            return self.send_message(coord_slot, plan_prompt, workspace);
         }
-        self.send_message(SlotId::Codex, raw_prompt, workspace)
+        self.send_message(coord_slot, raw_prompt, workspace)
     }
 
     fn direct_dispatch_handles(&self) -> DirectDispatchHandles {
@@ -7944,6 +8151,27 @@ fn dispatch_direct_turn_with_handles(
                                     .context_watermarks
                                     .insert(meta.watermark_key.clone(), meta.forwarded_max_seq);
                                 wm_updates.push((meta.watermark_key, meta.forwarded_max_seq));
+                            }
+                        }
+                        if meta.handover_watermark_seq > 0
+                            && !meta.handover_watermark_key.is_empty()
+                        {
+                            let prev_ho = g
+                                .snapshot
+                                .v31
+                                .context_watermarks
+                                .get(&meta.handover_watermark_key)
+                                .copied()
+                                .unwrap_or(0);
+                            if meta.handover_watermark_seq > prev_ho {
+                                g.snapshot.v31.context_watermarks.insert(
+                                    meta.handover_watermark_key.clone(),
+                                    meta.handover_watermark_seq,
+                                );
+                                wm_updates.push((
+                                    meta.handover_watermark_key,
+                                    meta.handover_watermark_seq,
+                                ));
                             }
                         }
                         Some((entry, wm_updates))
@@ -13952,45 +14180,51 @@ impl OrchestrationRuntimeCtx {
         let has_mock = maybe_mock.is_some();
 
         #[allow(unused_mut)]
-        let (cached_quota, mut cancel_rx) = {
+        let (coord_slot, workspace_ro, lang_vi_ro, cached_quota, mut cancel_rx) = {
             let mut g = self.inner.lock().unwrap();
-            let s = g.snapshot.slot(SlotId::Codex);
+            let coord_slot = g.snapshot.active_coordinator_slot();
+            let coord_name = coord_slot.display_name();
+            let s = g.snapshot.slot(coord_slot);
             if s.operation_state == SlotOperationState::Cancelling {
-                return Err("DA2_CANCELLED_BY_USER: Codex (DA2) arbitration cancelled.".into());
+                return Err(format!("DA2_CANCELLED_BY_USER: {} (DA2) arbitration cancelled.", coord_name));
             }
             let prelatched_by_caller = g.codex_da2_active
-                && s.current_assignment.contains("Codex (DA2)")
+                && s.current_assignment.contains("(DA2)")
                 && s.operation_state == SlotOperationState::Sending;
             if prelatched_by_caller && !g.snapshot.codex_mediating_permission {
-                return Err("DA2_CANCELLED_BY_USER: Codex (DA2) arbitration cancelled.".into());
+                return Err(format!("DA2_CANCELLED_BY_USER: {} (DA2) arbitration cancelled.", coord_name));
             }
             if !has_mock {
                 if s.connection_state != SlotConnectionState::Connected {
-                    return Err("Slot 1 · Codex is not Connected & Idle.".into());
+                    return Err(format!("{} is not Connected & Idle.", coord_name));
                 }
                 if s.operation_state != SlotOperationState::Idle && !prelatched_by_caller {
-                    return Err("Slot 1 · Codex is not Connected & Idle.".into());
+                    return Err(format!("{} is not Connected & Idle.", coord_name));
                 }
-                if g.snapshot
-                    .codex_env
-                    .quota_snapshot
-                    .as_ref()
-                    .is_some_and(|q| q.is_quota_exhausted())
-                {
+                if coord_slot == SlotId::Codex && g.snapshot.codex_quota_exhausted() {
                     return Err("Slot 1 · Codex quota is exhausted.".into());
                 }
             } else if s.operation_state != SlotOperationState::Idle && !prelatched_by_caller {
-                return Err("Slot 1 · Codex is currently busy.".into());
+                return Err(format!("{} is currently busy.", coord_name));
             }
 
+            let ws_ro = g
+                .snapshot
+                .registered_projects
+                .iter()
+                .find(|p| p.is_selected)
+                .map(|p| p.workspace_path.clone())
+                .filter(|w| !w.trim().is_empty())
+                .unwrap_or_else(|| g.snapshot.app_settings.default_workspace_path.clone());
+            let vi_ro = g.snapshot.app_settings.language.trim() != "en";
             let quota = g.snapshot.codex_env.quota_snapshot.clone();
             let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-            g.cancels.insert(SlotId::Codex, cancel_tx);
+            g.cancels.insert(coord_slot, cancel_tx);
             g.codex_da2_active = true;
-            let c_mut = g.snapshot.slot_mut(SlotId::Codex);
+            let c_mut = g.snapshot.slot_mut(coord_slot);
             c_mut.operation_state = SlotOperationState::Sending;
-            c_mut.current_assignment = "Codex (DA2) Permission Arbitration".into();
-            (quota, cancel_rx)
+            c_mut.current_assignment = format!("{} (DA2) Permission Arbitration", coord_name);
+            (coord_slot, ws_ro, vi_ro, quota, cancel_rx)
         };
         self.emit();
 
@@ -14001,16 +14235,20 @@ impl OrchestrationRuntimeCtx {
                 let snap = {
                     let mut g = inner_g.lock().unwrap();
                     g.codex_da2_active = false;
-                    g.cancels.remove(&SlotId::Codex);
-                    let c_mut = g.snapshot.slot_mut(SlotId::Codex);
+                    g.cancels.remove(&coord_slot);
+                    let c_mut = g.snapshot.slot_mut(coord_slot);
                     if matches!(
                         c_mut.operation_state,
                         SlotOperationState::Sending | SlotOperationState::Cancelling
                     ) {
                         c_mut.operation_state = SlotOperationState::Idle;
                     }
-                    if c_mut.current_assignment.contains("Codex (DA2)") {
-                        c_mut.current_assignment = "Idle (Chief Supervisor)".into();
+                    if c_mut.current_assignment.contains("(DA2)") {
+                        c_mut.current_assignment = if coord_slot == SlotId::Codex {
+                            "Idle (Chief Supervisor)".into()
+                        } else {
+                            "Idle".into()
+                        };
                     }
                     g.snapshot.clone()
                 };
@@ -14034,14 +14272,11 @@ impl OrchestrationRuntimeCtx {
             return res;
         }
 
-        let Some(codex_arc) = self.handles.get(&SlotId::Codex) else {
-            return Err("Codex slot handle missing.".into());
+        let Some(coord_arc) = self.handles.get(&coord_slot) else {
+            return Err(format!("{} slot handle missing.", coord_slot.display_name()));
         };
-        let Ok(mut guard) = codex_arc.try_lock() else {
-            return Err("Slot 1 · Codex handle is currently busy.".into());
-        };
-        let Some(SlotHandle::Codex(conn)) = guard.as_mut() else {
-            return Err("Slot 1 · Codex native handle is not open.".into());
+        let Ok(mut guard) = coord_arc.try_lock() else {
+            return Err(format!("{} handle is currently busy.", coord_slot.display_name()));
         };
 
         let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(32);
@@ -14051,20 +14286,51 @@ impl OrchestrationRuntimeCtx {
         let inner_timeout = Arc::clone(&self.inner);
         let timeout_jh = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            let tx_opt = inner_timeout.lock().unwrap().cancels.remove(&SlotId::Codex);
+            let tx_opt = inner_timeout.lock().unwrap().cancels.remove(&coord_slot);
             if let Some(tx) = tx_opt {
                 let _ = tx.send(());
             }
         });
-        let outcome = conn
-            .send_message(prompt, None, None, cached_quota.as_ref(), ev_tx, cancel_rx)
-            .await;
+        let outcome = match guard.as_mut() {
+            Some(SlotHandle::Codex(conn)) => {
+                conn.send_message(prompt, None, None, cached_quota.as_ref(), ev_tx, cancel_rx)
+                    .await
+            }
+            Some(SlotHandle::Agy(conn)) => {
+                let ro_policy = NativeTurnPermissionPolicy::read_only_in_workspace(
+                    &workspace_ro,
+                    "CarbonCoordinatorDA2ReadOnly",
+                    lang_vi_ro,
+                );
+                let eff = resolve_agy_effort_capability("high", conn.available_efforts());
+                conn.send_message(
+                    prompt,
+                    eff.as_deref(),
+                    &ro_policy,
+                    None,
+                    ev_tx,
+                    cancel_rx,
+                )
+                .await
+            }
+            None => {
+                timeout_jh.abort();
+                drop(ev_tx);
+                let _ = drain.await;
+                return Err(format!(
+                    "{} native handle is not open.",
+                    coord_slot.display_name()
+                ));
+            }
+        };
         timeout_jh.abort();
         let _ = drain.await;
 
-        if let Some(q) = outcome.quota_snapshot {
-            let mut g = self.inner.lock().unwrap();
-            g.snapshot.codex_env.quota_snapshot = Some(q);
+        if coord_slot == SlotId::Codex {
+            if let Some(q) = outcome.quota_snapshot {
+                let mut g = self.inner.lock().unwrap();
+                g.snapshot.codex_env.quota_snapshot = Some(q);
+            }
         }
 
         drop(codex_slot_guard.take());
@@ -14074,11 +14340,17 @@ impl OrchestrationRuntimeCtx {
                 Ok(outcome.final_text)
             }
             TurnEndKind::Cancelled => {
-                Err("DA2_CANCELLED_BY_USER: Codex (DA2) arbitration cancelled or timed out (60s).".into())
+                Err(format!(
+                    "DA2_CANCELLED_BY_USER: {} (DA2) arbitration cancelled or timed out (60s).",
+                    coord_slot.display_name()
+                ))
             }
-            _ => Err(outcome
-                .error_detail
-                .unwrap_or_else(|| "Codex DA2 returned an empty or non-completed response.".into())),
+            _ => Err(outcome.error_detail.unwrap_or_else(|| {
+                format!(
+                    "{} DA2 returned an empty or non-completed response.",
+                    coord_slot.display_name()
+                )
+            })),
         }
     }
 
@@ -14097,16 +14369,19 @@ impl OrchestrationRuntimeCtx {
             let g = self.inner.lock().unwrap();
             let vi = g.snapshot.app_settings.language.trim() != "en";
             let t = g.orchestration.task(task_id).cloned();
-            let c_slot = g.snapshot.slot(SlotId::Codex);
-            let quota_exhausted = g
-                .snapshot
-                .codex_env
-                .quota_snapshot
-                .as_ref()
-                .is_some_and(|q| q.is_quota_exhausted());
-            let ready = c_slot.connection_state == SlotConnectionState::Connected
-                && c_slot.operation_state == SlotOperationState::Idle
-                && !quota_exhausted;
+            let coord_slot = g.snapshot.active_coordinator_slot();
+            // Self-lock safeguard: if Carbon is both coordinator and the currently running verifier,
+            // do not recursively lock Carbon's own handle — park cleanly for User DA3 on Flowcard!
+            let ready = if coord_slot == acting_slot {
+                false
+            } else {
+                let c_slot = g.snapshot.slot(coord_slot);
+                let quota_exhausted =
+                    coord_slot == SlotId::Codex && g.snapshot.codex_quota_exhausted();
+                c_slot.connection_state == SlotConnectionState::Connected
+                    && c_slot.operation_state == SlotOperationState::Idle
+                    && !quota_exhausted
+            };
             (vi, t, ready)
         };
 
@@ -14708,6 +14983,32 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
     ) -> HandoverEvaluation {
         let eval = {
             let mut g = self.inner.lock().unwrap();
+            // Dynamically route queued read-only FrameTaskPrompt / TechnicalReview ops to the
+            // user-configured primary coordinator (`Codex` or `Carbon`), never violating AGY
+            // `ChiefSupervisor` governance invariant.
+            let active_coord = g.snapshot.active_coordinator_slot();
+            if let Some(op_mut) = g.orchestration.operations.iter_mut().find(|o| o.operation_id == op_id) {
+                if op_mut.state == OperationState::Queued
+                    && matches!(
+                        op_mut.kind,
+                        OperationKind::FrameTaskPrompt | OperationKind::TechnicalReview
+                    )
+                    && matches!(op_mut.slot_id, SlotId::Codex | SlotId::Carbon)
+                    && op_mut.slot_id != active_coord
+                {
+                    op_mut.slot_id = active_coord;
+                    op_mut.role = if active_coord == SlotId::Carbon {
+                        if op_mut.kind == OperationKind::FrameTaskPrompt {
+                            AgentRole::Planner
+                        } else {
+                            AgentRole::IndependentReviewer
+                        }
+                    } else {
+                        AgentRole::ChiefSupervisor
+                    };
+                    g.sync_orchestration_snapshot();
+                }
+            }
             let slot_states = g.slot_gate_states();
             let Some(op) = g.orchestration.operation(op_id).cloned() else {
                 return HandoverEvaluation {
@@ -15618,9 +15919,11 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
         let (vi, blocked_reqs, last_slot_msg_body) = {
             let g = self.inner.lock().unwrap();
             let vi = g.snapshot.app_settings.language.trim() != "en";
-            let c_slot = g.snapshot.slot(SlotId::Codex);
+            let coord_slot = g.snapshot.active_coordinator_slot();
+            let coord_name = coord_slot.display_name();
+            let c_slot = g.snapshot.slot(coord_slot);
             let prelatched_by_caller = g.codex_da2_active
-                && c_slot.current_assignment.contains("Codex (DA2)")
+                && c_slot.current_assignment.contains("(DA2)")
                 && c_slot.operation_state == SlotOperationState::Sending;
             #[cfg(not(test))]
             let has_mock = false;
@@ -15631,9 +15934,9 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
                     || (c_slot.operation_state != SlotOperationState::Idle && !prelatched_by_caller))
             {
                 return Err(if vi {
-                    "Slot 1 · Codex chưa kết nối hoặc đang bận. Vui lòng kết nối Codex trước hoặc dùng nút 'Tôi Cấp quyền & Chạy lại Bước'.".into()
+                    format!("{} chưa kết nối hoặc đang bận. Vui lòng kết nối {} trước hoặc dùng nút 'Tôi Cấp quyền & Chạy lại Bước'.", coord_name, coord_name)
                 } else {
-                    "Slot 1 · Codex is not Connected & Idle. Connect Codex first or use 'Grant Scope & Retry'.".into()
+                    format!("{} is not Connected & Idle. Connect {} first or use 'Grant Scope & Retry'.", coord_name, coord_name)
                 });
             }
             let reqs = g
@@ -16586,6 +16889,20 @@ fn inspect_target_files_on_disk_for_da2(
         }
     }
     out
+}
+
+fn is_stale_session_connect_error(err: &ConnectError) -> bool {
+    if matches!(err, ConnectError::SessionUnavailable(_)) {
+        return true;
+    }
+    let low = err.message().to_ascii_lowercase();
+    low.contains("not found")
+        || low.contains("no such session")
+        || low.contains("session unavailable")
+        || low.contains("thread not found")
+        || low.contains("does not exist")
+        || low.contains("invalid session")
+        || low.contains("missing session")
 }
 
 fn apply_connect_error(

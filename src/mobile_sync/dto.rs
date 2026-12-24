@@ -961,6 +961,10 @@ pub struct MobileSettingsDto {
     pub codex_cli_version: String,
     pub agy_cli_status: String,
     pub agy_cli_version: String,
+    #[serde(default = "default_coordinator_agent")]
+    pub coordinator_agent: String,
+    #[serde(default)]
+    pub codex_quota_exhausted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1008,6 +1012,9 @@ fn default_v31_survey_target() -> String {
     "auto".to_string()
 }
 
+fn default_coordinator_agent() -> String {
+    "codex".to_string()
+}
 fn default_v31_chat_mode() -> String {
     "exchange".to_string()
 }
@@ -5777,7 +5784,7 @@ pub fn summarize_long_chat_report(
     }
 }
 
-fn project_message_dto(
+pub(crate) fn project_message_dto(
     m: &LiveMessage,
     fallback_slot: SlotId,
     active_ws: &str,
@@ -5797,7 +5804,7 @@ fn project_message_dto(
     };
     let tr_key = format!("msg:{}:{}", slot_str, uid_part);
 
-    let (mut clean_body, plan_opt) = if slot_str == "codex" && m.sender_kind == "agent" && !m.streaming {
+    let (mut clean_body, plan_opt) = if matches!(slot_str, "codex" | "carbon") && m.sender_kind == "agent" && !m.streaming {
         if let Ok(mut cache) = plan_cache.lock() {
             cache.get_or_extract_plan(m.id, &m.body, active_ws)
         } else {
@@ -8531,6 +8538,9 @@ pub fn project_mobile_sync_state(
         codex_cli_version,
         agy_cli_status,
         agy_cli_version,
+        coordinator_agent: crate::storage::normalize_coordinator_agent(&cfg.coordinator_agent)
+            .to_string(),
+        codex_quota_exhausted: snap.codex_quota_exhausted(),
     };
 
     MobileSyncStateDto {

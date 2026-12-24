@@ -2406,24 +2406,25 @@ impl OrchestrationEngine {
                 hg05_err = Some(conflict);
             }
         } else if op.kind == OperationKind::TechnicalReview {
-            // If Codex acted as Author/Modifier under CSG10, independent non-Codex verification
-            // must be completed and recorded BEFORE Codex technical acceptance review!
-            let codex_was_author = self.participations.iter().any(|p| {
+            // If the reviewing coordinator slot (Codex or Carbon) acted as Author/Modifier,
+            // independent verification by a different slot must complete BEFORE TechnicalReview!
+            let reviewer_was_author = self.participations.iter().any(|p| {
                 p.task_id == op.task_id
-                    && p.slot_id == SlotId::Codex
+                    && p.slot_id == op.slot_id
                     && p.participation_role.is_write_participant()
             });
-            if codex_was_author {
-                let has_non_codex_verification = self.operations.iter().any(|o| {
+            if reviewer_was_author {
+                let has_other_verification = self.operations.iter().any(|o| {
                     o.task_id == op.task_id
                         && o.kind == OperationKind::IndependentVerification
-                        && o.slot_id != SlotId::Codex
+                        && o.slot_id != op.slot_id
                         && o.state == OperationState::Completed
                 });
-                if !has_non_codex_verification {
-                    hg05_err = Some(
-                        "Codex authored changes under CSG10; independent non-Codex verification must complete before TechnicalReview (CSR-R59).".into(),
-                    );
+                if !has_other_verification {
+                    hg05_err = Some(format!(
+                        "{} authored changes; independent verification by another slot must complete before TechnicalReview (CSR-R59).",
+                        op.slot_id.display_name()
+                    ));
                 }
             }
         }

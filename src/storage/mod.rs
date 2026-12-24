@@ -392,6 +392,8 @@ pub struct AppSettingsRecord {
     pub notify_workflow_done_or_blocked: bool,
     pub notify_connection_issue: bool,
     pub notify_internal_n0: bool,
+    // Configurable primary coordinator agent: "codex" (default) | "carbon"
+    pub coordinator_agent: String,
 }
 
 impl Default for AppSettingsRecord {
@@ -446,7 +448,17 @@ impl Default for AppSettingsRecord {
             notify_workflow_done_or_blocked: true,
             notify_connection_issue: true,
             notify_internal_n0: false,
+            coordinator_agent: "codex".to_string(),
         }
+    }
+}
+
+/// Normalizes persisted coordinator agent identifier to `"carbon"` or `"codex"` (default).
+pub fn normalize_coordinator_agent(raw: &str) -> &'static str {
+    if raw.trim().eq_ignore_ascii_case("carbon") {
+        "carbon"
+    } else {
+        "codex"
     }
 }
 
@@ -4239,6 +4251,9 @@ impl StateStore {
                 }
                 "notify_connection_issue" => rec.notify_connection_issue = v != "false" && v != "0",
                 "notify_internal_n0" => rec.notify_internal_n0 = v == "true" || v == "1",
+                "coordinator_agent" => {
+                    rec.coordinator_agent = normalize_coordinator_agent(&v).to_string();
+                }
                 _ => {}
             }
         }
@@ -4433,6 +4448,7 @@ impl StateStore {
             "mobile_ntfy_topic" => sanitize_mobile_ntfy_topic(value),
             "quiet_hours_start" => sanitize_hhmm_time(value, "23:00"),
             "quiet_hours_end" => sanitize_hhmm_time(value, "07:00"),
+            "coordinator_agent" => normalize_coordinator_agent(value).to_string(),
             _ => value.to_string(),
         };
         let conn = self.connect()?;
@@ -4498,7 +4514,8 @@ impl StateStore {
         let clean_web_pass_proof = rec.mobile_web_pass_proof_sha256.trim().to_ascii_lowercase();
         let clean_qh_start = sanitize_hhmm_time(&rec.quiet_hours_start, "23:00");
         let clean_qh_end = sanitize_hhmm_time(&rec.quiet_hours_end, "07:00");
-        let pairs: [(&str, &str); 49] = [
+        let clean_coordinator_agent = normalize_coordinator_agent(&rec.coordinator_agent);
+        let pairs: [(&str, &str); 50] = [
             ("language", rec.language.as_str()),
             ("startup_behavior", rec.startup_behavior.as_str()),
             ("last_active_page", last_page_str.as_str()),
@@ -4557,6 +4574,7 @@ impl StateStore {
             ),
             ("notify_connection_issue", if rec.notify_connection_issue { "true" } else { "false" }),
             ("notify_internal_n0", if rec.notify_internal_n0 { "true" } else { "false" }),
+            ("coordinator_agent", clean_coordinator_agent),
         ];
         for (k, v) in pairs {
             tx.execute(

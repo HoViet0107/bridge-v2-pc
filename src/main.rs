@@ -946,7 +946,7 @@ impl NotificationTracker {
                             .map(|m| m.status.as_str())
                             .unwrap_or("completed");
                         if last_status != "cancelled" {
-                            let proposed_plan_uid = if sid == SlotId::Codex {
+                            let proposed_plan_uid = if matches!(sid, SlotId::Codex | SlotId::Carbon) {
                                 view.messages.last().and_then(|m| {
                                     if !m.streaming && m.sender_kind == "agent" {
                                         extract_plan_from_markdown(&m.body, "")
@@ -3031,20 +3031,21 @@ fn shared_interaction_message_key(m: &runtime::LiveMessage, fallback_slot: SlotI
 /// - Option `0` (`id: "group"`): Unified Group Chat (`Kênh Chung · Nhóm 6 Agent`)
 /// - Options `1..=6` (`id: "codex" | "hydrogen" | "neon" | "carbon" | "flexible" | "agent6"`): 6 isolated Agent Slots.
 fn build_interaction_slot_options(snap: &RuntimeSnapshot, vi: bool) -> Vec<DropdownOptionModel> {
-    let codex_view = snap.slot(SlotId::Codex);
-    let codex_state = localized_connection_state(codex_view.connection_state, vi);
+    let coord_slot = snap.active_coordinator_slot();
+    let coord_name = snap.active_coordinator_name();
+    let coord_state = localized_connection_state(snap.slot(coord_slot).connection_state, vi);
     let mut opts = Vec::with_capacity(7);
     opts.push(DropdownOptionModel {
         id: SharedString::from("group"),
         label: SharedString::from(if vi {
-            format!("Kênh Chung (Nhóm 8 Agent · Codex: {})", codex_state)
+            format!("Kênh Chung (Nhóm 8 Agent · {}: {})", coord_name, coord_state)
         } else {
-            format!("Group Chat (All 6 Agents · Codex: {})", codex_state)
+            format!("Group Chat (All 6 Agents · {}: {})", coord_name, coord_state)
         }),
         subtitle: SharedString::from(if vi {
-            "Gộp phản hồi 6 Agent theo thời gian · Nhắn trực tiếp Codex"
+            format!("Gộp phản hồi 6 Agent theo thời gian · Điều phối chính: {}", coord_name)
         } else {
-            "Chronological feed of all 6 Agents · Messages send to Codex"
+            format!("Chronological feed of all 6 Agents · Primary coordinator: {}", coord_name)
         }),
         disabled: false,
     });
@@ -4970,19 +4971,31 @@ fn prepare_plan_focus_in_codex_slot(
     if target.is_empty() {
         return Err(String::new());
     }
-    let codex_view = snap.slot(SlotId::Codex);
-    let total = codex_view.messages.len();
-    let hit_idx = codex_view.messages.iter().enumerate().rev().find_map(|(idx, m)| {
-        if !m.streaming && m.sender_kind == "agent" {
-            if let Some(p) = extract_plan_from_markdown(&m.body, "").1 {
-                if p.plan_uid == target {
-                    return Some(idx);
+    let active_coord = snap.active_coordinator_slot();
+    let search_slots: [SlotId; 2] = if active_coord == SlotId::Carbon {
+        [SlotId::Carbon, SlotId::Codex]
+    } else {
+        [SlotId::Codex, SlotId::Carbon]
+    };
+    let mut found: Option<(SlotId, usize, usize)> = None;
+    for sid in search_slots {
+        let view = snap.slot(sid);
+        let hit_idx = view.messages.iter().enumerate().rev().find_map(|(idx, m)| {
+            if !m.streaming && m.sender_kind == "agent" {
+                if let Some(p) = extract_plan_from_markdown(&m.body, "").1 {
+                    if p.plan_uid == target {
+                        return Some(idx);
+                    }
                 }
             }
+            None
+        });
+        if let Some(idx) = hit_idx {
+            found = Some((sid, idx, view.messages.len()));
+            break;
         }
-        None
-    });
-    let Some(idx) = hit_idx else {
+    }
+    let Some((found_sid, idx, total)) = found else {
         return Err(if vi {
             "Không tìm thấy thẻ kế hoạch vừa thông báo trong lịch sử phiên hiện tại.".to_string()
         } else {
@@ -4990,9 +5003,9 @@ fn prepare_plan_focus_in_codex_slot(
         });
     };
     let needed = (total - idx + 4).max(CHAT_INITIAL_VISIBLE_WINDOW);
-    let codex_sid = slot_bound_session_key(codex_view);
+    let sid_key = slot_bound_session_key(snap.slot(found_sid));
     if let Ok(mut track) = interaction_scroll_track().lock() {
-        track.prepare_window_for_session(SlotId::Codex, codex_sid, needed);
+        track.prepare_window_for_session(found_sid, sid_key, needed);
     }
     Ok(needed)
 }
@@ -6074,6 +6087,8 @@ fn compute_non_chat_domain_fp(snap: &RuntimeSnapshot, active_page: i32) -> u64 {
     snap.app_settings.quiet_hours_allow_n4.hash(&mut h);
     snap.app_settings.mobile_sync_enabled.hash(&mut h);
     snap.app_settings.mobile_sync_mode.hash(&mut h);
+    snap.app_settings.coordinator_agent.hash(&mut h);
+    snap.codex_quota_exhausted().hash(&mut h);
     snap.app_settings.mobile_ntfy_enabled.hash(&mut h);
     snap.app_settings.mobile_ntfy_server.hash(&mut h);
     snap.app_settings.mobile_ntfy_topic.hash(&mut h);
@@ -6566,22 +6581,24 @@ fn sync_runtime_projection(
     ui.set_interaction_slot_options(ModelRc::new(VecModel::from(interaction_slot_opts)));
 
     let is_group_chat = ui.get_interaction_is_group_chat();
+    let coord_slot = snap.active_coordinator_slot();
+    let coord_name = snap.active_coordinator_name();
     let target_slot_id = if is_group_chat {
-        SlotId::Codex
+        coord_slot
     } else {
         SlotId::from_index(ui.get_interaction_target_index())
     };
 
     if !streaming_fast_path {
         let mut conv_channels = Vec::with_capacity(SlotId::ALL.len() + 1);
-        let codex_conn = snap.slot(SlotId::Codex).connection_state;
+        let coord_conn = snap.slot(coord_slot).connection_state;
         conv_channels.push(ConversationChannelModel {
             id: SharedString::from("group"),
             index_badge: SharedString::from("ALL"),
             title: SharedString::from(if vi { "Kênh Chung (Nhóm 8)" } else { "Group Chat (8)" }),
-            subtitle: SharedString::from(localized_connection_state(codex_conn, vi)),
-            provider_label: SharedString::from("Codex Hub"),
-            connection_tone: SharedString::from(codex_conn.tone()),
+            subtitle: SharedString::from(localized_connection_state(coord_conn, vi)),
+            provider_label: SharedString::from(format!("{} Hub", coord_name)),
+            connection_tone: SharedString::from(coord_conn.tone()),
             unread_count: 0,
             has_draft: false,
             is_active: is_group_chat,
@@ -6920,7 +6937,10 @@ fn sync_runtime_projection(
                     // cached per `(m.id, m.body.len(), workspace_path)` (`Stage 4B AUD-13`) so completed messages
                     // never re-parse or touch NTFS canonicalization on subsequent streaming token deltas!
                     let (prose_body, plan_opt) =
-                        if !m.streaming && m.sender_kind == "agent" && m.slot_id == "codex" {
+                        if !m.streaming
+                            && m.sender_kind == "agent"
+                            && matches!(m.slot_id.as_str(), "codex" | "carbon")
+                        {
                             cache.get_or_extract_plan(
                                 m.id,
                                 &m.body,
@@ -7330,6 +7350,10 @@ fn sync_runtime_projection(
 
     let cfg: &AppSettingsRecord = &snap.app_settings;
     ui.set_wf_layout_style(SharedString::from(cfg.workflow_layout_style.as_str()));
+    ui.set_settings_coordinator_agent(SharedString::from(
+        crate::storage::normalize_coordinator_agent(&cfg.coordinator_agent),
+    ));
+    ui.set_codex_quota_exhausted(snap.codex_quota_exhausted());
 
     // P0-03: Page-scoped dirty gating for `SettingsPage` (`active_page == 4`) even when NOT streaming!
     let settings_dirty_key = {
@@ -7357,6 +7381,7 @@ fn sync_runtime_projection(
             mp.web_password_enabled.hash(&mut h);
         }
         cfg.language.hash(&mut h);
+        cfg.coordinator_agent.hash(&mut h);
         cfg.mobile_sync_enabled.hash(&mut h);
         cfg.mobile_sync_mode.hash(&mut h);
         cfg.mobile_ntfy_enabled.hash(&mut h);
@@ -7865,11 +7890,19 @@ fn find_plan_proposal_by_uid(
     plan_uid: &str,
     workspace_path: &str,
 ) -> Option<WorkflowPlanProposal> {
-    for msg in snap.slot(SlotId::Codex).messages.iter().rev() {
-        if !msg.streaming && msg.sender_kind == "agent" {
-            if let (_, Some(plan)) = extract_plan_from_markdown(&msg.body, workspace_path) {
-                if plan.plan_uid == plan_uid {
-                    return Some(plan);
+    let active_coord = snap.active_coordinator_slot();
+    let search_slots: [SlotId; 2] = if active_coord == SlotId::Carbon {
+        [SlotId::Carbon, SlotId::Codex]
+    } else {
+        [SlotId::Codex, SlotId::Carbon]
+    };
+    for sid in search_slots {
+        for msg in snap.slot(sid).messages.iter().rev() {
+            if !msg.streaming && msg.sender_kind == "agent" {
+                if let (_, Some(plan)) = extract_plan_from_markdown(&msg.body, workspace_path) {
+                    if plan.plan_uid == plan_uid {
+                        return Some(plan);
+                    }
                 }
             }
         }
@@ -9394,9 +9427,10 @@ fn sync_orchestration_projection(
                 .unwrap_or(""),
         ));
 
-        let codex_ready_for_mediation = snap.slot(SlotId::Codex).connection_state
+        let coord_slot = snap.active_coordinator_slot();
+        let codex_ready_for_mediation = snap.slot(coord_slot).connection_state
             == SlotConnectionState::Connected
-            && snap.slot(SlotId::Codex).operation_state == SlotOperationState::Idle
+            && snap.slot(coord_slot).operation_state == SlotOperationState::Idle
             && snap.active_operations() == 0;
         let can_accept_existing_targets = !has_unresolved_unknown_or_hold
             && !needs_reassessment
@@ -10693,8 +10727,10 @@ fn main() -> Result<(), slint::PlatformError> {
         &db_path_str,
     );
 
-    // Non-blocking startup runtime detection (Codex & AGY) — NEVER auto-dispatches AI requests!
-    runtime.detect_runtimes(current_workspace(&runtime));
+    // Non-blocking startup runtime detection (Codex & AGY) and auto-connect of 4 core agents.
+    let startup_ws = current_workspace(&runtime);
+    runtime.detect_runtimes(startup_ws.clone());
+    runtime.auto_connect_core_agents(startup_ws);
 
     // Shell Navigation Callbacks
     {
@@ -10797,7 +10833,11 @@ fn main() -> Result<(), slint::PlatformError> {
             let md_done = Arc::clone(&md);
             let dbp_done = Arc::clone(&dbp);
             std::thread::spawn(move || {
-                let switch_err = rt_bg.select_registered_project(&resolved_id).err();
+                let switch_res = rt_bg.select_registered_project(&resolved_id);
+                let switch_err = switch_res.as_ref().err().cloned();
+                if let Ok(sel) = switch_res {
+                    rt_bg.auto_connect_core_agents(sel.workspace_path);
+                }
                 let _ = slint::invoke_from_event_loop(move || {
                     let snap_after = rt_bg.snapshot_arc();
                     if let Some(ui) = ui_done.upgrade() {
@@ -11133,7 +11173,12 @@ fn main() -> Result<(), slint::PlatformError> {
             let snap = rt.snapshot();
             let mut s = st.borrow_mut();
             let prev_slot = SlotId::from_index(s.interaction_target_index as i32);
-            let (is_group, next_slot) = resolve_interaction_slot_selection(opt_id.as_str());
+            let (is_group, raw_slot) = resolve_interaction_slot_selection(opt_id.as_str());
+            let next_slot = if is_group {
+                snap.active_coordinator_slot()
+            } else {
+                raw_slot
+            };
             s.interaction_group_chat = is_group;
             s.interaction_target_index = next_slot.as_index();
             if let Some(ui) = ui_weak.upgrade() {
@@ -11157,7 +11202,15 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&runtime);
         let drafts = Rc::clone(&draft_store);
         ui.on_interaction_draft_edited(move |text| {
-            let slot_id = SlotId::from_index(st.borrow().interaction_target_index as i32);
+            let (is_group, idx) = {
+                let b = st.borrow();
+                (b.interaction_group_chat, b.interaction_target_index as i32)
+            };
+            let slot_id = if is_group {
+                rt.snapshot_arc().active_coordinator_slot()
+            } else {
+                SlotId::from_index(idx)
+            };
             let sid = rt.slot_bound_session_key_fast(slot_id);
             drafts.borrow_mut().set(slot_id, &sid, text.to_string());
         });
@@ -11904,16 +11957,22 @@ fn main() -> Result<(), slint::PlatformError> {
         let drafts = Rc::clone(&draft_store);
         ui.on_send_interaction_message(move || {
             let is_group = st.borrow().interaction_group_chat;
-            let target_slot = SlotId::from_index(st.borrow().interaction_target_index as i32);
             let snap = rt.snapshot();
+            let target_slot = if is_group {
+                snap.active_coordinator_slot()
+            } else {
+                SlotId::from_index(st.borrow().interaction_target_index as i32)
+            };
+            let coord_name = snap.active_coordinator_name();
             let (_, sel_proj) = selected_project_from_snap(&snap);
             let ws = sel_proj.workspace_path.clone();
             let sid = slot_bound_session_key(snap.slot(target_slot)).to_string();
             if let Some(ui) = ui_weak.upgrade() {
                 if !is_group {
-                    ui.set_interaction_error_text(SharedString::from(
-                        "Kênh chỉ đọc (V3.1) — vui lòng gửi yêu cầu tại Kênh chung — Codex.",
-                    ));
+                    ui.set_interaction_error_text(SharedString::from(format!(
+                        "Kênh chỉ đọc (V3.1) — vui lòng gửi yêu cầu tại Kênh chung — {}.",
+                        coord_name
+                    )));
                     return;
                 }
                 let raw_prompt = ui.get_interaction_draft().to_string();
@@ -11972,9 +12031,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 find_plan_proposal_by_uid(&snap, plan_uid.as_str(), &sel_proj.workspace_path)
             else {
                 if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_interaction_error_text(SharedString::from(
-                        "Could not locate plan proposal in current Codex conversation.",
-                    ));
+                    ui.set_interaction_error_text(SharedString::from(format!(
+                        "Could not locate plan proposal in current {} conversation.",
+                        snap.active_coordinator_name()
+                    )));
                 }
                 return;
             };
@@ -12142,10 +12202,12 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_request_plan_revision(move |plan_title| {
             let snap = rt.snapshot();
             let vi = is_vi(&snap);
+            let coord_slot = snap.active_coordinator_slot();
             {
                 let mut s = st.borrow_mut();
                 s.page = AppPage::Interaction;
-                s.interaction_target_index = 0; // Slot 1 · Codex
+                s.interaction_group_chat = true;
+                s.interaction_target_index = coord_slot.as_index();
             }
             let prefill = if plan_title.trim().is_empty() {
                 if vi {
@@ -12158,10 +12220,10 @@ fn main() -> Result<(), slint::PlatformError> {
             } else {
                 format!("Please revise the proposed plan ('{}'): ", plan_title.trim())
             };
-            let codex_sid = slot_bound_session_key(snap.slot(SlotId::Codex));
+            let coord_sid = slot_bound_session_key(snap.slot(coord_slot));
             drafts
                 .borrow_mut()
-                .set(SlotId::Codex, codex_sid, prefill.clone());
+                .set(coord_slot, coord_sid, prefill.clone());
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_interaction_chat_mode(SharedString::from("adjust_plan"));
                 ui.set_interaction_ask_plan_mode(false);
@@ -14993,6 +15055,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     notify_workflow_done_or_blocked: ui.get_settings_notify_workflow_done_or_blocked(),
                     notify_connection_issue: ui.get_settings_notify_connection_issue(),
                     notify_internal_n0: ui.get_settings_notify_internal_n0(),
+                    coordinator_agent: crate::storage::normalize_coordinator_agent(
+                        ui.get_settings_coordinator_agent().as_str(),
+                    )
+                    .to_string(),
                 };
                 match rt.save_app_settings(&rec) {
                     Ok(_) => {
