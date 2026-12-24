@@ -15183,6 +15183,23 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
                 {
                     let mut synced = active;
                     synced.session_generation = cur_gen;
+                    let norm_ws = crate::governance::normalize_workspace_path(&task.workspace_path);
+                    for c in &mut synced.conditions {
+                        if !c.allowed_path_prefixes.is_empty()
+                            && !crate::governance::paths_match_prefixes(
+                                &task.workspace_path,
+                                &norm_ws,
+                                &task.target_paths,
+                                &c.allowed_path_prefixes,
+                            )
+                        {
+                            c.allowed_path_prefixes = task.target_paths.clone();
+                            c.description = format!(
+                                "Write access restricted to target paths: {}",
+                                task.target_paths.join(", ")
+                            );
+                        }
+                    }
                     let mut snap_gov = g.governance.snapshot();
                     if let Some(in_eng) = snap_gov
                         .approvals
@@ -15190,6 +15207,7 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
                         .find(|x| x.approval_id == synced.approval_id)
                     {
                         in_eng.session_generation = cur_gen;
+                        in_eng.conditions = synced.conditions.clone();
                     }
                     g.governance = GovernanceEngine::new(
                         snap_gov.rules,

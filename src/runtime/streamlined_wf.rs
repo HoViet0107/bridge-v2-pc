@@ -2853,6 +2853,21 @@ impl RuntimeManager {
         self.requeue_halted_or_enqueue_revision_for_task(&target_tid)?;
 
         if spawn_live_turn {
+            if self.has_approved_unconsumed_scope_expansion(&target_tid) {
+                let res = self.run_repair_step_after_scope_expansion(
+                    &target_tid,
+                    None,
+                    &ws_path,
+                    true,
+                    true,
+                    false,
+                )?;
+                self.emit();
+                return Ok(format!(
+                    "Đã đổi hướng sửa và bắt đầu chạy ({})",
+                    res.operation_id
+                ));
+            }
             let op_id = self.step_next_orchestration(&ws_path)?;
             self.emit();
             Ok(format!("Đã đổi hướng sửa và bắt đầu chạy ({})", op_id))
@@ -3196,6 +3211,21 @@ impl RuntimeManager {
 
         self.ensure_task_executor_write_grant(&target_tid);
         if spawn_live_turn {
+            if self.has_approved_unconsumed_scope_expansion(&target_tid) {
+                let res = self.run_repair_step_after_scope_expansion(
+                    &target_tid,
+                    None,
+                    &ws_path,
+                    true,
+                    true,
+                    false,
+                )?;
+                self.emit();
+                return Ok(format!(
+                    "Đã kết nối lại đặc vụ và chạy tiếp ({})",
+                    res.operation_id
+                ));
+            }
             let op_id = self.step_next_orchestration(&ws_path)?;
             self.emit();
             Ok(format!("Đã kết nối lại đặc vụ và chạy tiếp ({})", op_id))
@@ -3454,6 +3484,28 @@ impl RuntimeManager {
                         slot.display_name(),
                         err
                     ));
+                }
+            }
+            if self.has_approved_unconsumed_scope_expansion(&target_tid) {
+                match self.run_repair_step_after_scope_expansion(
+                    &target_tid,
+                    None,
+                    &ws_path,
+                    true,
+                    true,
+                    false,
+                ) {
+                    Ok(res) => {
+                        self.emit();
+                        return Ok(format!(
+                            "Đã bắt đầu chạy Bước {} ({} · {}).",
+                            step_num, target_tid, res.operation_id
+                        ));
+                    }
+                    Err(e) => {
+                        self.emit();
+                        return Err(e);
+                    }
                 }
             }
             match self.step_next_orchestration(&ws_path) {
@@ -5025,6 +5077,7 @@ Hãy đọc TOÀN BỘ dữ liệu lượt chạy dưới đây và giải thíc
                         t.target_paths.push(p.clone());
                     }
                 }
+                t.reassessment_required = false;
                 t.reassessment_completed = true;
                 t.consecutive_revision_failures = 0;
                 t.state = TaskState::InProgress;
@@ -5096,6 +5149,26 @@ Hãy đọc TOÀN BỘ dữ liệu lượt chạy dưới đây và giải thíc
         }
         let _ = self.store.save_orchestration_control(&ctrl_rec);
         self.ensure_task_executor_write_grant(&target_tid);
+        if self.has_approved_unconsumed_scope_expansion(&target_tid) {
+            if spawn_live_turn {
+                let res = self.run_repair_step_after_scope_expansion(
+                    &target_tid,
+                    None,
+                    &ws_path,
+                    true,
+                    true,
+                    false,
+                )?;
+                self.emit();
+                return Ok(format!(
+                    "Đã cấp quyền ({} tệp) và chạy tiếp bước ({}).",
+                    res.target_paths.len(),
+                    res.operation_id
+                ));
+            }
+            self.emit();
+            return Ok("Đã lưu phạm vi mở rộng và sẵn sàng chạy tiếp bước.".into());
+        }
         self.requeue_halted_or_enqueue_revision_for_task(&target_tid)?;
         if spawn_live_turn {
             let op_id = self.step_next_orchestration(&ws_path)?;
@@ -6191,16 +6264,36 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
             let Some(task) = g.orchestration.task(task_id).cloned() else {
                 return;
             };
+            let norm_ws = crate::governance::normalize_workspace_path(&task.workspace_path);
+            let sess_gen = g.snapshot.slot(task.executor_slot).session_generation;
             let has_grant = g.governance.snapshot().approvals.iter().any(|ap| {
-                ap.is_active_grant()
-                    && ap.action_kind == "write_workspace_source"
-                    && ap.target_slot_id == task.executor_slot.id_str()
-                    && (ap.task_id.is_empty() || ap.task_id == task.task_id)
+                if !ap.is_active_grant()
+                    || ap.action_kind != "write_workspace_source"
+                    || ap.target_slot_id != task.executor_slot.id_str()
+                    || (!ap.task_id.is_empty() && ap.task_id != task.task_id)
+                {
+                    return false;
+                }
+                if task.executor_slot == SlotId::Flexible && ap.session_generation != sess_gen {
+                    return false;
+                }
+                for c in &ap.conditions {
+                    if !c.allowed_path_prefixes.is_empty()
+                        && !crate::governance::paths_match_prefixes(
+                            &task.workspace_path,
+                            &norm_ws,
+                            &task.target_paths,
+                            &c.allowed_path_prefixes,
+                        )
+                    {
+                        return false;
+                    }
+                }
+                true
             });
             if has_grant {
                 None
             } else {
-                let sess_gen = g.snapshot.slot(task.executor_slot).session_generation;
                 let cond = ApprovalCondition {
                     condition_id: "cond-streamlined-write".into(),
                     description: format!(
@@ -6243,15 +6336,7 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
 
     fn has_approved_unconsumed_scope_expansion(&self, task_id: &str) -> bool {
         let g = self.inner.lock().unwrap();
-        g.governance.snapshot().approvals.iter().any(|a| {
-            a.action_kind == "modify_task_target_scope"
-                && a.task_id == task_id
-                && a.status == ApprovalStatus::Approved
-                && a.conditions
-                    .first()
-                    .and_then(|c| ScopeExpansionMetadata::decode_from_description(&c.description))
-                    .is_some_and(|m| m.repair_dispatched_op_id.is_none())
-        })
+        OrchestrationEngine::has_approved_unconsumed_scope_expansion(&g.governance, task_id)
     }
 
     fn requeue_halted_or_enqueue_revision_for_task(&self, task_id: &str) -> Result<(), String> {
@@ -8569,6 +8654,159 @@ mod tests {
             assert!(t.target_paths.iter().any(|p| p == "tsconfig.node.json"));
             assert!(!t.target_paths.iter().any(|p| p == "tsconfig.web.json"));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_selective_approve_scope_expansion_consumes_hg06_and_expands_hg07_write_grant() {
+        let (dir, rt, pid) = setup_streamlined_test("perm_hg06_hg07");
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(dir.join("scripts/old.mjs"), "export const a = 1;\n").unwrap();
+        std::fs::write(
+            dir.join("scripts/check-windows-package-resources.test.mjs"),
+            "export const b = 2;\n",
+        )
+        .unwrap();
+
+        {
+            let mut g = rt.inner.lock().unwrap();
+            let t = make_test_task(
+                &pid,
+                &dir,
+                "TASK-HG06",
+                1,
+                1,
+                "Package Windows",
+                TaskState::Blocked,
+                false,
+                vec!["scripts/old.mjs"],
+                vec![],
+                String::new(),
+            );
+            g.orchestration.tasks.push(t.clone());
+            g.orchestration.control.active_task_id = "TASK-HG06".into();
+            g.orchestration.control.execution_mode = ExecutionMode::SelectedTaskExecution;
+
+            // Existing write grant covers ONLY the initial 1 file (`scripts/old.mjs`)
+            let old_cond = ApprovalCondition {
+                condition_id: "cond-old".into(),
+                description: "Initial 1-file write scope".into(),
+                allowed_path_prefixes: vec!["scripts/old.mjs".into()],
+                requires_independent_verification: true,
+                satisfied: true,
+            };
+            let w_ap = g.governance.create_approval_request(
+                "write_workspace_source",
+                SlotId::Neon,
+                &pid,
+                &t.workspace_path,
+                "TASK-HG06",
+                0,
+                ApprovalScope::Task,
+                "Write initial file",
+                vec![old_cond.clone()],
+            );
+            let w_dec = g
+                .governance
+                .decide_approval(
+                    &w_ap.approval_id,
+                    ApprovalActor::ProductAuthorityUi,
+                    ApprovalStatus::Approved,
+                    Some(vec![old_cond]),
+                    "Initial grant",
+                )
+                .unwrap();
+
+            // Pending scope expansion asks for 2nd file (`scripts/check-windows-package-resources.test.mjs`)
+            let mut meta = ScopeExpansionMetadata::default();
+            meta.source = "structured_block".into();
+            meta.candidate_paths =
+                vec!["scripts/check-windows-package-resources.test.mjs".into()];
+            meta.summary = "Need second file".into();
+            let se_cond = ApprovalCondition {
+                condition_id: "scope-expansion".into(),
+                description: meta.encode_description(),
+                allowed_path_prefixes: vec![
+                    "scripts/check-windows-package-resources.test.mjs".into()
+                ],
+                requires_independent_verification: true,
+                satisfied: false,
+            };
+            let se_ap = g.governance.create_approval_request(
+                "modify_task_target_scope",
+                SlotId::Carbon,
+                &pid,
+                &t.workspace_path,
+                "TASK-HG06",
+                0,
+                ApprovalScope::Task,
+                "Need second file",
+                vec![se_cond],
+            );
+            let ctrl = g.orchestration.control.clone();
+            g.sync_governance_snapshot();
+            g.sync_orchestration_snapshot();
+            drop(g);
+            rt.store.upsert_orchestrated_task(&t).unwrap();
+            rt.store.upsert_governance_approval(&w_dec).unwrap();
+            rt.store.upsert_governance_approval(&se_ap).unwrap();
+            rt.store.save_orchestration_control(&ctrl).unwrap();
+        }
+
+        // Approving the 2nd file MUST:
+        // 1. Expand target_paths to BOTH files
+        // 2. Refresh write_workspace_source grant to cover BOTH files (so HG-07 passes)
+        // 3. Recognize the unconsumed scope expansion (matching HG-06)
+        let msg = rt
+            .streamlined_decide_permission_items(
+                "TASK-HG06",
+                true,
+                vec!["scripts/check-windows-package-resources.test.mjs".into()],
+                vec![],
+                false,
+            )
+            .expect("selective approve with scope expansion must succeed");
+        assert!(msg.contains("phạm vi mở rộng") || msg.contains("đã lưu") || msg.contains("Đã lưu"));
+
+        assert!(rt.has_approved_unconsumed_scope_expansion("TASK-HG06"));
+        let ws_str = dir.to_string_lossy().to_string();
+        let norm_ws = crate::governance::normalize_workspace_path(&ws_str);
+        let target_paths = {
+            let g = rt.inner.lock().unwrap();
+            g.orchestration.task("TASK-HG06").unwrap().target_paths.clone()
+        };
+        assert_eq!(target_paths.len(), 2);
+
+        // Verify HG-07 coverage: at least one active write_workspace_source grant covers BOTH files
+        let has_full_write_grant = {
+            let g = rt.inner.lock().unwrap();
+            g.governance.snapshot().approvals.iter().any(|ap| {
+                ap.is_active_grant()
+                    && ap.action_kind == "write_workspace_source"
+                    && ap.task_id == "TASK-HG06"
+                    && ap.conditions.iter().all(|c| {
+                        c.allowed_path_prefixes.is_empty()
+                            || crate::governance::paths_match_prefixes(
+                                &ws_str,
+                                &norm_ws,
+                                &target_paths,
+                                &c.allowed_path_prefixes,
+                            )
+                    })
+            })
+        };
+        assert!(
+            has_full_write_grant,
+            "ensure_task_executor_write_grant must cover the newly expanded 2nd file for HG-07!"
+        );
+
+        // Consuming via run_repair_step_after_scope_expansion clears HG-06 cleanly!
+        let dispatch = rt
+            .run_repair_step_after_scope_expansion("TASK-HG06", None, &ws_str, false, false, false)
+            .expect("HG-06 and HG-07 must both pass on repair dispatch");
+        assert_eq!(dispatch.target_paths.len(), 2);
+        assert!(!rt.has_approved_unconsumed_scope_expansion("TASK-HG06"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
