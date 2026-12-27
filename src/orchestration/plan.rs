@@ -33,6 +33,8 @@ pub struct PlannedSubTaskProposal {
     pub executor_model_tier: String,
     #[serde(default)]
     pub verifier_model_tier: String,
+    #[serde(default)]
+    pub step_mode: String,
 }
 
 /// Deterministic workflow plan proposal parsed from a Codex assistant message (`Module III`, `X.8`, `X.9`, `X.11`, `II.6–12`).
@@ -61,6 +63,8 @@ pub struct WorkflowPlanProposal {
     #[serde(default)]
     pub verifier_model_tier: String,
     #[serde(default)]
+    pub step_mode: String,
+    #[serde(default)]
     pub tasks: Vec<PlannedSubTaskProposal>,
     #[serde(default)]
     pub acceptance_mode: String,
@@ -68,6 +72,142 @@ pub struct WorkflowPlanProposal {
     pub acceptance_scenario_vi: String,
     pub is_valid: bool,
     pub validation_warning: String,
+}
+
+/// Returns `true` when `raw` looks like a genuine workspace-relative file/directory path token,
+/// rejecting internal gate names, RPC/tool labels, diagnostic prefixes, and invalid path chars.
+pub fn is_valid_workspace_target_path_token(raw: &str) -> bool {
+    let mut p = raw.trim().replace('\\', "/");
+    while let Some(rest) = p.strip_prefix("./") {
+        p = rest.trim().to_string();
+    }
+    let p = p.trim();
+    if p.is_empty() || p == "." || p == ".." {
+        return false;
+    }
+    if p.chars()
+        .any(|c| matches!(c, '\n' | '\r' | '\0' | '*' | '?' | '|' | '<' | '>' | '"'))
+    {
+        return false;
+    }
+    let low = p.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "zero_change_gate"
+            | "session/request_permission"
+            | "request_permission"
+            | "run_command"
+            | "execute_command"
+            | "bash"
+            | "powershell"
+            | "cmd"
+            | "write_file"
+            | "edit_file"
+            | "delete_file"
+            | "read_file"
+            | "gui_control"
+            | "gui_or_tool"
+            | "mcp_tool"
+    ) {
+        return false;
+    }
+    if low.starts_with("changed_targets=")
+        || low.starts_with("[bridge")
+        || low.starts_with("tool_label=")
+        || low.starts_with("action_class=")
+        || low.starts_with("http://")
+        || low.starts_with("https://")
+    {
+        return false;
+    }
+    true
+}
+
+/// Filters, normalizes slashes, strips leading `./`, and case-insensitively deduplicates target path tokens.
+pub fn sanitize_workspace_target_paths(raw_list: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in raw_list {
+        if !is_valid_workspace_target_path_token(raw) {
+            continue;
+        }
+        let mut p = raw.trim().replace('\\', "/");
+        while let Some(rest) = p.strip_prefix("./") {
+            p = rest.trim().to_string();
+        }
+        if !p.is_empty() && !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&p)) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Resolves effective completion mode for a workflow step: `"diagnostic"`, `"package"`, or `"implement"`.
+pub fn resolve_effective_step_mode(explicit_mode: &str, title: &str, objective: &str) -> &'static str {
+    match explicit_mode.trim().to_ascii_lowercase().as_str() {
+        "diagnostic" | "survey" | "readonly" | "read_only" | "verify_only" | "reproduce" => {
+            return "diagnostic";
+        }
+        "package" | "artifact" | "build" | "installer" => {
+            return "package";
+        }
+        "implement" | "edit" | "code" => {
+            return "implement";
+        }
+        _ => {}
+    }
+
+    let combined = format!("{} {}", title, objective).to_lowercase();
+    let has_edit_verb = [
+        "sửa ",
+        "sửa lỗi",
+        "cập nhật",
+        "thêm ",
+        "nâng cấp",
+        "khôi phục",
+        "triển khai",
+        "viết ",
+        "tích hợp",
+        "loại bỏ",
+        "gỡ ",
+        "đổi ",
+        "fix ",
+        "implement",
+        "update ",
+        "refactor",
+        "add ",
+        "remove ",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw));
+
+    let is_pure_package = [
+        "dist:win",
+        "đóng gói bộ cài",
+        "đóng gói windows",
+        "tạo bộ cài",
+        "với sha-256",
+        "installer package",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw));
+    if is_pure_package && !has_edit_verb {
+        return "package";
+    }
+
+    let is_pure_diagnostic = [
+        "chỉ đọc",
+        "read-only",
+        "tái hiện lỗi",
+        "xác minh live",
+        "báo cáo chẩn đoán",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw));
+    if is_pure_diagnostic && !has_edit_verb && !is_pure_package {
+        return "diagnostic";
+    }
+
+    "implement"
 }
 
 pub fn normalize_acceptance_mode(raw: &str) -> &'static str {
@@ -119,6 +259,8 @@ struct RawSubTaskJson {
     executor_model_tier: String,
     #[serde(default)]
     verifier_model_tier: String,
+    #[serde(default)]
+    step_mode: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,6 +293,8 @@ struct RawPlanJson {
     executor_model_tier: String,
     #[serde(default)]
     verifier_model_tier: String,
+    #[serde(default)]
+    step_mode: String,
     #[serde(default)]
     tasks: Vec<RawSubTaskJson>,
     #[serde(default)]
@@ -571,11 +715,15 @@ Analyze this request in read-only mode, classify complexity (`CX1` trivial | `CX
   * `\"dev_video\"`: ONLY when changes affect app UI / Electron runtime involving video playback, subtitles/captions, OCR, TTS/audio timeline, or export (Carbon tests on real dev runtime with the user's short local sample video).\n\
   * `\"dev_only\"`: ONLY when changes affect live app UI (`npm run dev`) without video processing.\n\
   * `\"no_dev\"`: When changes are backend/CLI/packaging/script/config only and should be verified by targeted tests/scripts without launching `npm run dev`.\n\
+- Step Completion Mode (`step_mode`, optional per plan or sub-task): separate read-only diagnosis and packaging from code edits instead of bundling conditional edits with unverified live checks:\n\
+  * `\"diagnostic\"`: Read-only reproduction, live endpoint/DB inspection, or root-cause report (completes with current-turn evidence report; 0 source file edits expected).\n\
+  * `\"package\"`: Installer/release packaging build (`dist:win`, release binary + SHA-256; completes with exit code 0 and artifact verification; 0 source file edits expected).\n\
+  * `\"implement\"` (default): Code/config modifications expected in `target_paths`.\n\
 - Executor Routing (`RT-R18`): prefer `\"executor_slot\":\"hydrogen\"` (`Junior Executor · low`) for simple/local `CX1` tasks, and `\"executor_slot\":\"neon\"` for standard/complex `CX2–CX4` tasks (`\"verifier_slot\":\"carbon\"` for independent Blind-First verification).\n\
 - Minimum Sufficient Decomposition: use single-task JSON for 1-unit work; ONLY add `\"tasks\":[{{\"id\":\"T01\",...}},{{\"id\":\"T02\",\"depends_on\":[\"T01\"],...}}]` with 2..4 sequential tasks when `CX3/CX4` work requires ordered stages.\n\
 - Workspace Plan Storage Hygiene: Bridge automatically archives multi-plan records under `{clean_docs_folder}/plans/` & `{clean_docs_folder}/notes/` (`{clean_docs_folder}/INDEX.md`, git-ignored); keep `target_paths` focused on real project source/config files and touch official `docs/` ONLY when the user explicitly requests official project documentation.{lang_directive}\n\
 ```bridge-plan\n\
-{{\"title\":\"Short workflow title\",\"objective\":\"Clear bounded implementation & verification objective\",\"target_paths\":[\"relative/path1.rs\"],\"include_survey\":false,\"complexity\":\"CX1|CX2|CX3|CX4\",\"risk_level\":\"RK1|RK2|RK3|RK4\",\"executor_slot\":\"hydrogen|neon\",\"executor_effort\":\"low|medium|high\",\"verifier_slot\":\"carbon\",\"verifier_effort\":\"low|medium|high\",\"acceptance_mode\":\"dev_video|dev_only|no_dev\",\"acceptance_scenario_vi\":\"Concrete Vietnamese acceptance test scenario for Carbon (or reason why npm run dev is not needed)\",\"steps_summary\":[\"Executor implements bounded changes\",\"Carbon performs independent verification\",\"Codex performs final technical review\"]}}\n\
+{{\"title\":\"Short workflow title\",\"objective\":\"Clear bounded implementation & verification objective\",\"target_paths\":[\"relative/path1.rs\"],\"include_survey\":false,\"step_mode\":\"implement|diagnostic|package\",\"complexity\":\"CX1|CX2|CX3|CX4\",\"risk_level\":\"RK1|RK2|RK3|RK4\",\"executor_slot\":\"hydrogen|neon\",\"executor_effort\":\"low|medium|high\",\"verifier_slot\":\"carbon\",\"verifier_effort\":\"low|medium|high\",\"acceptance_mode\":\"dev_video|dev_only|no_dev\",\"acceptance_scenario_vi\":\"Concrete Vietnamese acceptance test scenario for Carbon (or reason why npm run dev is not needed)\",\"steps_summary\":[\"Executor implements bounded changes\",\"Carbon performs independent verification\",\"Codex performs final technical review\"]}}\n\
 ```"
     )
 }
@@ -759,6 +907,7 @@ pub fn extract_plan_from_markdown(
                     verifier_effort: "medium".into(),
                     executor_model_tier: "standard".into(),
                     verifier_model_tier: "strong".into(),
+                    step_mode: String::new(),
                     tasks: vec![],
                     acceptance_mode: String::new(),
                     acceptance_scenario_vi: String::new(),
@@ -794,15 +943,18 @@ pub fn extract_plan_from_markdown(
         let mut out = Vec::new();
         let mut dot_root = false;
         for raw_p in raw_list {
-            let mut p = raw_p.trim().to_string();
-            while let Some(rest) = p.strip_prefix("./").or_else(|| p.strip_prefix(".\\")) {
+            let mut p = raw_p.trim().replace('\\', "/");
+            while let Some(rest) = p.strip_prefix("./") {
                 p = rest.trim().to_string();
             }
             if p == "." {
                 dot_root = true;
                 continue;
             }
-            if !p.is_empty() && !out.contains(&p) {
+            if !is_valid_workspace_target_path_token(&p) {
+                continue;
+            }
+            if !p.is_empty() && !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&p)) {
                 out.push(p);
             }
         }
@@ -1004,6 +1156,11 @@ pub fn extract_plan_from_markdown(
                 verifier_effort: st_ver_eff,
                 executor_model_tier: st_exec_tier,
                 verifier_model_tier: st_ver_tier,
+                step_mode: if rt.step_mode.trim().is_empty() {
+                    parsed.step_mode.trim().to_string()
+                } else {
+                    rt.step_mode.trim().to_string()
+                },
             });
         }
 
@@ -1189,6 +1346,7 @@ pub fn extract_plan_from_markdown(
         verifier_effort,
         executor_model_tier,
         verifier_model_tier,
+        step_mode: parsed.step_mode.trim().to_string(),
         tasks: sub_tasks,
         acceptance_mode: normalize_acceptance_mode(&parsed.acceptance_mode).to_string(),
         acceptance_scenario_vi: parsed.acceptance_scenario_vi.trim().to_string(),

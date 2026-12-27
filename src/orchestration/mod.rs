@@ -1050,6 +1050,7 @@ impl OrchestrationEngine {
             "",
             "",
             "",
+            "",
             &[],
         )
     }
@@ -1088,6 +1089,7 @@ impl OrchestrationEngine {
             "",
             "",
             "",
+            "",
             &[],
         )
     }
@@ -1119,6 +1121,7 @@ impl OrchestrationEngine {
             &proposal.verifier_effort,
             &proposal.executor_model_tier,
             &proposal.verifier_model_tier,
+            &proposal.step_mode,
             &proposal.steps_summary,
         )
     }
@@ -1178,6 +1181,11 @@ impl OrchestrationEngine {
                 &sub.verifier_effort,
                 &sub.executor_model_tier,
                 &sub.verifier_model_tier,
+                if sub.step_mode.trim().is_empty() {
+                    &proposal.step_mode
+                } else {
+                    &sub.step_mode
+                },
                 &[],
             )?;
             sym_to_real.insert(sub.symbolic_id.to_ascii_lowercase(), task.task_id.clone());
@@ -1218,11 +1226,7 @@ impl OrchestrationEngine {
             .ok_or_else(|| format!("Task '{}' not found.", tid))?;
         let ws = self.tasks[task_idx].workspace_path.clone();
 
-        let clean_add: Vec<String> = add_paths
-            .iter()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect();
+        let clean_add: Vec<String> = plan::sanitize_workspace_target_paths(add_paths);
         if !clean_add.is_empty() && !paths_within_workspace(&ws, &clean_add) {
             return Err(format!(
                 "Added target paths {:?} failed canonical workspace containment under '{}'.",
@@ -1283,6 +1287,7 @@ impl OrchestrationEngine {
         raw_ver_effort: &str,
         raw_exec_model: &str,
         raw_ver_model: &str,
+        raw_step_mode: &str,
         steps_summary: &[String],
     ) -> Result<(OrchestratedTask, Vec<RuntimeOperation>), String> {
         if !executor_slot.is_workflow_slot() || !verifier_slot.is_workflow_slot() {
@@ -1296,11 +1301,7 @@ impl OrchestrationEngine {
         if clean_ws.is_empty() {
             return Err("Workspace path cannot be empty.".into());
         }
-        let clean_paths: Vec<String> = target_paths
-            .into_iter()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect();
+        let clean_paths: Vec<String> = plan::sanitize_workspace_target_paths(&target_paths);
         if clean_paths.is_empty() {
             return Err("At least one target workspace path is required.".into());
         }
@@ -1438,8 +1439,11 @@ impl OrchestrationEngine {
             seq += 1;
         }
 
-        // Optional Op: SurveyOrResearch (read-only)
-        if include_survey {
+        let eff_step_mode =
+            plan::resolve_effective_step_mode(raw_step_mode, &task.title, &task.objective);
+
+        // Optional Op: SurveyOrResearch (read-only) — skipped when primary op itself is diagnostic
+        if include_survey && eff_step_mode != "diagnostic" {
             let op_s_id = format!("OP-{}-0{}", &task_id[5..], seq);
             let step_obj = next_step_hint(
                 &mut step_hint_idx,
@@ -1487,13 +1491,55 @@ impl OrchestrationEngine {
             seq += 1;
         }
 
-        // Op: ImplementChange (write-capable; dynamic role resolved from complexity + risk, `RT-R18`)
+        // Op: Primary execution step (`SurveyOrResearch` for read-only diagnostic mode,
+        // `ImplementChange` with `step_mode:package` for installer/packaging mode, else `ImplementChange`)
         let op_impl_id = format!("OP-{}-0{}", &task_id[5..], seq);
-        let exec_role = if executor_slot == SlotId::Codex {
-            AgentRole::SeniorExecutor
-        } else {
-            plan::resolve_executor_role(&cx, &rk, 0)
-        };
+        let (primary_kind, exec_role, primary_model, primary_effort, primary_assembly_mode, primary_rationale) =
+            if eff_step_mode == "diagnostic" {
+                (
+                    OperationKind::SurveyOrResearch,
+                    AgentRole::Researcher,
+                    survey_model.clone(),
+                    survey_effort.clone(),
+                    "step_mode:diagnostic".to_string(),
+                    format!(
+                        "Read-only diagnostic step ({cx}/{rk}): {} ({}) completes via current-turn evidence report (zero source diff required).",
+                        executor_slot.display_name(),
+                        AgentRole::Researcher.label()
+                    ),
+                )
+            } else {
+                let role = if executor_slot == SlotId::Codex {
+                    AgentRole::SeniorExecutor
+                } else {
+                    plan::resolve_executor_role(&cx, &rk, 0)
+                };
+                let mode_tag = if eff_step_mode == "package" {
+                    "step_mode:package".to_string()
+                } else {
+                    String::new()
+                };
+                let rationale = format!(
+                    "Minimum Sufficient Effort ({cx}/{rk}): {} on {} ({}) -> tier '{}', effort '{}' (AAH-C04).",
+                    if eff_step_mode == "package" {
+                        "packaging/artifact build"
+                    } else {
+                        "implementation"
+                    },
+                    executor_slot.display_name(),
+                    role.label(),
+                    if exec_model.is_empty() { "native" } else { &exec_model },
+                    if exec_effort.is_empty() { "native" } else { &exec_effort }
+                );
+                (
+                    OperationKind::ImplementChange,
+                    role,
+                    exec_model.clone(),
+                    exec_effort.clone(),
+                    mode_tag,
+                    rationale,
+                )
+            };
         let impl_step_obj = next_step_hint(
             &mut step_hint_idx,
             format!(
@@ -1507,7 +1553,7 @@ impl OrchestrationEngine {
             operation_id: op_impl_id.clone(),
             task_id: task_id.clone(),
             assignment_id: String::new(),
-            kind: OperationKind::ImplementChange,
+            kind: primary_kind,
             slot_id: executor_slot,
             role: exec_role,
             state: OperationState::Queued,
@@ -1523,16 +1569,10 @@ impl OrchestrationEngine {
             post_snapshot_json: String::new(),
             stop_confirmed: true,
             complexity_level: cx.clone(),
-            target_model: exec_model.clone(),
-            target_effort: exec_effort.clone(),
-            routing_rationale: format!(
-                "Minimum Sufficient Effort ({cx}/{rk}): implementation on {} ({}) -> tier '{}', effort '{}' (AAH-C04).",
-                executor_slot.display_name(),
-                exec_role.label(),
-                if exec_model.is_empty() { "native" } else { &exec_model },
-                if exec_effort.is_empty() { "native" } else { &exec_effort }
-            ),
-            assembly_mode: String::new(),
+            target_model: primary_model,
+            target_effort: primary_effort,
+            routing_rationale: primary_rationale,
+            assembly_mode: primary_assembly_mode,
             dispatched_prompt: String::new(),
             candidate_fingerprint_json: String::new(),
             step_objective: impl_step_obj,
@@ -1887,14 +1927,31 @@ impl OrchestrationEngine {
             .max()
             .unwrap_or(0);
 
+        let has_write_op = self
+            .operations
+            .iter()
+            .any(|o| o.task_id == task_id && o.kind.is_write_capable());
+        let is_diagnostic_only_task = !has_write_op
+            && self
+                .operations
+                .iter()
+                .any(|o| o.task_id == task_id && o.assembly_mode == "step_mode:diagnostic");
         let rev_id = format!("OP-REV-{}", &Uuid::new_v4().to_string()[..6].to_uppercase());
         let rev_op = RuntimeOperation {
             operation_id: rev_id.clone(),
             task_id: task_id.to_string(),
             assignment_id: String::new(),
-            kind: OperationKind::ReviseImplementation,
+            kind: if is_diagnostic_only_task {
+                OperationKind::SurveyOrResearch
+            } else {
+                OperationKind::ReviseImplementation
+            },
             slot_id: executor_slot,
-            role: rev_exec_role,
+            role: if is_diagnostic_only_task {
+                AgentRole::Researcher
+            } else {
+                rev_exec_role
+            },
             state: OperationState::Queued,
             waiting_reason: None,
             depends_on_ops: if trigger_op_id.trim().is_empty() {
@@ -1915,7 +1972,11 @@ impl OrchestrationEngine {
             target_model: next_exec_model,
             target_effort: next_exec_effort,
             routing_rationale: rev_rationale,
-            assembly_mode: String::new(),
+            assembly_mode: if is_diagnostic_only_task {
+                "step_mode:diagnostic".into()
+            } else {
+                String::new()
+            },
             dispatched_prompt: String::new(),
             candidate_fingerprint_json: String::new(),
             step_objective: format!(

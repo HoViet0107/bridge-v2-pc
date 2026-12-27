@@ -2673,7 +2673,9 @@ impl RuntimeManager {
                     .iter()
                     .chain(approved_extra_write_paths.iter())
                 {
-                    if !t.target_paths.iter().any(|e| e == p) {
+                    if crate::orchestration::plan::is_valid_workspace_target_path_token(p)
+                        && !t.target_paths.iter().any(|e| e == p)
+                    {
                         t.target_paths.push(p.clone());
                     }
                 }
@@ -2968,6 +2970,8 @@ impl RuntimeManager {
                 g.pending_user_escalation_reasons.remove(oid);
                 g.in_turn_da3_escalated_ops.remove(oid);
                 g.auto_da2_postblock_attempts.remove(oid);
+                g.auto_da2_postblock_attempts
+                    .remove(&format!("{}:zero_change", oid));
             }
 
             let mut deactivated_assigns = Vec::new();
@@ -3922,6 +3926,7 @@ impl RuntimeManager {
                     verifier_effort: String::new(),
                     executor_model_tier: String::new(),
                     verifier_model_tier: String::new(),
+                    step_mode: String::new(),
                 });
             }
             let wf_prop = WorkflowPlanProposal {
@@ -3939,6 +3944,7 @@ impl RuntimeManager {
                 verifier_effort: String::new(),
                 executor_model_tier: String::new(),
                 verifier_model_tier: String::new(),
+                step_mode: String::new(),
                 steps_summary: Vec::new(),
                 tasks: sub_tasks,
                 acceptance_mode: String::new(),
@@ -4948,11 +4954,15 @@ Hãy đọc TOÀN BỘ dữ liệu lượt chạy dưới đây và giải thíc
             );
         }
 
-        // Selective Approval: grant ONLY the checked workspace-relative paths, delete paths, and commands!
+        // Selective Approval: grant ONLY the checked valid workspace-relative paths, delete paths, and commands!
         let clean_sel_paths: Vec<String> = selected_paths
             .into_iter()
             .map(|p| p.trim().replace('\\', "/").trim_start_matches("./").to_string())
-            .filter(|p| !p.is_empty() && !is_protected_da4_path(p))
+            .filter(|p| {
+                !p.is_empty()
+                    && crate::orchestration::plan::is_valid_workspace_target_path_token(p)
+                    && !is_protected_da4_path(p)
+            })
             .collect();
         if !clean_sel_paths.is_empty()
             && !crate::governance::paths_within_workspace(&ws_path, &clean_sel_paths)
@@ -5074,7 +5084,8 @@ Hãy đọc TOÀN BỘ dữ liệu lượt chạy dưới đây và giải thíc
 
             let updated_t = g.orchestration.task_mut(&target_tid).map(|t| {
                 for p in &clean_sel_paths {
-                    if !del_paths.iter().any(|d| d.eq_ignore_ascii_case(p))
+                    if crate::orchestration::plan::is_valid_workspace_target_path_token(p)
+                        && !del_paths.iter().any(|d| d.eq_ignore_ascii_case(p))
                         && !t.target_paths.iter().any(|e| e.eq_ignore_ascii_case(p))
                     {
                         t.target_paths.push(p.clone());

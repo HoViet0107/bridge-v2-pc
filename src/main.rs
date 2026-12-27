@@ -283,6 +283,31 @@ fn detect_task_user_wait_signature(
         return None;
     }
 
+    // Never report a downstream step as blocked on the user while any upstream dependency task
+    // has not yet reached Accepted / Completed!
+    if !t.depends_on.is_empty() {
+        let deps_done = t.depends_on.iter().all(|dep_id| {
+            snap.orchestration
+                .tasks
+                .iter()
+                .find(|dt| dt.task_id == *dep_id)
+                .is_none_or(|dt| matches!(dt.state, TaskState::Accepted | TaskState::Completed))
+        });
+        if !deps_done {
+            return None;
+        }
+    }
+
+    let any_workflow_op_in_flight = snap
+        .orchestration
+        .operations
+        .iter()
+        .any(|o| o.state.is_in_flight());
+    let active_tid = snap.orchestration.control.active_task_id.trim();
+    if any_workflow_op_in_flight && !active_tid.is_empty() && t.task_id != active_tid {
+        return None;
+    }
+
     let mut task_ops: Vec<&orchestration::RuntimeOperation> = snap
         .orchestration
         .operations
@@ -462,7 +487,10 @@ fn detect_task_user_wait_signature(
     // 5B. Next Queued Operation Blocked at Handover Gate BEFORE dispatch (`step_next_orchestration` -> `last_handover_eval`, `M3-R1-F1`):
     //     When Op 1 finishes and `select_next_eligible_operation` fails `HG-01..HG-07` on the next `Queued` op (missing write approval,
     //     disconnected slot, budget exhausted, ownership reconciliation), `op.state` remains `Queued` and `task.state` stays `InProgress`/`Ready`!
-    if let Some(ref eval) = snap.orchestration.last_handover_eval {
+    if !any_workflow_op_in_flight
+        && (active_tid.is_empty() || t.task_id == active_tid)
+    {
+        if let Some(ref eval) = snap.orchestration.last_handover_eval {
         if !eval.all_passed && !eval.operation_id.is_empty() {
             if let Some(queued_op) = task_ops
                 .iter()
@@ -569,6 +597,7 @@ fn detect_task_user_wait_signature(
             }
         }
     }
+    }
 
     // 6. Task Failed or latest active head operation Failed / Interrupted without any subsequent recovery op
     let unrecovered_failed_op = if snap.orchestration.control.control_state
@@ -633,9 +662,13 @@ fn slot_running_internal_work(snap: &RuntimeSnapshot, sid: SlotId) -> bool {
     {
         return true;
     }
-    if sid == SlotId::Codex {
-        let view = snap.slot(SlotId::Codex);
-        if snap.codex_mediating_permission || view.current_assignment.contains("Codex (DA2)") {
+    if matches!(sid, SlotId::Codex | SlotId::Carbon) {
+        let view = snap.slot(sid);
+        if snap.codex_mediating_permission
+            || view.current_assignment.contains("Codex (DA2)")
+            || view.current_assignment.contains("Carbon (DA2)")
+            || view.current_assignment.contains("(DA2)")
+        {
             return true;
         }
     }
@@ -892,7 +925,10 @@ impl NotificationTracker {
             let is_new_da2_card = cur_last_msg_id != prev_last_msg_id
                 && cur_last_msg.is_some_and(|m| {
                     m.body.contains("[DA2")
+                        || m.body.contains("DA2 Post-Block")
+                        || m.body.contains("(DA2)")
                         || m.body.contains("[Codex DA2")
+                        || m.body.contains("[Carbon DA2")
                         || m.body.contains("Codex (DA2)")
                 });
             let is_internal_turn =
@@ -960,11 +996,12 @@ impl NotificationTracker {
                                 None
                             };
                             let has_plan = proposed_plan_uid.is_some();
+                            let is_coordinator_reply = sid == snap.active_coordinator_slot();
                             events.push(AppNotificationEvent {
                                 tone: if has_plan { "blue".into() } else { "green".into() },
                                 title: if has_plan {
                                     if vi {
-                                        // Mục 3 exact required copy when Codex replies with a plan needing approval
+                                        // Mục 3 exact required copy when Codex/Carbon replies with a plan needing approval
                                         "Có kế hoạch mới cần bạn xem".into()
                                     } else {
                                         "New workflow plan ready for review".into()
@@ -996,9 +1033,9 @@ impl NotificationTracker {
                                 target_task_id: String::new(),
                                 target_turn_id: String::new(),
                                 target_plan_uid: proposed_plan_uid.unwrap_or_default(),
-                                // Push/chime ONLY when Codex proposes a plan awaiting user approval;
-                                // plain chat replies stay silent in-app (N1).
-                                allow_sound_and_lockscreen: has_plan,
+                                // Push/chime when active Coordinator (Codex/Carbon) finishes replying
+                                // OR emits a plan needing approval; non-coordinator slots stay silent N1.
+                                allow_sound_and_lockscreen: has_plan || is_coordinator_reply,
                             });
                         }
                     }
@@ -1304,12 +1341,11 @@ fn classify_notification_event(
     {
         return ("N3", "user_acceptance", "open_acceptance", short_cta);
     }
-    let cta_kind = if ev.target_page == 0 {
-        "open_interaction"
+    if ev.target_page == 0 {
+        ("N2", "agent_reply", "open_interaction", short_cta)
     } else {
-        "open_workflow"
-    };
-    ("N3", "agent_reply", cta_kind, short_cta)
+        ("N3", "agent_reply", "open_workflow", short_cta)
+    }
 }
 
 fn resolve_notification_visuals(
@@ -1358,7 +1394,7 @@ fn resolve_notification_visuals(
     {
         return ("refresh", "blue");
     }
-    if category == "agent_reply" && level == "N1" {
+    if category == "agent_reply" {
         return ("interaction", "green");
     }
     ("alert", "amber")
@@ -1510,9 +1546,9 @@ fn compact_notification_for_delivery(
         };
         let title = if !raw.target_plan_uid.is_empty() {
             if vi {
-                "Codex · Có kế hoạch mới".to_string()
+                format!("{} · Có kế hoạch mới", slot_name)
             } else {
-                "Codex · New plan ready".to_string()
+                format!("{} · New plan ready", slot_name)
             }
         } else if raw.tone == "amber" {
             if vi {
@@ -2654,11 +2690,11 @@ impl CoalescedUiSyncQueue {
             .map(|rt| rt.snapshot_arc())
             .unwrap_or_else(|| Arc::new(emitted_snap));
         let raw_evs = self.notif_tracker.lock().unwrap().observe(&authoritative_snap);
-        // Stop bell/WS notification spam for silent autonomous workflow progress & auto-retries
+        // Deliver ONLY Coordinator replies/plans and true DA3 actionable workflow stops
         // (while keeping `NotificationTracker::observe()` itself intact for unit tests).
         let evs: Vec<AppNotificationEvent> = raw_evs
             .into_iter()
-            .filter(|e| !(!e.allow_sound_and_lockscreen && !e.target_task_id.is_empty() && e.tone != "green"))
+            .filter(|e| e.allow_sound_and_lockscreen)
             .collect();
         if let Some(mc) = MOBILE_SYNC_CTRL.get() {
             let mobile_notifs: Vec<mobile_sync::dto::MobileNotificationDto> = evs
@@ -24370,16 +24406,16 @@ VERDICT: PASS",
         let mut scheduled_callbacks = 0usize;
         for tok in 0..50usize {
             let mut s_stream = base_snap.clone();
-            s_stream.slot_mut(SlotId::Hydrogen).operation_state = SlotOperationState::Sending;
-            s_stream.slot_mut(SlotId::Hydrogen).messages.push(runtime::LiveMessage {
+            s_stream.slot_mut(SlotId::Codex).operation_state = SlotOperationState::Sending;
+            s_stream.slot_mut(SlotId::Codex).messages.push(runtime::LiveMessage {
                 id: 900,
                 message_uid: "stream-900".into(),
                 native_turn_id: "t-900".into(),
                 native_item_id: String::new(),
-                slot_id: "hydrogen".into(),
+                slot_id: "codex".into(),
                 sender_kind: "agent".into(),
-                author: "Hydrogen".into(),
-                model_badge: "Gemini 4 Hydrogen".into(),
+                author: "Codex".into(),
+                model_badge: "Codex".into(),
                 meta: "Streaming".into(),
                 body: format!("Token delta #{}", tok),
                 provenance: "native".into(),
@@ -24395,18 +24431,18 @@ VERDICT: PASS",
         }
         // Now push the turn-completed snapshot AND another idle status snapshot BEFORE the UI event loop drains!
         let mut s_done = base_snap.clone();
-        s_done.slot_mut(SlotId::Hydrogen).operation_state = SlotOperationState::Idle;
-        s_done.slot_mut(SlotId::Hydrogen).messages.push(runtime::LiveMessage {
+        s_done.slot_mut(SlotId::Codex).operation_state = SlotOperationState::Idle;
+        s_done.slot_mut(SlotId::Codex).messages.push(runtime::LiveMessage {
             id: 900,
             message_uid: "stream-900".into(),
             native_turn_id: "t-900".into(),
             native_item_id: String::new(),
-            slot_id: "hydrogen".into(),
+            slot_id: "codex".into(),
             sender_kind: "agent".into(),
-            author: "Hydrogen".into(),
-            model_badge: "Gemini 4 Hydrogen".into(),
+            author: "Codex".into(),
+            model_badge: "Codex".into(),
             meta: "Done".into(),
-            body: "Final completed Hydrogen answer".into(),
+            body: "Final completed Codex answer".into(),
             provenance: "native".into(),
             status: "completed".into(),
             status_text: String::new(),
@@ -24430,15 +24466,15 @@ VERDICT: PASS",
         let (drained_snap, drained_notifs) = queue.drain_frame();
         assert!(drained_snap.is_some());
         assert_eq!(
-            drained_snap.unwrap().slot(SlotId::Hydrogen).messages[0].body,
-            "Final completed Hydrogen answer"
+            drained_snap.unwrap().slot(SlotId::Codex).messages[0].body,
+            "Final completed Codex answer"
         );
         assert_eq!(
             drained_notifs.len(),
             1,
-            "Completion toast/chime event MUST be preserved even when intermediate streaming & trailing snapshots coalesce!"
+            "Coordinator completion toast/chime event MUST be preserved even when intermediate streaming & trailing snapshots coalesce!"
         );
-        assert!(drained_notifs[0].title.contains("Hydrogen"));
+        assert!(drained_notifs[0].title.contains("Codex"));
 
         // Subsequent emission after `drain_frame()` schedules a fresh frame cleanly
         assert!(queue.push_snapshot(rt.snapshot()));
@@ -26491,6 +26527,98 @@ VERDICT: PASS",
         check_case("Có kế hoạch mới cần bạn xem", "blue", "plan-1", "", 0, true, "Codex · Có kế hoạch mới", "file", "blue", "memo");
         check_case("Hydrogen đã trả lời xong", "green", "", "", 1, false, "Hydrogen · Khảo sát xong", "interaction", "green", "speech_balloon");
 
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn coordinator_reply_and_da3_only_notification_policy() {
+        let tmp_ws = std::env::temp_dir().join(format!("bridge_coord_notif_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(tmp_ws.join("src")).unwrap();
+        std::fs::write(tmp_ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let ws_str = tmp_ws.to_string_lossy().to_string();
+        let (store, db_path) = temp_store("coord_notif_policy");
+        let rt = RuntimeManager::new(store, Arc::new(|_| {})).expect("rt init");
+        let mut tracker = NotificationTracker::default();
+
+        let (t1, _ops1) = rt
+            .create_orchestrated_task(
+                "Bước 1".into(),
+                "First step".into(),
+                "NotifP".into(),
+                ws_str.clone(),
+                vec!["src/lib.rs".into()],
+                vec![],
+                SlotId::Neon,
+                SlotId::Carbon,
+                false,
+            )
+            .unwrap();
+        let (t2, ops2) = rt
+            .create_orchestrated_task(
+                "Bước 2".into(),
+                "Downstream dependent step".into(),
+                "NotifP".into(),
+                ws_str,
+                vec!["src/lib.rs".into()],
+                vec![t1.task_id.clone()],
+                SlotId::Neon,
+                SlotId::Carbon,
+                false,
+            )
+            .unwrap();
+
+        let mut snap = rt.snapshot();
+        snap.app_settings.language = "vi".into();
+        snap.orchestration.control.active_task_id = t1.task_id.clone();
+        snap.orchestration.control.execution_mode = ExecutionMode::SelectedTaskExecution;
+        tracker.seed_from_snapshot(&snap);
+
+        // 1. Active Coordinator (Codex) plain reply -> allow_sound_and_lockscreen=true, N2 agent_reply, interaction icon
+        snap.slot_mut(SlotId::Codex).operation_state = SlotOperationState::Sending;
+        assert!(tracker.observe(&snap).is_empty());
+        snap.slot_mut(SlotId::Codex).operation_state = SlotOperationState::Idle;
+        let ev_codex = tracker.observe(&snap);
+        assert_eq!(ev_codex.len(), 1);
+        assert!(ev_codex[0].allow_sound_and_lockscreen);
+        let (lvl, cat, cta, _) = classify_notification_event(&ev_codex[0], true);
+        assert_eq!((lvl, cat, cta), ("N2", "agent_reply", "open_interaction"));
+        assert_eq!(resolve_notification_visuals(lvl, cat, cta, &ev_codex[0].title), ("interaction", "green"));
+
+        // 2. When Carbon is active Coordinator: Carbon plain reply notifies, Carbon (DA2) turn does NOT!
+        snap.app_settings.coordinator_agent = "carbon".into();
+        snap.codex_mediating_permission = true;
+        snap.slot_mut(SlotId::Carbon).current_assignment = "Carbon (DA2) · đang thẩm định".into();
+        snap.slot_mut(SlotId::Carbon).operation_state = SlotOperationState::Sending;
+        assert!(tracker.observe(&snap).is_empty());
+        snap.codex_mediating_permission = false;
+        snap.slot_mut(SlotId::Carbon).current_assignment.clear();
+        snap.slot_mut(SlotId::Carbon).operation_state = SlotOperationState::Idle;
+        assert!(
+            tracker.observe(&snap).is_empty(),
+            "Carbon (DA2) internal turn must emit ZERO notifications"
+        );
+        snap.slot_mut(SlotId::Carbon).operation_state = SlotOperationState::Sending;
+        assert!(tracker.observe(&snap).is_empty());
+        snap.slot_mut(SlotId::Carbon).operation_state = SlotOperationState::Idle;
+        let ev_carbon = tracker.observe(&snap);
+        assert_eq!(ev_carbon.len(), 1);
+        assert!(ev_carbon[0].allow_sound_and_lockscreen);
+
+        // 3. Downstream step (t2 depends_on t1 which is NOT done yet) NEVER emits false BLOCK!
+        let op2_id = ops2[0].operation_id.clone();
+        snap.orchestration.last_handover_eval = Some(orchestration::HandoverEvaluation {
+            operation_id: op2_id,
+            all_passed: false,
+            first_blocker: Some("HG-01: dependency not met".into()),
+            gates: vec![],
+        });
+        assert!(
+            detect_task_user_wait_signature(&snap, &t2, true).is_none(),
+            "Downstream Ready step with incomplete depends_on must NEVER trigger BLOCK alert"
+        );
+
+        rt.shutdown_all();
         let _ = std::fs::remove_dir_all(&tmp_ws);
         let _ = std::fs::remove_file(db_path);
     }

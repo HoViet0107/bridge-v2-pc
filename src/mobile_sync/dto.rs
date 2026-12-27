@@ -4942,7 +4942,10 @@ fn project_shared_workflow_group_uncached(
             if let Some(reqs) = snap.blocked_tool_requests.get(&op.operation_id) {
                 let actor = format!("{} · {}", op.slot_id.display_name(), op.kind.short_label());
                 for req in reqs {
-                    if req.hard_da4 {
+                    if req.hard_da4
+                        || req.action_class == "zero_change_gate"
+                        || req.tool_label.eq_ignore_ascii_case("zero_change_gate")
+                    {
                         continue;
                     }
                     if req.action_class == "delete_workspace_file" {
@@ -4972,6 +4975,19 @@ fn project_shared_workflow_group_uncached(
                             actor.clone(),
                             format!("Xin chạy lệnh kiểm tra/build trong dự án ({})", req.tool_label),
                         );
+                    } else if req.tool_label.eq_ignore_ascii_case("session/request_permission") {
+                        let valid_paths =
+                            crate::orchestration::plan::sanitize_workspace_target_paths(
+                                &req.extracted_paths,
+                            );
+                        for p in valid_paths {
+                            push_perm_item(
+                                "scope_file",
+                                p,
+                                actor.clone(),
+                                req.reason.clone(),
+                            );
+                        }
                     } else {
                         push_perm_item(
                             "gui_or_tool",

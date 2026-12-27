@@ -1067,6 +1067,12 @@ impl RuntimeInner {
             .clone()
     }
 
+    fn clear_auto_da2_postblock_attempts(&mut self, op_id: &str) {
+        self.auto_da2_postblock_attempts.remove(op_id);
+        self.auto_da2_postblock_attempts
+            .remove(&format!("{}:zero_change", op_id));
+    }
+
     fn record_blocked_tool_request(&mut self, op_id: &str, rec: BlockedToolRequestRecord) {
         if op_id.trim().is_empty() {
             return;
@@ -1638,6 +1644,33 @@ impl RuntimeManager {
         let uncertain_owners = store.reconcile_startup_ownerships()?;
         let recovered_orch_ops = store.reconcile_startup_orchestration()?;
         let mut inner = RuntimeInner::from_store(&store);
+        // Auto-heal any existing tasks whose target_paths were poisoned by internal gate/tool labels
+        // (e.g. "zero_change_gate", "session/request_permission", "changed_targets=[...").
+        let mut healed_tasks: Vec<OrchestratedTask> = Vec::new();
+        for task in &mut inner.orchestration.tasks {
+            let cleaned =
+                crate::orchestration::plan::sanitize_workspace_target_paths(&task.target_paths);
+            if cleaned != task.target_paths && !cleaned.is_empty() {
+                task.target_paths = cleaned;
+                task.updated_at = Utc::now().to_rfc3339();
+                healed_tasks.push(task.clone());
+            }
+        }
+        if !healed_tasks.is_empty() {
+            for t in &healed_tasks {
+                let _ = store.upsert_orchestrated_task(t);
+            }
+            inner.sync_orchestration_snapshot();
+            inner.push_event(
+                "SCOPE-HEAL",
+                "Orchestration",
+                format!(
+                    "Sanitized invalid target_paths tokens on {} existing task(s).",
+                    healed_tasks.len()
+                ),
+                "Ready",
+            );
+        }
         if !interrupted.is_empty() {
             inner.push_event(
                 "RECOVERY",
@@ -5100,7 +5133,7 @@ impl RuntimeManager {
                     "Slot 1 · Codex quota is exhausted. Switch Primary Coordinator to Carbon in Settings.".into()
                 });
             }
-            g.auto_da2_postblock_attempts.remove(&head_op.operation_id);
+            g.clear_auto_da2_postblock_attempts(&head_op.operation_id);
             g.in_turn_da3_escalated_ops.remove(&head_op.operation_id);
             let msg = if vi {
                 format!(
@@ -6759,7 +6792,7 @@ impl RuntimeManager {
         let (task, head_op, _vi) = self.locate_active_recoverable_head_op()?;
         {
             let mut g = self.inner.lock().unwrap();
-            g.auto_da2_postblock_attempts.remove(&head_op.operation_id);
+            g.clear_auto_da2_postblock_attempts(&head_op.operation_id);
             g.in_turn_da3_escalated_ops.remove(&head_op.operation_id);
         }
         let ctx = self.orch_ctx();
@@ -6786,7 +6819,7 @@ impl RuntimeManager {
             self.locate_active_recoverable_head_op_internal(allow_self_orch_busy)?;
         {
             let mut g = self.inner.lock().unwrap();
-            g.auto_da2_postblock_attempts.remove(&head_op.operation_id);
+            g.clear_auto_da2_postblock_attempts(&head_op.operation_id);
             g.in_turn_da3_escalated_ops.remove(&head_op.operation_id);
         }
         self.orch_ctx().ensure_codex_or_user_task_write_grant(
@@ -7025,7 +7058,7 @@ impl RuntimeManager {
             self.locate_active_recoverable_head_op_internal(allow_self_orch_busy)?;
         {
             let mut g = self.inner.lock().unwrap();
-            g.auto_da2_postblock_attempts.remove(&head_op.operation_id);
+            g.clear_auto_da2_postblock_attempts(&head_op.operation_id);
             g.in_turn_da3_escalated_ops.remove(&head_op.operation_id);
         }
         let provenance = if vi {
@@ -10719,11 +10752,19 @@ impl OrchestrationRuntimeCtx {
             // on disk (`changed_target_files.is_empty()` across real pre/post snapshots), transition to
             // `OperationState::Blocked` (re-dispatchable via `Run Step`, halting auto-progression before
             // `Carbon` verification to save tokens!) instead of falsely marking `Completed`!
+            // Packaging steps (`assembly_mode == "step_mode:package"`) complete via exit code 0 +
+            // artifact/SHA-256 evidence report without requiring source file diffs.
+            let ev_trimmed_for_gate = evidence_summary.trim();
+            let has_real_turn_report = !ev_trimmed_for_gate.is_empty()
+                && !(ev_trimmed_for_gate.starts_with(&op_before.operation_id)
+                    && ev_trimmed_for_gate.contains(" ended with "));
+            let is_package_step = op_before.assembly_mode.trim() == "step_mode:package";
             let zero_change_implement_blocked = enforce_zero_change_implement_gate
                 && confirmed_stop
                 && parked_user_escalation_reason.is_none()
                 && end_kind == TurnEndKind::Completed
                 && op_before.kind == OperationKind::ImplementChange
+                && !(is_package_step && has_real_turn_report)
                 && !op_before.pre_snapshot_json.is_empty()
                 && !post_snapshot_json.is_empty()
                 && changed_target_files.is_empty();
@@ -12176,7 +12217,7 @@ impl RuntimeManager {
                 g.snapshot.blocked_tool_requests.remove(oid);
                 g.pending_user_escalation_reasons.remove(oid);
                 g.in_turn_da3_escalated_ops.remove(oid);
-                g.auto_da2_postblock_attempts.remove(oid);
+                g.clear_auto_da2_postblock_attempts(oid);
             }
 
             let mut deactivated_assigns = Vec::new();
@@ -12673,7 +12714,7 @@ impl RuntimeManager {
                 g.snapshot.blocked_tool_requests.remove(oid);
                 g.pending_user_escalation_reasons.remove(oid);
                 g.in_turn_da3_escalated_ops.remove(oid);
-                g.auto_da2_postblock_attempts.remove(oid);
+                g.clear_auto_da2_postblock_attempts(oid);
             }
 
             if cand_ids.contains(&g.orchestration.control.active_task_id) {
@@ -13789,19 +13830,27 @@ impl OrchestrationRuntimeCtx {
                             .cloned()
                             .unwrap_or_default();
                         let only_hard_da4 = !reqs.is_empty() && reqs.iter().all(|r| r.hard_da4);
+                        let is_zero_change_only = !reqs.is_empty()
+                            && reqs.iter().all(|r| r.action_class == "zero_change_gate");
+                        let arb_key = if is_zero_change_only {
+                            format!("{}:zero_change", op_id)
+                        } else {
+                            op_id.clone()
+                        };
                         let prior_attempts = g
                             .auto_da2_postblock_attempts
-                            .get(&op_id)
+                            .get(&arb_key)
                             .copied()
                             .unwrap_or(0);
                         #[cfg(not(test))]
                         let has_mock = false;
                         #[cfg(test)]
                         let has_mock = ctx.test_codex_da2_fn.lock().unwrap().is_some();
-                        let codex_slot = g.snapshot.slot(SlotId::Codex);
-                        let codex_ready = has_mock
-                            || (codex_slot.connection_state == SlotConnectionState::Connected
-                                && codex_slot.operation_state == SlotOperationState::Idle);
+                        let coord_slot_id = g.snapshot.active_coordinator_slot();
+                        let coord_slot = g.snapshot.slot(coord_slot_id);
+                        let coord_ready = has_mock
+                            || (coord_slot.connection_state == SlotConnectionState::Connected
+                                && coord_slot.operation_state == SlotOperationState::Idle);
                         let mode_auto = g
                             .orchestration
                             .control
@@ -13815,14 +13864,15 @@ impl OrchestrationRuntimeCtx {
                             && !was_in_turn_da3_parked
                             && !only_hard_da4
                             && prior_attempts < 1
-                            && codex_ready
+                            && coord_ready
                         {
                             let pair = g.orchestration.operation(&op_id).cloned().and_then(|o| {
                                 g.orchestration.task(&o.task_id).cloned().map(|t| (t, o))
                             });
                             if let Some((ref t, _)) = pair {
                                 if !(t.reassessment_required && !t.reassessment_completed) {
-                                    g.auto_da2_postblock_attempts.insert(op_id.clone(), prior_attempts + 1);
+                                    g.auto_da2_postblock_attempts
+                                        .insert(arb_key, prior_attempts + 1);
                                 }
                             }
                             pair.filter(|(t, _)| !(t.reassessment_required && !t.reassessment_completed))
@@ -15789,11 +15839,13 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
             (task.workspace_path.clone(), task.target_paths.clone(), vi)
         };
 
-        // Deterministically verify EVERY declared target path exists on disk inside `workspace_path` and is non-empty!
-        verify_all_target_files_exist_non_empty(&ws_path, &target_paths)?;
-        let manifest = compute_target_files_digest_manifest(&ws_path, &target_paths)?;
+        // Sanitize target paths and require at least one existing non-empty target path on disk
+        // (so optional uncreated files or previously poisoned tokens cannot falsely block SDO17).
+        let present_target_paths =
+            verify_no_change_targets_safe_and_present(&ws_path, &target_paths)?;
+        let manifest = compute_target_files_digest_manifest(&ws_path, &present_target_paths)?;
         let manifest_json = serde_json::to_string(&manifest).unwrap_or_default();
-        let post_snap = capture_workspace_snapshot(&ws_path, &target_paths);
+        let post_snap = capture_workspace_snapshot(&ws_path, &present_target_paths);
         let post_json = serde_json::to_string(&post_snap).unwrap_or_default();
 
         let (op_rec, task_rec, ctrl_rec, dec_rec, art_rec, auto_continue, manual_paused) = {
@@ -15996,15 +16048,27 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
                 .get(&head_op.operation_id)
                 .cloned()
                 .unwrap_or_default();
+            let op_meta_prefix = format!("{} ·", head_op.operation_id);
             let last_msg = g
                 .snapshot
                 .slot(head_op.slot_id)
                 .messages
                 .iter()
                 .rev()
-                .find(|m| m.sender_kind == "agent" && !m.body.trim().is_empty())
+                .find(|m| {
+                    m.sender_kind == "agent"
+                        && !m.body.trim().is_empty()
+                        && (m.meta == head_op.operation_id || m.meta.starts_with(&op_meta_prefix))
+                })
                 .map(|m| truncate_utf8_safe(m.body.trim(), 3200))
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    let ev = head_op.evidence_summary.trim();
+                    if !ev.is_empty() && ev != head_op.blocker_reason.trim() {
+                        truncate_utf8_safe(ev, 3200)
+                    } else {
+                        String::new()
+                    }
+                });
             (vi, reqs, last_msg)
         };
 
@@ -16073,11 +16137,14 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
             return Ok("Đã giữ yêu cầu xóa tệp lẻ chờ bạn duyệt (DA3) ngay trên Flowcard.".into());
         }
 
+        let clean_targets =
+            crate::orchestration::plan::sanitize_workspace_target_paths(&task.target_paths);
         let target_disk_reports =
-            inspect_target_files_on_disk_for_da2(&task.workspace_path, &task.target_paths);
+            inspect_target_files_on_disk_for_da2(&task.workspace_path, &clean_targets);
+        let existing_valid_target_files_ready =
+            verify_no_change_targets_safe_and_present(&task.workspace_path, &clean_targets).is_ok();
         let all_targets_exist_non_empty =
-            verify_all_target_files_exist_non_empty(&task.workspace_path, &task.target_paths)
-                .is_ok();
+            verify_all_target_files_exist_non_empty(&task.workspace_path, &clean_targets).is_ok();
         let req_id = format!("postblk-{}", &Uuid::new_v4().simple().to_string()[..8]);
 
         {
@@ -16104,6 +16171,7 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
                 )
             };
             g.snapshot.codex_mediating_permission = true;
+            g.snapshot.auto_transition_in_flight = true;
             g.snapshot.codex_mediating_banner_text = msg.clone();
             g.orchestration.control.last_feedback = msg;
             g.sync_orchestration_snapshot();
@@ -16117,7 +16185,7 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
             "operation_kind": head_op.kind.short_label(),
             "acting_slot": head_op.slot_id.display_name(),
             "workspace_path": task.workspace_path,
-            "approved_target_paths": task.target_paths,
+            "approved_target_paths": clean_targets,
             "task_objective": task.objective,
             "step_objective": head_op.step_objective,
             "blocker_reason": head_op.blocker_reason,
@@ -16125,17 +16193,18 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
             "recorded_blocked_tool_requests": blocked_reqs,
             "last_agent_message_excerpt": last_slot_msg_body,
             "all_target_files_exist_and_non_empty": all_targets_exist_non_empty,
+            "existing_valid_target_files_ready": existing_valid_target_files_ready,
             "on_disk_target_files": target_disk_reports,
         });
         let prompt = format!(
-            "[Bridge V2 · Tier 2 Codex (DA2) Post-Block Resolution & Arbitration — READ-ONLY]\n\
-You are Codex (`DA2` Technical Supervisor). Do NOT call any file-writing or git-mutating tools.\n\
+            "[Bridge V2 · Tier 2 Coordinator (DA2) Post-Block Resolution & Arbitration — READ-ONLY]\n\
+You are the active Coordinator (`DA2` Technical Supervisor). Do NOT call any file-writing or git-mutating tools.\n\
 Inspect the halted workflow step packet below:\n\
 ```json\n{}\n```\n\n\
 Choose ONE deterministic resolution:\n\
 1. `\"approve_and_rerun\"`: When the step needs task write authorization, bounded auxiliary in-workspace file write paths (`extra_write_paths`), and/or bounded in-workspace technical commands (`allow_commands`, e.g. `python ...`, `cargo check`, `cargo test`) to complete `task_objective`.\n\
-2. `\"no_change_already_satisfied\"` (`SDO17`): ONLY when `operation_kind` is `Implement` or `Revise`, `all_target_files_exist_and_non_empty == true`, and `on_disk_target_files` + `last_agent_message_excerpt` confirm the target files on disk ALREADY satisfy `task_objective` so Step 2 can be marked Completed and advance directly to Step 3 (`IndependentVerification`).\n\
-3. `\"ask_user\"` or `\"reject\"`: When scope expansion, external package installation, or unsafe operations require Product Authority (`DA3`) or rejection.\n\n\
+2. `\"no_change_already_satisfied\"` (`SDO17`): Allowed when `operation_kind` is `Implement` or `Revise`, `existing_valid_target_files_ready == true`, AND current-turn evidence strictly for THIS `task_id` & `operation_id` (`evidence_summary` / `last_agent_message_excerpt` / `on_disk_target_files`) proves the step's deliverable is genuinely satisfied without editing target source files (including packaging/installer builds with exit code 0 + artifact/SHA-256, completed read-only diagnostic reproduction, or target source already implementing the objective). NEVER choose this when required live/runtime verification evidence for this `task_id` is still missing!\n\
+3. `\"ask_user\"` or `\"reject\"`: When current-turn findings show an external/live deployment or environment blocker (e.g. stale Vercel deployment, unverified Supabase RPC, missing credentials, DA4-restricted command, product decision needed) OR insufficient evidence where re-running unchanged would loop. Provide a concrete `reason_vi` summarizing what was verified and what DA3 action or plan adjustment is needed next.\n\n\
 Respond with ONLY a single fenced `json` block matching this exact schema:\n\
 ```json\n{{\n  \"bridge_post_block_verdict_v1\": true,\n  \"request_id\": \"{}\",\n  \"task_id\": \"{}\",\n  \"decision\": \"approve_and_rerun\",\n  \"extra_write_paths\": [],\n  \"allow_commands\": [],\n  \"reason_vi\": \"<1-2 câu giải thích rõ ràng bằng Tiếng Việt>\"\n}}\n```",
             serde_json::to_string_pretty(&packet).unwrap_or_default(),
@@ -16150,6 +16219,7 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
                 let snap = {
                     let mut g = inner_g.lock().unwrap();
                     g.snapshot.codex_mediating_permission = false;
+                    g.snapshot.auto_transition_in_flight = false;
                     g.snapshot.codex_mediating_banner_text.clear();
                     g.snapshot.clone()
                 };
@@ -16157,18 +16227,17 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
             }
         }));
 
+        // Keep `auto_transition_in_flight = true` continuously latched through decision parsing
+        // and state mutation so NotificationTracker NEVER observes a transient `Blocked` frame when
+        // DA2 resolves the step via `approve_and_rerun` or `no_change_already_satisfied`, while
+        // clearing `codex_mediating_permission = false` (without emitting!) after the DA2 query
+        // returns so `retry_and_dispatch_recoverable_operation` can acquire dispatch cleanly.
         let codex_res = self.query_codex_da2_readonly(&prompt).await;
-
         {
             let mut g = self.inner.lock().unwrap();
             g.snapshot.codex_mediating_permission = false;
             g.snapshot.codex_mediating_banner_text.clear();
         }
-        if let Some(mut pg) = postblock_guard.take() {
-            let _ = pg.0.take();
-        }
-        self.emit();
-
         let raw_txt = codex_res?;
         let parsed = extract_json_object_from_markdown(&raw_txt).ok_or_else(|| {
             if vi {
@@ -16398,10 +16467,20 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
             }
 
             _ => {
-                let note = format!("[Codex DA2 Đánh giá] {}", reason_vi);
-                let (op_rec, ctrl_rec) = {
+                let note = format!("[DA2 Đánh giá] {}", reason_vi);
+                let (op_rec, task_rec, ctrl_rec) = {
                     let mut g = self.inner.lock().unwrap();
                     let now = Utc::now().to_rfc3339();
+                    // Drop synthetic zero_change_gate records once DA2 has produced an honest DA3 diagnostic reason
+                    if let Some(list) = g.snapshot.blocked_tool_requests.get_mut(&head_op.operation_id) {
+                        list.retain(|r| {
+                            r.action_class != "zero_change_gate"
+                                && !r.tool_label.eq_ignore_ascii_case("zero_change_gate")
+                        });
+                        if list.is_empty() {
+                            g.snapshot.blocked_tool_requests.remove(&head_op.operation_id);
+                        }
+                    }
                     let op_rec = {
                         let op = g
                             .orchestration
@@ -16411,13 +16490,27 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
                         op.updated_at = now.clone();
                         op.clone()
                     };
+                    let task_rec = g.orchestration.task_mut(&task.task_id).map(|t| {
+                        t.blocker_reason = note.clone();
+                        t.updated_at = now.clone();
+                        t.clone()
+                    });
                     g.orchestration.control.last_feedback = note.clone();
                     g.orchestration.control.updated_at = now;
+                    g.snapshot.codex_mediating_permission = false;
+                    g.snapshot.auto_transition_in_flight = false;
+                    g.snapshot.codex_mediating_banner_text.clear();
                     let ctrl = g.orchestration.control.clone();
                     g.sync_orchestration_snapshot();
-                    (op_rec, ctrl)
+                    (op_rec, task_rec, ctrl)
                 };
+                if let Some(mut pg) = postblock_guard.take() {
+                    let _ = pg.0.take();
+                }
                 let _ = self.store.upsert_orchestration_operation(&op_rec);
+                if let Some(ref tr) = task_rec {
+                    let _ = self.store.upsert_orchestrated_task(tr);
+                }
                 let _ = self.store.save_orchestration_control(&ctrl_rec);
                 self.post_codex_da2_audit_card(
                     &task.task_id,
@@ -16841,6 +16934,45 @@ fn dir_has_non_empty_file_recursive(dir: &Path) -> Result<bool, String> {
         }
     }
     Ok(false)
+}
+
+/// Sanitizes `target_paths`, checks workspace containment, verifies any existing files/dirs are
+/// non-empty, and returns the subset of valid target paths actually present on disk (`>= 1` required).
+pub fn verify_no_change_targets_safe_and_present(
+    workspace_path: &str,
+    target_paths: &[String],
+) -> Result<Vec<String>, String> {
+    let ws_trim = workspace_path.trim();
+    let clean = crate::orchestration::plan::sanitize_workspace_target_paths(target_paths);
+    if ws_trim.is_empty() || clean.is_empty() {
+        return Err("Workspace path or sanitized target_paths is empty.".into());
+    }
+    if !crate::governance::paths_within_workspace(ws_trim, &clean) {
+        return Err("One or more target_paths lie outside workspace_path.".into());
+    }
+    let ws = Path::new(ws_trim);
+    let mut present = Vec::new();
+    for t in &clean {
+        let full = if Path::new(t).is_absolute() {
+            PathBuf::from(t)
+        } else {
+            ws.join(t)
+        };
+        if full.is_file() {
+            let meta = std::fs::metadata(&full)
+                .map_err(|e| format!("Target file '{}' unreadable: {}", t, e))?;
+            if meta.len() == 0 {
+                return Err(format!("Target file '{}' exists on disk but is empty (0 bytes).", t));
+            }
+            present.push(t.clone());
+        } else if full.is_dir() && dir_has_non_empty_file_recursive(&full)? {
+            present.push(t.clone());
+        }
+    }
+    if present.is_empty() {
+        return Err("No valid non-empty target path exists on disk yet.".into());
+    }
+    Ok(present)
 }
 
 /// Deterministically verifies that `target_paths` is non-empty, stays inside `workspace_path`,
@@ -20450,5 +20582,234 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_dir_all(&ws_a);
         let _ = std::fs::remove_dir_all(&ws_b);
+    }
+
+    #[test]
+    fn zero_change_gate_sanitizes_target_paths_prevents_cross_task_leak_and_supports_carbon_da2() {
+        use crate::orchestration::plan::{
+            extract_plan_from_markdown, is_valid_workspace_target_path_token,
+            resolve_effective_step_mode, sanitize_workspace_target_paths,
+        };
+
+        // 1. Validator & sanitizer scrub poisoned gate/tool tokens while keeping valid paths
+        assert!(!is_valid_workspace_target_path_token("zero_change_gate"));
+        assert!(!is_valid_workspace_target_path_token("session/request_permission"));
+        assert!(!is_valid_workspace_target_path_token("changed_targets=[src-tauri/Cargo.toml"));
+        assert!(is_valid_workspace_target_path_token("src/app.ts"));
+        let cleaned = sanitize_workspace_target_paths(&[
+            "./src\\app.ts".into(),
+            "zero_change_gate".into(),
+            "session/request_permission".into(),
+            "changed_targets=[foo".into(),
+            "src/app.ts".into(),
+            "package.json".into(),
+        ]);
+        assert_eq!(cleaned, vec!["src/app.ts", "package.json"]);
+
+        // 2. Step mode resolution & plan parsing
+        assert_eq!(
+            resolve_effective_step_mode("diagnostic", "Any", "Any"),
+            "diagnostic"
+        );
+        assert_eq!(
+            resolve_effective_step_mode("", "Đóng gói bộ cài Windows", "Chạy dist:win với SHA-256"),
+            "package"
+        );
+        assert_eq!(
+            resolve_effective_step_mode("", "Tái hiện lỗi xác thực chỉ đọc", "Lập báo cáo chẩn đoán"),
+            "diagnostic"
+        );
+        assert_eq!(
+            resolve_effective_step_mode("", "Sửa lỗi xác thực và cập nhật UI", "Sửa src/auth.ts"),
+            "implement"
+        );
+
+        let tmp_ws = std::env::temp_dir().join(format!("bridge_zcg_fix_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(tmp_ws.join("src")).unwrap();
+        std::fs::write(tmp_ws.join("src/app.ts"), "export const ok = true;\n").unwrap();
+        let ws_str = tmp_ws.to_string_lossy().to_string();
+
+        // Seed poisoned task directly into SQLite before RuntimeManager::new to verify startup auto-heal
+        let (store, db_path) = temp_store("zcg_fix_heal");
+        let poisoned_task = OrchestratedTask {
+            task_id: "TASK-POISON-01".into(),
+            title: "Poisoned Task".into(),
+            objective: "Verify startup target_paths auto-heal".into(),
+            project_id: "HealProj".into(),
+            workspace_path: ws_str.clone(),
+            target_paths: vec![
+                "src/app.ts".into(),
+                "zero_change_gate".into(),
+                "session/request_permission".into(),
+                "changed_targets=[src/app.ts".into(),
+            ],
+            depends_on: vec![],
+            supervisor_slot: SlotId::Codex,
+            executor_slot: SlotId::Neon,
+            verifier_slot: SlotId::Carbon,
+            state: TaskState::Blocked,
+            technical_accepted: false,
+            user_accepted: false,
+            consecutive_revision_failures: 0,
+            reassessment_required: false,
+            reassessment_completed: false,
+            blocker_reason: "Chưa ghi nhận thay đổi".into(),
+            verified_digest_json: String::new(),
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        store.upsert_orchestrated_task(&poisoned_task).unwrap();
+
+        let rt = RuntimeManager::new(store, Arc::new(|_| {})).expect("rt init");
+        let healed = rt
+            .snapshot()
+            .orchestration
+            .tasks
+            .into_iter()
+            .find(|t| t.task_id == "TASK-POISON-01")
+            .expect("healed task present");
+        assert_eq!(healed.target_paths, vec!["src/app.ts"]);
+
+        // 3. Diagnostic plan creates SurveyOrResearch instead of ImplementChange; package sets assembly_mode
+        let diag_md = "```bridge-plan\n{\"title\":\"Kiểm tra live\",\"objective\":\"Chẩn đoán endpoint live\",\"target_paths\":[\"src/app.ts\"],\"step_mode\":\"diagnostic\",\"executor_slot\":\"neon\",\"verifier_slot\":\"carbon\"}\n```";
+        let (_, diag_prop) = extract_plan_from_markdown(diag_md, &ws_str);
+        let diag_prop = diag_prop.expect("diag plan parsed");
+        assert_eq!(diag_prop.step_mode, "diagnostic");
+        let (diag_task, diag_ops, _) = rt
+            .create_task_from_plan_proposal(&diag_prop, "HealProj", &ws_str, false, false)
+            .expect("create diag task");
+        assert_eq!(diag_ops[0].kind, OperationKind::SurveyOrResearch);
+        assert_eq!(diag_ops[0].assembly_mode, "step_mode:diagnostic");
+
+        // 4. Verify DA2 packet does NOT leak unrelated operation messages, works with Carbon coordinator,
+        //    and `ask_user` removes bogus `zero_change_gate` blocked tool record + updates task.blocker_reason
+        let captured_prompt = Arc::new(Mutex::new(String::new()));
+        let cap_clone = Arc::clone(&captured_prompt);
+        let (pkg_task, pkg_ops) = rt
+            .create_orchestrated_task(
+                "Kiểm tra và sửa lỗi VidiAdmin".into(),
+                "Kiểm tra live deployment và cập nhật nếu cần".into(),
+                "HealProj".into(),
+                ws_str.clone(),
+                vec!["src/app.ts".into()],
+                vec![],
+                SlotId::Neon,
+                SlotId::Carbon,
+                false,
+            )
+            .expect("create task");
+        let op_id = pkg_ops
+            .iter()
+            .find(|o| o.kind == OperationKind::ImplementChange)
+            .map(|o| o.operation_id.clone())
+            .unwrap();
+        {
+            let mut g = rt.inner.lock().unwrap();
+            g.snapshot.app_settings.coordinator_agent = "carbon".into();
+            g.snapshot.app_settings.language = "vi".into();
+            // Inject unrelated old message from another task on Neon
+            g.snapshot.slot_mut(SlotId::Neon).messages.push(LiveMessage {
+                id: 999,
+                message_uid: "old-other".into(),
+                native_turn_id: String::new(),
+                native_item_id: String::new(),
+                slot_id: "neon".into(),
+                sender_kind: "agent".into(),
+                author: "Neon".into(),
+                model_badge: String::new(),
+                meta: "OP-OLD-CLONE-VOICE · Completed".into(),
+                body: "BÁO CÁO CLONE VOICE CŨ KHÔNG LIÊN QUAN".into(),
+                provenance: "bridge_local".into(),
+                status: "completed".into(),
+                status_text: String::new(),
+                streaming: false,
+                seq_order: 1,
+                created_at_ms: 0,
+            });
+            for op in &pkg_ops {
+                if op.operation_id != op_id
+                    && matches!(
+                        op.kind,
+                        OperationKind::FrameTaskPrompt | OperationKind::SurveyOrResearch
+                    )
+                {
+                    if let Some(m) = g.orchestration.operation_mut(&op.operation_id) {
+                        m.state = OperationState::Completed;
+                    }
+                }
+            }
+            g.orchestration.control.active_task_id = pkg_task.task_id.clone();
+            g.orchestration.operation_mut(&op_id).unwrap().state = OperationState::Blocked;
+            g.orchestration.operation_mut(&op_id).unwrap().blocker_reason =
+                "Chưa ghi nhận thay đổi nào trên tệp mục tiêu (src/app.ts) sau lượt Thực thi".into();
+            g.orchestration.task_mut(&pkg_task.task_id).unwrap().state = TaskState::Blocked;
+            g.record_blocked_tool_request(
+                &op_id,
+                BlockedToolRequestRecord {
+                    request_id: String::new(),
+                    tool_label: "zero_change_gate".into(),
+                    action_class: "zero_change_gate".into(),
+                    command_line: String::new(),
+                    cwd: ws_str.clone(),
+                    extracted_paths: vec!["src/app.ts".into()],
+                    reason: "Chưa ghi nhận thay đổi".into(),
+                    hard_da4: false,
+                },
+            );
+            // Simulate 1 prior tool-grant auto-DA2 attempt already consumed
+            g.auto_da2_postblock_attempts.insert(op_id.clone(), 1);
+            g.sync_orchestration_snapshot();
+        }
+        let tid_for_mock = pkg_task.task_id.clone();
+        *rt.test_codex_da2_fn.lock().unwrap() = Some(Arc::new(move |prompt: &str| {
+            *cap_clone.lock().unwrap() = prompt.to_string();
+            let parsed = extract_json_object_from_markdown(prompt).expect("packet json");
+            let req_id = parsed
+                .get("request_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("postblk-missing");
+            Ok(format!(
+                "```json\n{{\"bridge_post_block_verdict_v1\":true,\"request_id\":\"{}\",\"task_id\":\"{}\",\"decision\":\"ask_user\",\"extra_write_paths\":[],\"allow_commands\":[],\"reason_vi\":\"Live Vercel đang chạy bản cũ; cần DA3 duyệt deploy hoặc kiểm tra Supabase.\"}}\n```",
+                req_id, tid_for_mock
+            ))
+        }));
+        let res_msg = rt
+            .resolve_blocked_step_via_codex_and_rerun(&ws_str)
+            .expect("DA2 ask_user ok");
+        assert!(res_msg.contains("Vercel"));
+        let prompt_seen = captured_prompt.lock().unwrap().clone();
+        assert!(
+            !prompt_seen.contains("CLONE VOICE"),
+            "DA2 packet must NEVER leak another operation's message"
+        );
+        let snap_after = rt.snapshot();
+        assert!(
+            snap_after.blocked_tool_requests.get(&op_id).is_none(),
+            "Synthetic zero_change_gate blocked tool request must be cleared after DA2 ask_user"
+        );
+        let task_after = snap_after
+            .orchestration
+            .tasks
+            .iter()
+            .find(|t| t.task_id == pkg_task.task_id)
+            .unwrap();
+        assert!(task_after.blocker_reason.contains("Vercel"));
+        let _ = diag_task;
+
+        // 5. Existing partial target paths pass verify_no_change_targets_safe_and_present
+        let present = verify_no_change_targets_safe_and_present(
+            &ws_str,
+            &[
+                "src/app.ts".into(),
+                "zero_change_gate".into(),
+                "src/optional_new_file.ts".into(),
+            ],
+        )
+        .expect("partial valid targets ok");
+        assert_eq!(present, vec!["src/app.ts"]);
+
+        rt.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+        let _ = std::fs::remove_file(&db_path);
     }
 }
