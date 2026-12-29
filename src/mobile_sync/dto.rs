@@ -2392,41 +2392,49 @@ fn target_rel_matches_observed(target_norm: &str, observed_norm: &str) -> bool {
 }
 
 fn check_disk_mtime_strictly_after(abs_path: &Path, verified_at_rfc3339: &str) -> bool {
-    let Ok(ver_dt) = DateTime::parse_from_rfc3339(verified_at_rfc3339.trim()) else {
-        return false;
-    };
-    let ver_ms = ver_dt.timestamp_millis();
-    let Ok(meta) = std::fs::metadata(abs_path) else {
-        return false;
-    };
-    if meta.is_file() {
-        let Ok(mod_sys) = meta.modified() else {
+    fn walk_bounded(p: &Path, ver_ms: i64, depth: usize, visited: &mut usize) -> bool {
+        if depth > 4 || *visited > 256 {
+            return false;
+        }
+        *visited += 1;
+        let Ok(meta) = std::fs::metadata(p) else {
             return false;
         };
-        let Ok(dur) = mod_sys.duration_since(UNIX_EPOCH) else {
-            return false;
-        };
-        let file_ms = dur.as_millis() as i64;
-        // 1-second grace margin for filesystem timestamp coarseness at the exact moment of verification
-        file_ms > ver_ms + 1_000
-    } else if meta.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(abs_path) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case("target") {
-                        continue;
+        if meta.is_file() {
+            let Ok(mod_sys) = meta.modified() else {
+                return false;
+            };
+            let Ok(dur) = mod_sys.duration_since(UNIX_EPOCH) else {
+                return false;
+            };
+            return (dur.as_millis() as i64) > ver_ms + 1_000;
+        } else if meta.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(p) {
+                for e in entries.flatten() {
+                    let cp = e.path();
+                    if let Some(name) = cp.file_name().and_then(|n| n.to_str()) {
+                        let nl = name.to_ascii_lowercase();
+                        if matches!(
+                            nl.as_str(),
+                            ".git" | "target" | "node_modules" | ".bridge" | "dist" | "build"
+                                | ".next" | "out" | "__pycache__" | ".venv" | "venv"
+                        ) {
+                            continue;
+                        }
                     }
-                }
-                if check_disk_mtime_strictly_after(&p, verified_at_rfc3339) {
-                    return true;
+                    if walk_bounded(&cp, ver_ms, depth + 1, visited) {
+                        return true;
+                    }
                 }
             }
         }
         false
-    } else {
-        false
     }
+    let Ok(ver_dt) = DateTime::parse_from_rfc3339(verified_at_rfc3339.trim()) else {
+        return false;
+    };
+    let mut visited = 0usize;
+    walk_bounded(abs_path, ver_dt.timestamp_millis(), 0, &mut visited)
 }
 
 #[derive(Debug, Clone)]
@@ -3101,13 +3109,27 @@ fn compute_wf_group_cache_key(
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    focus_task.task_id.hash(&mut h);
+    // Anchor cache key on the canonical workflow group (NOT per-step `focus_task.task_id`)
+    // so multi-step workflows compute ONE projection instead of `K` redundant rebuilds (`O(G)` vs `O(N*K)`)!
+    if let Some(anchor) = viewed_tasks.first() {
+        anchor.task_id.hash(&mut h);
+    } else {
+        focus_task.task_id.hash(&mut h);
+    }
     view_all_project_steps.hash(&mut h);
     vi.hash(&mut h);
     snap.orchestration.control.control_state.label().hash(&mut h);
     snap.orchestration.control.active_execution_op_id.hash(&mut h);
     snap.orchestration.control.active_task_id.hash(&mut h);
     snap.has_any_orchestration_busy().hash(&mut h);
+    snap.v4_delegations.len().hash(&mut h);
+    snap.v4_agent_messages.len().hash(&mut h);
+    snap.v31.checkpoints.len().hash(&mut h);
+    snap.v31.permission_requests.len().hash(&mut h);
+    snap.blocked_tool_requests.len().hash(&mut h);
+    for sl in &snap.slots {
+        sl.connection_state.as_label().hash(&mut h);
+    }
     disk_sha_completed_epoch().hash(&mut h);
     crate::runtime::streamlined_wf::git_probe_completed_epoch().hash(&mut h);
     crate::runtime::streamlined_wf::attachment_probe_completed_epoch().hash(&mut h);
@@ -6656,7 +6678,7 @@ pub fn project_mobile_sync_state(
     let tasks_dto: Vec<MobileTaskDto> = bounded_project_tasks
         .iter()
         .map(|t| {
-            let single_proj = project_shared_workflow_group(snap, &project_tasks, Some(*t), false, vi);
+            let single_proj = project_shared_workflow_group_cached(snap, &project_tasks, Some(*t), false, vi);
             let step_entry = single_proj
                 .steps
                 .iter()

@@ -202,11 +202,13 @@ impl AgentRole {
                     | AgentRole::JuniorExecutor
             ),
             // AGY workflow slots can NEVER hold ChiefSupervisor authority (DEC-023, C01-R02)
-            SlotId::Hydrogen | SlotId::Neon | SlotId::Carbon | SlotId::Flexible => {
+            SlotId::Hydrogen | SlotId::Neon | SlotId::Flexible => {
                 self != AgentRole::ChiefSupervisor
             }
-            // Agent 6 is read-only by default and does not participate in workflow execution slots.
-            SlotId::Agent6 => self.is_read_only_role() && self != AgentRole::ChiefSupervisor,
+            // V4.0 R04: Both Helium (`Agent6`) and Carbon are strictly read-only for product source.
+            SlotId::Agent6 | SlotId::Carbon => {
+                self.is_read_only_role() && self != AgentRole::ChiefSupervisor
+            }
             // V3.1 Orchestrators hold scoped recovery/verification roles only (never ChiefSupervisor).
             SlotId::NeonOrchestrator | SlotId::CarbonOrchestrator => {
                 self != AgentRole::ChiefSupervisor
@@ -240,8 +242,7 @@ impl AgentRole {
                 AgentRole::IndependentReviewer,
                 AgentRole::Tester,
                 AgentRole::Debugger,
-                AgentRole::SeniorExecutor,
-                AgentRole::JuniorExecutor,
+                AgentRole::Researcher,
             ],
             SlotId::Flexible => &[
                 AgentRole::ManualChat,
@@ -711,6 +712,9 @@ pub enum ApprovalActor {
     ProductAuthorityUi,
     ProductAuthorityChatTrusted,
     CodexBoundedMediation,
+    /// Host-verified Sol delegation broker (V4.0 §4.2) — persisted in `granted_by` column,
+    /// NEVER inferred from caller-supplied `decision_note` text!
+    SolDelegatedPolicy,
     AiModelProseUnverified,
 }
 
@@ -720,16 +724,17 @@ impl ApprovalActor {
             ApprovalActor::ProductAuthorityUi => "product_authority_ui",
             ApprovalActor::ProductAuthorityChatTrusted => "product_authority_chat",
             ApprovalActor::CodexBoundedMediation => "codex_mediation",
+            ApprovalActor::SolDelegatedPolicy => "sol_delegated_policy",
             ApprovalActor::AiModelProseUnverified => "ai_prose_unverified",
         }
     }
 
-    #[allow(dead_code)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "product_authority_ui" => ApprovalActor::ProductAuthorityUi,
             "product_authority_chat" => ApprovalActor::ProductAuthorityChatTrusted,
             "codex_mediation" => ApprovalActor::CodexBoundedMediation,
+            "sol_delegated_policy" => ApprovalActor::SolDelegatedPolicy,
             _ => ApprovalActor::AiModelProseUnverified,
         }
     }
@@ -739,6 +744,10 @@ impl ApprovalActor {
             self,
             ApprovalActor::ProductAuthorityUi | ApprovalActor::ProductAuthorityChatTrusted
         )
+    }
+
+    pub fn is_sol_delegated(self) -> bool {
+        self == ApprovalActor::SolDelegatedPolicy
     }
 }
 
@@ -1241,15 +1250,9 @@ impl GovernanceEngine {
             }
         }
 
-        // 1. Role vs Slot invariant check (AGY slots can never assume ChiefSupervisor)
-        let agent6_scoped_write_exception = req.acting_slot == SlotId::Agent6
-            && req.assigned_role == AgentRole::JuniorExecutor
-            && matches!(
-                req.action,
-                GovernanceAction::WriteWorkspaceSource { .. }
-                    | GovernanceAction::ScopedCrossWorkspaceWrite { .. }
-            );
-        if !req.assigned_role.is_allowed_for_slot(req.acting_slot) && !agent6_scoped_write_exception {
+        // 1. Role vs Slot invariant check (AGY slots can never assume ChiefSupervisor;
+        //    V4.0 R04: Helium (`SlotId::Agent6`) & Carbon (`SlotId::Carbon`) cannot write product source).
+        if !req.assigned_role.is_allowed_for_slot(req.acting_slot) {
             return PermissionEvaluation {
                 outcome: PermissionOutcome::Denied,
                 required_authority: AuthorityTier::Da4Prohibited,
@@ -1475,8 +1478,8 @@ impl GovernanceEngine {
                         true,
                     )
                     .or_else(|| {
-                        // V4.0: allow Sol-delegated technical scope expansion when explicitly tagged
-                        // `[V4_DELEGATED_SOL]` by the host permission broker (never AI prose!).
+                        // V4.0 §4.2: allow host-verified `ApprovalActor::SolDelegatedPolicy` ONLY
+                        // (structured `granted_by` column, NEVER spoofable `decision_note` text!).
                         self.find_matching_approval(
                             &scoped_req,
                             "modify_task_target_scope",
@@ -1485,10 +1488,8 @@ impl GovernanceEngine {
                             false,
                         )
                         .filter(|a| {
-                            !req.assigned_role.is_read_only_role()
-                                && ApprovalActor::from_str(&a.granted_by)
-                                    == ApprovalActor::CodexBoundedMediation
-                                && a.decision_note.contains("[V4_DELEGATED_SOL]")
+                            ApprovalActor::from_str(&a.granted_by).is_sol_delegated()
+                                && !a.task_id.trim().is_empty()
                         })
                     })
                 {
@@ -2351,7 +2352,10 @@ impl GovernanceEngine {
         let require_user_only = require_product_authority
             || is_verified_code
             || codex_exception
-            || req.acting_slot == SlotId::Agent6;
+            || matches!(
+                req.acting_slot,
+                SlotId::Agent6 | SlotId::Carbon | SlotId::CarbonOrchestrator
+            );
         if let Some(ap) =
             self.find_matching_approval(req, action_kind, norm_ws, target_paths, require_user_only)
         {
@@ -2721,6 +2725,32 @@ impl GovernanceEngine {
             ));
         }
 
+        // `SolDelegatedPolicy` is ONLY valid for host-brokered technical scope expansion or
+        // in-workspace write grants tied to an active task delegation (`task_id` non-empty).
+        if actor == ApprovalActor::SolDelegatedPolicy
+            && matches!(
+                new_status,
+                ApprovalStatus::Approved | ApprovalStatus::ConditionallyApproved
+            )
+            && (rec.task_id.trim().is_empty()
+                || !matches!(
+                    rec.action_kind.as_str(),
+                    "modify_task_target_scope" | "write_workspace_source" | "read_workspace"
+                )
+                || (matches!(
+                    rec.target_slot_id.as_str(),
+                    "agent6" | "carbon" | "carbon_orchestrator"
+                ) && matches!(
+                    rec.action_kind.as_str(),
+                    "modify_task_target_scope" | "write_workspace_source"
+                )))
+        {
+            return Err(format!(
+                "SolDelegatedPolicy cannot approve action '{}' for slot '{}' without an executor task scope.",
+                rec.action_kind, rec.target_slot_id
+            ));
+        }
+
         let now = Utc::now().to_rfc3339();
         match new_status {
             ApprovalStatus::Approved | ApprovalStatus::ConditionallyApproved => {
@@ -2831,6 +2861,273 @@ impl GovernanceEngine {
                 ap.revoked_at = now.clone();
                 changed.push(ap.clone());
             }
+        }
+        changed
+    }
+
+    /// Atomically synchronizes Sol's delegated technical scope grant into `governance_approvals`
+    /// using the structured `ApprovalActor::SolDelegatedPolicy` actor (never spoofable `decision_note`):
+    /// 1) Auto-approves matching pending `modify_task_target_scope` records for `task_id`
+    /// 2) Widens (or creates) an active `write_workspace_source` conditional grant for `executor_slot`
+    ///    so `HG-07` immediately honors newly delegated workspace-relative paths.
+    pub fn sync_sol_delegated_scope_and_write_grant(
+        &mut self,
+        project_id: &str,
+        workspace_path: &str,
+        task_id: &str,
+        executor_slot: SlotId,
+        session_generation: i64,
+        all_task_paths: &[String],
+        newly_granted_paths: &[String],
+        delegation_id: &str,
+        delegation_rev: u64,
+    ) -> Vec<ApprovalRecord> {
+        let now = Utc::now().to_rfc3339();
+        let mut changed = Vec::new();
+        let exec_str = executor_slot.id_str();
+        let is_write_executor = !matches!(
+            executor_slot,
+            SlotId::Agent6 | SlotId::Carbon | SlotId::CarbonOrchestrator
+        );
+
+        // 1. Resolve matching pending `modify_task_target_scope` records for this task.
+        if is_write_executor && !newly_granted_paths.is_empty() {
+            for ap in &mut self.approvals {
+                if ap.task_id == task_id
+                    && ap.action_kind == "modify_task_target_scope"
+                    && ap.status == ApprovalStatus::Pending
+                {
+                    let all_covered = ap.conditions.iter().all(|c| {
+                        c.allowed_path_prefixes.iter().all(|p| {
+                            newly_granted_paths
+                                .iter()
+                                .any(|g| normalize_workspace_path(g) == normalize_workspace_path(p))
+                        })
+                    });
+                    if all_covered {
+                        ap.status = ApprovalStatus::Approved;
+                        ap.granted_by = ApprovalActor::SolDelegatedPolicy.as_str().to_string();
+                        ap.decision_note = format!(
+                            "Sol tự cấp theo ủy quyền {} (rev {})",
+                            delegation_id, delegation_rev
+                        );
+                        ap.decided_at = now.clone();
+                        changed.push(ap.clone());
+                    }
+                }
+            }
+        }
+
+        // 2. Widen existing active `write_workspace_source` conditional grant OR create one.
+        if is_write_executor && !all_task_paths.is_empty() {
+            let mut found_existing = false;
+            for ap in &mut self.approvals {
+                if ap.task_id == task_id
+                    && ap.action_kind == "write_workspace_source"
+                    && ap.target_slot_id == exec_str
+                    && ap.is_active_grant()
+                {
+                    found_existing = true;
+                    if ap.status == ApprovalStatus::ConditionallyApproved {
+                        let mut widened = false;
+                        for c in &mut ap.conditions {
+                            for p in all_task_paths {
+                                if !c.allowed_path_prefixes.iter().any(|existing| {
+                                    normalize_workspace_path(existing) == normalize_workspace_path(p)
+                                }) {
+                                    c.allowed_path_prefixes.push(p.clone());
+                                    widened = true;
+                                }
+                            }
+                        }
+                        if widened {
+                            ap.decision_note = format!(
+                                "Sol mở rộng phạm vi theo ủy quyền {} (rev {})",
+                                delegation_id, delegation_rev
+                            );
+                            ap.decided_at = now.clone();
+                            changed.push(ap.clone());
+                        }
+                    }
+                }
+            }
+            if !found_existing {
+                let cond = ApprovalCondition {
+                    condition_id: format!("sol-dlg-{}-r{}", delegation_id, delegation_rev),
+                    description: format!(
+                        "Sol delegated write grant ({}, rev {})",
+                        delegation_id, delegation_rev
+                    ),
+                    allowed_path_prefixes: all_task_paths.to_vec(),
+                    requires_independent_verification: true,
+                    satisfied: true,
+                };
+                let rec = self.create_approval_request(
+                    "write_workspace_source",
+                    executor_slot,
+                    project_id,
+                    workspace_path,
+                    task_id,
+                    session_generation,
+                    ApprovalScope::Task,
+                    &format!(
+                        "Ủy quyền mục tiêu {} (rev {}) cho {}",
+                        delegation_id,
+                        delegation_rev,
+                        executor_slot.display_name()
+                    ),
+                    vec![cond.clone()],
+                );
+                if let Ok(approved) = self.decide_approval(
+                    &rec.approval_id,
+                    ApprovalActor::SolDelegatedPolicy,
+                    ApprovalStatus::ConditionallyApproved,
+                    Some(vec![cond]),
+                    &format!(
+                        "Sol tự cấp quyền ghi trong workspace theo ủy quyền {} (rev {})",
+                        delegation_id, delegation_rev
+                    ),
+                ) {
+                    changed.push(approved);
+                }
+            }
+        }
+
+        // 3. Always append an audit record for newly granted scope paths if no pending record matched.
+        if is_write_executor && !newly_granted_paths.is_empty() && !changed.iter().any(|a| a.action_kind == "modify_task_target_scope") {
+            let cond = ApprovalCondition {
+                condition_id: format!("sol-scope-{}-r{}", delegation_id, delegation_rev),
+                description: format!(
+                    "Sol delegated scope expansion ({}, rev {}): {}",
+                    delegation_id,
+                    delegation_rev,
+                    newly_granted_paths.join(", ")
+                ),
+                allowed_path_prefixes: newly_granted_paths.to_vec(),
+                requires_independent_verification: true,
+                satisfied: true,
+            };
+            let rec = self.create_approval_request(
+                "modify_task_target_scope",
+                SlotId::Codex,
+                project_id,
+                workspace_path,
+                task_id,
+                session_generation,
+                ApprovalScope::Task,
+                &format!(
+                    "Mở rộng phạm vi kỹ thuật (+{} tệp) theo ủy quyền {}",
+                    newly_granted_paths.len(),
+                    delegation_id
+                ),
+                vec![cond.clone()],
+            );
+            if let Ok(approved) = self.decide_approval(
+                &rec.approval_id,
+                ApprovalActor::SolDelegatedPolicy,
+                ApprovalStatus::Approved,
+                Some(vec![cond]),
+                &format!(
+                    "Sol tự cấp mở rộng phạm vi (+{} tệp) theo ủy quyền {} (rev {})",
+                    newly_granted_paths.len(),
+                    delegation_id,
+                    delegation_rev
+                ),
+            ) {
+                changed.push(approved);
+            }
+        }
+        changed
+    }
+
+    /// Revokes all active `SolDelegatedPolicy` approvals tied to `task_id` immediately on delegation revoke.
+    pub fn revoke_sol_delegated_approvals_for_task(
+        &mut self,
+        task_id: &str,
+        reason: &str,
+    ) -> Vec<ApprovalRecord> {
+        let now = Utc::now().to_rfc3339();
+        let mut changed = Vec::new();
+        for ap in &mut self.approvals {
+            if ap.task_id == task_id
+                && ApprovalActor::from_str(&ap.granted_by).is_sol_delegated()
+                && ap.is_active_grant()
+            {
+                ap.status = ApprovalStatus::Revoked;
+                ap.decision_note = reason.to_string();
+                ap.revoked_at = now.clone();
+                changed.push(ap.clone());
+            }
+        }
+        changed
+    }
+
+    /// Transfers active `write_workspace_source` grant for `task_id` to a new executor slot on handoff (`Neon <-> Hydragon`).
+    pub fn transfer_task_write_grant_slot(
+        &mut self,
+        project_id: &str,
+        workspace_path: &str,
+        task_id: &str,
+        from_slot: SlotId,
+        to_slot: SlotId,
+        to_session_gen: i64,
+        target_paths: &[String],
+        delegation_id: &str,
+    ) -> Vec<ApprovalRecord> {
+        let now = Utc::now().to_rfc3339();
+        let mut changed = Vec::new();
+        let from_str = from_slot.id_str();
+        for ap in &mut self.approvals {
+            if ap.task_id == task_id
+                && ap.action_kind == "write_workspace_source"
+                && ap.target_slot_id == from_str
+                && ap.is_active_grant()
+            {
+                ap.status = ApprovalStatus::Revoked;
+                ap.decision_note = format!("Bàn giao nhiệm vụ sang {}", to_slot.display_name());
+                ap.revoked_at = now.clone();
+                changed.push(ap.clone());
+            }
+        }
+        let cond = ApprovalCondition {
+            condition_id: format!("handoff-{}-{}", task_id, to_slot.id_str()),
+            description: format!("Handoff write scope to {}", to_slot.display_name()),
+            allowed_path_prefixes: target_paths.to_vec(),
+            requires_independent_verification: true,
+            satisfied: true,
+        };
+        let rec = self.create_approval_request(
+            "write_workspace_source",
+            to_slot,
+            project_id,
+            workspace_path,
+            task_id,
+            to_session_gen,
+            ApprovalScope::Task,
+            &format!(
+                "Bàn giao quyền ghi từ {} sang {}",
+                from_slot.display_name(),
+                to_slot.display_name()
+            ),
+            vec![cond.clone()],
+        );
+        let actor = if !delegation_id.is_empty() {
+            ApprovalActor::SolDelegatedPolicy
+        } else {
+            ApprovalActor::ProductAuthorityUi
+        };
+        if let Ok(ap) = self.decide_approval(
+            &rec.approval_id,
+            actor,
+            ApprovalStatus::ConditionallyApproved,
+            Some(vec![cond]),
+            &format!(
+                "Chuyển quyền ghi hợp lệ sang {} ({})",
+                to_slot.display_name(),
+                delegation_id
+            ),
+        ) {
+            changed.push(ap);
         }
         changed
     }
@@ -3333,6 +3630,19 @@ fn normalize_scope_list(scope: &[String]) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// Strips Windows verbatim prefixes (`\\?\UNC\server\share` -> `\\server\share`, `\\?\C:\...` -> `C:\...`)
+/// while preserving original casing for human display and CLI tool invocations.
+pub fn normalize_workspace_path_display(p: &str) -> String {
+    let trimmed = p.trim();
+    if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Normalizes a workspace path using OS `std::fs::canonicalize` when the path exists on disk

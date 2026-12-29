@@ -568,6 +568,7 @@ fn refresh_cached_workspace_fs_shared(inner: &Arc<TrackedRuntimeMutex>) {
 #[derive(Debug, Clone)]
 pub struct RuntimeSnapshot {
     pub snapshot_rev: u64,
+    pub non_chat_revision: u64,
     pub codex_env: ProviderEnvironmentView,
     pub agy_env: ProviderEnvironmentView,
     pub slots: [AgentSlotRuntimeView; 8],
@@ -791,7 +792,7 @@ impl SlotHandle {
     }
 }
 
-struct TrackedRuntimeMutex(Mutex<RuntimeInner>);
+pub(crate) struct TrackedRuntimeMutex(Mutex<RuntimeInner>);
 
 struct TrackedRuntimeGuard<'a> {
     guard: std::sync::MutexGuard<'a, RuntimeInner>,
@@ -847,7 +848,7 @@ impl TrackedRuntimeMutex {
     }
 }
 
-struct RuntimeInner {
+pub(crate) struct RuntimeInner {
     snapshot: RuntimeSnapshot,
     cached_snapshot_arc: Option<Arc<RuntimeSnapshot>>,
     governance: GovernanceEngine,
@@ -1016,6 +1017,7 @@ impl RuntimeInner {
         Self {
             snapshot: RuntimeSnapshot {
                 snapshot_rev: 1,
+                non_chat_revision: 1,
                 codex_env: ProviderEnvironmentView::default(),
                 agy_env: ProviderEnvironmentView::default(),
                 slots,
@@ -1117,15 +1119,18 @@ impl RuntimeInner {
         self.snapshot.v4_agent_messages = self.v4.agent_messages.iter().take(120).cloned().collect();
         self.snapshot.v4_delegations = self.v4.delegations.iter().take(60).cloned().collect();
         self.snapshot.v4_context_packages = self.v4.context_packages.iter().take(60).cloned().collect();
+        self.snapshot.non_chat_revision = self.snapshot.non_chat_revision.wrapping_add(1).max(1);
     }
 
     fn sync_governance_snapshot(&mut self) {
         self.snapshot.governance = self.governance.snapshot();
+        self.snapshot.non_chat_revision = self.snapshot.non_chat_revision.wrapping_add(1).max(1);
     }
 
     fn sync_orchestration_snapshot(&mut self) {
         self.snapshot.orchestration = self.orchestration.snapshot();
         self.sync_v4_snapshot();
+        self.snapshot.non_chat_revision = self.snapshot.non_chat_revision.wrapping_add(1).max(1);
     }
 
     fn upsert_artifact_in_memory(&mut self, rec: ArtifactRegistryRecord) {
@@ -3528,6 +3533,7 @@ impl RuntimeManager {
 
     /// Ensures a slot is connected (resuming its bound session if valid, or creating a fresh one once
     /// if unbound or stale/unavailable). Safely no-ops if already Connected/Connecting/Reconnecting or busy.
+    #[allow(dead_code)]
     pub fn ensure_slot_connected_or_created(&self, slot_id: SlotId, workspace: String) {
         self.ensure_slot_connected_or_created_with_delay(slot_id, workspace, 0);
     }
@@ -4654,7 +4660,7 @@ impl RuntimeManager {
             g.orchestration.control.last_feedback =
                 "Reconciled interrupted operation — control returned to Idle (no auto-replay)."
                     .into();
-            g.orchestration.control.updated_at = now;
+            g.orchestration.control.updated_at = now.clone();
             updated_ctrl = Some(g.orchestration.control.clone());
         } else if !rec_ops.is_empty() {
             g.orchestration.control.last_feedback = format!(
@@ -4662,7 +4668,7 @@ impl RuntimeManager {
                 rec_ops.len(),
                 slot_id.display_name()
             );
-            g.orchestration.control.updated_at = now;
+            g.orchestration.control.updated_at = now.clone();
             updated_ctrl = Some(g.orchestration.control.clone());
         }
 
@@ -4951,7 +4957,7 @@ impl RuntimeManager {
                 op_rec.operation_id,
                 op_rec.kind.short_label()
             );
-            g.orchestration.control.updated_at = now;
+            g.orchestration.control.updated_at = now.clone();
             let ctrl_rec = g.orchestration.control.clone();
             g.sync_orchestration_snapshot();
             (target_tid, target_op_id, prev_op, prev_task, prev_ctrl, op_rec, task_rec, ctrl_rec)
@@ -8054,12 +8060,31 @@ fn dispatch_direct_turn_with_handles(
                 let mut guard = handle_slot.lock().await;
                 match guard.as_mut() {
                     Some(SlotHandle::Codex(conn)) => {
-                        // AAH-R10: Never auto-switch or override Codex's native thread model/effort!
+                        // V4.0 §3: Use configured/verified `gpt-6.2-sol` (default `low`) without silent fallback!
+                        let (codex_req_model, codex_req_effort) = {
+                            let g = inner.lock().unwrap();
+                            let s = g.snapshot.slot(SlotId::Codex);
+                            let rm = if !s.requested_model.trim().is_empty() {
+                                Some(s.requested_model.trim().to_string())
+                            } else if g.v4.capabilities.codex_sol_available {
+                                Some(crate::orchestration::v4_department::SOL_MODEL_ID.to_string())
+                            } else {
+                                None
+                            };
+                            let re = if !s.requested_effort.trim().is_empty() {
+                                Some(s.requested_effort.trim().to_string())
+                            } else if rm.as_deref() == Some(crate::orchestration::v4_department::SOL_MODEL_ID) {
+                                Some(crate::orchestration::v4_department::SOL_DEFAULT_EFFORT.to_string())
+                            } else {
+                                None
+                            };
+                            (rm, re)
+                        };
                         conn.send_message_with_images(
                             &effective_wire_prompt,
                             &codex_image_paths,
-                            None,
-                            None,
+                            codex_req_model.as_deref(),
+                            codex_req_effort.as_deref(),
                             cached_quota.as_ref(),
                             ev_tx,
                             cancel_rx,
@@ -9197,8 +9222,53 @@ impl RuntimeManager {
                 .insert(head_task_id.clone(), acc_state);
 
             let now_art = Utc::now().to_rfc3339();
+            // Gather recent chat images from the coordinator channel to forward into the created workflow (§15.1).
+            let recent_chat_imgs: Vec<crate::runtime::chat_images::ChatImageAttachment> = {
+                let mut found = Vec::new();
+                for msg in g.snapshot.slot(SlotId::Codex).messages.iter().rev().take(6) {
+                    if msg.sender_kind == "you" {
+                        let ids = crate::runtime::chat_images::parse_chat_image_ids_from_meta(&msg.meta);
+                        for id in ids {
+                            if let Ok(att) = crate::runtime::chat_images::resolve_chat_image_in_workspace(workspace_path, &id) {
+                                if !found.iter().any(|x: &crate::runtime::chat_images::ChatImageAttachment| x.image_id == att.image_id) {
+                                    found.push(att);
+                                }
+                            }
+                        }
+                        if !found.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                found
+            };
             let mut plan_arts = Vec::with_capacity(chain.len());
             for (t, t_ops) in &chain {
+                if !recent_chat_imgs.is_empty() {
+                    v4_router::bind_task_attachments_locked(&mut g, &self.store, &t.task_id, &recent_chat_imgs);
+                }
+                // V4.0 §4.1: Every user-approved plan creates an authoritative goal-based delegation + Req v1 + ContextPackage!
+                if approve_and_start {
+                    let criteria = if !adapted_proposal.acceptance_scenario_vi.trim().is_empty() {
+                        vec![adapted_proposal.acceptance_scenario_vi.trim().to_string()]
+                    } else if !proposal.steps_summary.is_empty() {
+                        proposal.steps_summary.clone()
+                    } else {
+                        vec![t.objective.clone()]
+                    };
+                    let _ = v4_router::create_delegation_and_initial_context_locked(
+                        &mut g,
+                        &self.store,
+                        &t.project_id,
+                        &t.workspace_path,
+                        &t.task_id,
+                        &t.objective,
+                        &t.title,
+                        criteria,
+                        true,
+                        vec![],
+                    );
+                }
                 let summary_md = format!(
                     "Plan UID: {}\nTask: {} — {}\nProject: {}\nWorkspace: {}\nTarget Scope: {}\nDependencies: {}\nSteps ({}):\n{}",
                     proposal.plan_uid,
@@ -9777,7 +9847,7 @@ impl RuntimeManager {
                 "Resumed explicitly by Product Authority ({} waiting-quota op(s) re-queued; budgets preserved).",
                 rops.len()
             );
-            g.orchestration.control.updated_at = now;
+            g.orchestration.control.updated_at = now.clone();
             let ctrl = g.orchestration.control.clone();
             g.sync_orchestration_snapshot();
             (prev_ctrl, prev_ops, prev_tasks, ctrl, rops, rtasks)
@@ -9983,7 +10053,7 @@ impl RuntimeManager {
                 "Cancelled safely (no active writer; existing workspace files preserved without rollback)."
                     .into()
             };
-            g.orchestration.control.updated_at = now;
+            g.orchestration.control.updated_at = now.clone();
             let ctrl = g.orchestration.control.clone();
             g.sync_orchestration_snapshot();
             g.push_event(
@@ -10364,6 +10434,35 @@ impl OrchestrationRuntimeCtx {
                         task_snapshot.objective.clone(),
                     )
                 });
+            // V4.0 §7.2–§7.3: Prepend validated 7-layer ContextPackage / compact ContextDelta
+            // + concise inter-agent directive protocol strictly scoped to (project_id, task_id)!
+            let is_new_or_first_turn = attempt_index <= 1 || assembly_mode == crate::orchestration::PromptAssemblyMode::Full;
+            let dispatch_role = v4_router::slot_to_department_role(slot_id);
+            let (_ctx_rev, v4_ctx_block) = v4_router::build_and_deliver_context_block_locked(
+                &mut g,
+                &self.store,
+                &task_snapshot.task_id,
+                op_id,
+                &attempt_id,
+                dispatch_role,
+                &slot_session_id,
+                is_new_or_first_turn,
+                "",
+                &task_snapshot.target_paths,
+            );
+            if !v4_ctx_block.trim().is_empty() {
+                let mut combined = String::with_capacity(v4_ctx_block.len() + prompt_text.len() + 4);
+                combined.push_str(&v4_ctx_block);
+                combined.push('\n');
+                combined.push_str(&prompt_text);
+                prompt_text = combined;
+            }
+            // V4.0 §15.1: Attach verified task image references into wire prefix so every role knows exact host paths!
+            let task_images = v4_router::resolve_task_image_attachments_locked(&g, &task_snapshot.task_id);
+            if !task_images.is_empty() {
+                let img_prefix = crate::runtime::chat_images::build_chat_image_wire_prefix(&task_images);
+                prompt_text = format!("{}{}", img_prefix, prompt_text);
+            }
             if op_snapshot.kind.is_write_capable() {
                 if let Err(scope_err) =
                     OrchestrationEngine::verify_dispatch_packet_matches_target_scope(
@@ -10769,15 +10868,24 @@ impl OrchestrationRuntimeCtx {
         enforce_zero_change_implement_gate: bool,
     ) -> Result<OperationState, String> {
         // V4.0 §8.2: Route authenticated inter-agent directives (`[RESEARCH_REQUEST]`, `[PERMISSION_REQUEST]`, etc.)
+        let mut emitted_research_req: Option<crate::orchestration::v4_department::AgentMessageEnvelope> = None;
+        let mut finalized_slot_session_id = String::new();
         if confirmed_stop && end_kind == TurnEndKind::Completed && !evidence_summary.trim().is_empty() {
             let dir_meta = {
                 let g = self.inner.lock().unwrap();
-                g.orchestration
-                    .operation(op_id)
-                    .map(|o| (o.slot_id, o.task_id.clone(), o.operation_id.clone()))
+                g.orchestration.operation(op_id).map(|o| {
+                    let sv = g.snapshot.slot(o.slot_id);
+                    let sid = if !sv.active_session_id.trim().is_empty() {
+                        sv.active_session_id.clone()
+                    } else {
+                        sv.selected_session_id.clone()
+                    };
+                    (o.slot_id, o.task_id.clone(), o.operation_id.clone(), sid)
+                })
             };
-            if let Some((slot_id, tid, step_ref)) = dir_meta {
-                let _ = v4_router::process_agent_turn_directives_shared(
+            if let Some((slot_id, tid, step_ref, sess_id)) = dir_meta {
+                finalized_slot_session_id = sess_id.clone();
+                let emitted_dirs = v4_router::process_agent_turn_directives_shared(
                     &self.inner,
                     &self.store,
                     &self.on_update,
@@ -10785,9 +10893,12 @@ impl OrchestrationRuntimeCtx {
                     &tid,
                     &step_ref,
                     attempt_id,
-                    "",
+                    &sess_id,
                     &evidence_summary,
                 );
+                emitted_research_req = emitted_dirs.into_iter().find(|m| {
+                    m.kind == crate::orchestration::v4_department::AgentMessageKind::ResearchRequest
+                });
             }
         }
         // Capture read-only machine-observed post-operation workspace snapshot + candidate SHA-256 digests outside mutex (`KL-P4-06`)
@@ -10912,9 +11023,25 @@ impl OrchestrationRuntimeCtx {
                     && ev_trimmed_for_gate.contains(" ended with "));
             let is_package_step = op_before.has_step_mode("package");
             let is_diagnostic_step = op_before.has_step_mode("diagnostic");
+            let dynamic_helium_id = format!("{}-HELIUM-01", op_id);
+            let can_spawn_dynamic_helium = confirmed_stop
+                && parked_user_escalation_reason.is_none()
+                && end_kind == TurnEndKind::Completed
+                && matches!(
+                    op_before.kind,
+                    OperationKind::ImplementChange | OperationKind::ReviseImplementation
+                )
+                && changed_target_files.is_empty()
+                && emitted_research_req.is_some()
+                && !g
+                    .orchestration
+                    .operations
+                    .iter()
+                    .any(|o| o.operation_id == dynamic_helium_id);
             let zero_change_implement_blocked = enforce_zero_change_implement_gate
                 && confirmed_stop
                 && parked_user_escalation_reason.is_none()
+                && !can_spawn_dynamic_helium
                 && end_kind == TurnEndKind::Completed
                 && matches!(
                     op_before.kind,
@@ -11025,6 +11152,9 @@ impl OrchestrationRuntimeCtx {
             let (new_op_state, new_waiting_reason, release_owners) = if !confirmed_stop {
                 // KL-P4-06: Unconfirmed stop / disconnect -> Unknown + retain ExclusiveWriter as Uncertain!
                 (OperationState::Unknown, None, false)
+            } else if can_spawn_dynamic_helium {
+                // V4.0 §8.4: Spawn dynamic Helium sub-survey (`<= 1` per op) and re-queue executor behind it.
+                (OperationState::Queued, None, true)
             } else if parked_user_escalation_reason.is_some()
                 || zero_change_implement_blocked
                 || explicit_blocker_msg.is_some()
@@ -11058,7 +11188,7 @@ impl OrchestrationRuntimeCtx {
             // - Unknown retains reservation (never blindly releases)!
             if let Some(bres_id) = budget_reservation_id {
                 if confirmed_stop {
-                    if parked_user_escalation_reason.is_some() {
+                    if parked_user_escalation_reason.is_some() || can_spawn_dynamic_helium {
                         // Stage 3.6 §2.2.3: Permission escalation / WAITING_PERMISSION park NEVER burns Implementation Revision budget!
                         if let Ok(rel) = g.orchestration.release_budget_reservation(bres_id) {
                             updated_bres = Some(rel);
@@ -11268,10 +11398,28 @@ impl OrchestrationRuntimeCtx {
             };
 
             // Ownership & ActiveExecutionOwner release vs uncertain hold retention (`KL-P4-06`)
+            // V4.0 §4.3: Recompute active execution owner from any remaining in-flight parallel op
+            // (preferring write-capable ops) instead of clearing blindly!
+            let recompute_owner = |orch: &OrchestrationEngine, finished_op_id: &str| -> (Option<SlotId>, Option<String>) {
+                if let Some(wr) = orch.operations.iter().find(|o| {
+                    o.operation_id != finished_op_id
+                        && o.state.is_in_flight()
+                        && o.kind.is_write_capable()
+                }) {
+                    return (Some(wr.slot_id), Some(wr.operation_id.clone()));
+                }
+                if let Some(ro) = orch.operations.iter().find(|o| {
+                    o.operation_id != finished_op_id && o.state.is_in_flight()
+                }) {
+                    return (Some(ro.slot_id), Some(ro.operation_id.clone()));
+                }
+                (None, None)
+            };
             if release_owners {
                 if g.orchestration.control.active_execution_op_id.as_deref() == Some(op_id) {
-                    g.orchestration.control.active_execution_owner_slot = None;
-                    g.orchestration.control.active_execution_op_id = None;
+                    let (next_owner, next_op) = recompute_owner(&g.orchestration, op_id);
+                    g.orchestration.control.active_execution_owner_slot = next_owner;
+                    g.orchestration.control.active_execution_op_id = next_op;
                 }
                 let rel = g.governance.release_slot_ownerships(slot_id);
                 updated_ownerships.extend(rel);
@@ -11279,12 +11427,10 @@ impl OrchestrationRuntimeCtx {
                 // Unconfirmed stop -> suspend/mark Uncertain on active ownership so HG-02 blocks all writes!
                 let sus = g.governance.suspend_workspace_ownerships(&ws_path);
                 updated_ownerships.extend(sus);
-                // Keep active_execution_owner cleared only if slot is Unknown? No — keep ownership held
-                // in governance (Suspended) and clear active_execution_op_id so operator can reconcile,
-                // while HG-02 deterministically blocks every new handover!
                 if g.orchestration.control.active_execution_op_id.as_deref() == Some(op_id) {
-                    g.orchestration.control.active_execution_owner_slot = None;
-                    g.orchestration.control.active_execution_op_id = None;
+                    let (next_owner, next_op) = recompute_owner(&g.orchestration, op_id);
+                    g.orchestration.control.active_execution_owner_slot = next_owner;
+                    g.orchestration.control.active_execution_op_id = next_op;
                 }
                 g.snapshot.slot_mut(slot_id).operation_state = SlotOperationState::Unknown;
                 g.snapshot.slot_mut(slot_id).connection_state =
@@ -11466,6 +11612,58 @@ impl OrchestrationRuntimeCtx {
 
                     if let Some(spec) = pending_spec {
                         let new_only = spec.paths;
+                        // V4.0 §4.2: Under active goal delegation, Sol auto-grants non-sensitive
+                        // in-workspace scope expansions directly via authoritative governance state
+                        // instead of blocking the user for a routine DA2/DA3 click.
+                        let now_ms_scope = Utc::now().timestamp_millis();
+                        let touches_sensitive = new_only.iter().any(|p| {
+                            let low = p.to_ascii_lowercase();
+                            crate::orchestration::v4_department::is_sensitive_path(p)
+                                || low.contains("secret")
+                                || low.ends_with(".sqlite")
+                                || low.ends_with(".sqlite3")
+                        });
+                        let active_del_opt = if !touches_sensitive
+                            && crate::governance::paths_within_workspace(
+                                &task_snap.workspace_path,
+                                &new_only,
+                            )
+                        {
+                            g.v4.active_delegation_for_task(&task_snap.task_id, now_ms_scope)
+                                .filter(|d| {
+                                    d.permits(
+                                        crate::orchestration::v4_department::DelegatedActionClass::ExpandTechnicalScope,
+                                        now_ms_scope,
+                                    )
+                                })
+                                .map(|d| (d.delegation_id.clone(), d.revision))
+                        } else {
+                            None
+                        };
+                        if let Some((del_id, del_rev)) = active_del_opt {
+                            v4_router::apply_sol_delegated_grant_locked(
+                                &mut g,
+                                &self.store,
+                                &task_snap.task_id,
+                                task_snap.executor_slot,
+                                &new_only,
+                                &del_id,
+                                del_rev,
+                                &now,
+                            );
+                            g.push_event(
+                                "V4-SOL-SCOPE",
+                                "Delegation",
+                                format!(
+                                    "Sol tự mở rộng phạm vi {} (+{} tệp) theo ủy quyền {}",
+                                    task_snap.task_id,
+                                    new_only.len(),
+                                    del_id
+                                ),
+                                "Granted",
+                            );
+                            None
+                        } else {
                         let mut sorted_new = new_only.clone();
                         sorted_new.sort();
                         let already_pending = g.governance.snapshot().approvals.iter().any(|a| {
@@ -11554,6 +11752,7 @@ impl OrchestrationRuntimeCtx {
                             Some(task.clone())
                         } else {
                             None
+                        }
                         }
                     } else {
                         None
@@ -12011,7 +12210,7 @@ impl OrchestrationRuntimeCtx {
                 g.orchestration.control.control_state = OrchestrationControlState::Idle;
                 g.orchestration.control.last_feedback = op_rec.blocker_reason.clone();
             }
-            g.orchestration.control.updated_at = now;
+            g.orchestration.control.updated_at = now.clone();
 
             if confirmed_stop && g.snapshot.slot(slot_id).operation_state != SlotOperationState::Unknown {
                 let s = g.snapshot.slot_mut(slot_id);
@@ -12020,6 +12219,219 @@ impl OrchestrationRuntimeCtx {
                     s.current_assignment = "Clear Required Before New Task".into();
                 } else {
                     s.current_assignment = format!("Idle (Last: {})", op_rec.kind.short_label());
+                }
+            }
+
+            // V4.0 §8.4: Dynamic Helium sub-survey creation & ResearchResult delivery into executor context.
+            if can_spawn_dynamic_helium {
+                if let Some(ref req_msg) = emitted_research_req {
+                    let helium_op = RuntimeOperation {
+                        operation_id: dynamic_helium_id.clone(),
+                        task_id: task_id.clone(),
+                        assignment_id: String::new(),
+                        kind: OperationKind::SurveyOrResearch,
+                        slot_id: SlotId::Agent6,
+                        role: AgentRole::Researcher,
+                        state: OperationState::Queued,
+                        waiting_reason: None,
+                        depends_on_ops: op_before.depends_on_ops.clone(),
+                        sequence_order: op_before.sequence_order,
+                        transport_retries_used: 0,
+                        transport_retry_limit: 3,
+                        quota_reset_at: String::new(),
+                        blocker_reason: String::new(),
+                        evidence_summary: String::new(),
+                        pre_snapshot_json: String::new(),
+                        post_snapshot_json: String::new(),
+                        stop_confirmed: true,
+                        complexity_level: op_before.complexity_level.clone(),
+                        target_model: crate::orchestration::v4_department::HELIUM_MODEL_ID.to_string(),
+                        target_effort: "low".to_string(),
+                        routing_rationale: "V4.0 dynamic Helium survey requested by executor".into(),
+                        assembly_mode: String::new(),
+                        dispatched_prompt: String::new(),
+                        candidate_fingerprint_json: String::new(),
+                        step_objective: format!(
+                            "Khảo sát bổ sung theo yêu cầu của {}: {} — {}",
+                            slot_id.display_name(),
+                            req_msg.summary,
+                            req_msg.body
+                        ),
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                    };
+                    g.orchestration.operations.push(helium_op.clone());
+                    revision_cycle_ops.push(helium_op);
+                    if let Some(op_m) = g.orchestration.operation_mut(op_id) {
+                        if !op_m.depends_on_ops.contains(&dynamic_helium_id) {
+                            op_m.depends_on_ops.push(dynamic_helium_id.clone());
+                        }
+                        op_m.blocker_reason = format!(
+                            "Đang chờ Helium khảo sát bổ sung ({}) trước khi tiếp tục.",
+                            dynamic_helium_id
+                        );
+                        op_m.updated_at = now.clone();
+                    }
+                    let op_rec_updated = g.orchestration.operation(op_id).cloned();
+                    // Also mirror into persisted op_rec updated_op below via sync
+                    let _ = op_rec_updated;
+                    g.push_event(
+                        "V4-HELIUM-SPAWN",
+                        "Research",
+                        format!(
+                            "Tự động tạo lượt khảo sát Helium '{}' cho yêu cầu của {}.",
+                            dynamic_helium_id,
+                            slot_id.display_name()
+                        ),
+                        "Queued",
+                    );
+                }
+            }
+            if confirmed_stop && op_rec.kind == OperationKind::SurveyOrResearch && op_rec.state == OperationState::Completed {
+                let mut handled_req_ids: Vec<(String, crate::orchestration::v4_department::DepartmentRole, String, Vec<String>)> = Vec::new();
+                for m in &mut g.v4.agent_messages {
+                    if m.task_id == task_id
+                        && m.kind == crate::orchestration::v4_department::AgentMessageKind::ResearchRequest
+                        && m.delivery_state != crate::orchestration::v4_department::MessageDeliveryState::Handled
+                    {
+                        m.delivery_state = crate::orchestration::v4_department::MessageDeliveryState::Handled;
+                        m.handled_at = now.clone();
+                        let clone = m.clone();
+                        let _ = self.store.update_v4_agent_message(&clone);
+                        handled_req_ids.push((m.message_id.clone(), m.sender, m.project_id.clone(), m.refs.clone()));
+                    }
+                }
+                if !handled_req_ids.is_empty() && !evidence_summary.trim().is_empty() {
+                    let first_line: String = evidence_summary
+                        .lines()
+                        .map(|l| l.trim())
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("Helium hoàn tất khảo sát bổ sung.")
+                        .chars()
+                        .take(180)
+                        .collect();
+                    let ctx_rev = g.v4.next_context_revision(&task_id).saturating_sub(1).max(1);
+                    for (req_id, requester_role, proj_id, req_refs) in handled_req_ids {
+                        let res_env = crate::orchestration::v4_department::AgentMessageEnvelope {
+                            message_id: format!("MSG-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                            idempotency_key: format!("dyn_res_result:{}:{}", req_id, op_rec.operation_id),
+                            schema_version: 4,
+                            project_id: proj_id,
+                            task_id: task_id.clone(),
+                            stage_id: String::new(),
+                            step_id: op_rec.operation_id.clone(),
+                            attempt_id: attempt_id.to_string(),
+                            sender: crate::orchestration::v4_department::DepartmentRole::Helium,
+                            recipient: requester_role,
+                            sender_session_id: finalized_slot_session_id.clone(),
+                            thread_id: task_id.clone(),
+                            reply_to: req_id,
+                            correlation_id: op_rec.operation_id.clone(),
+                            kind: crate::orchestration::v4_department::AgentMessageKind::ResearchResult,
+                            summary: first_line.clone(),
+                            body: evidence_summary.clone(),
+                            refs: req_refs,
+                            context_revision: ctx_rev,
+                            plan_revision: 1,
+                            code_revision: String::new(),
+                            grant_id: String::new(),
+                            sent_at: now.clone(),
+                            delivery_state: crate::orchestration::v4_department::MessageDeliveryState::Handled,
+                            received_at: now.clone(),
+                            handled_at: now.clone(),
+                            priority: 2,
+                        };
+                        v4_router::record_agent_message_locked(&mut g, &self.store, res_env);
+                    }
+                    g.sync_v4_snapshot();
+                }
+            }
+
+            // V4.0 §7.4 & §10.1: Persist durable StructuredCheckpoint & VerificationReport on completion.
+            if confirmed_stop && op_rec.state == OperationState::Completed {
+                let actor_role = v4_router::slot_to_department_role(slot_id);
+                let ctx_rev = g.v4.next_context_revision(&task_id).saturating_sub(1).max(1);
+                let req_rev = g.v4.latest_requirement_version(&task_id).max(1);
+                let plan_rev = g.snapshot.v31.current_plan_version(&task_id);
+                let grant_id = g
+                    .v4
+                    .active_delegation_for_task(&task_id, Utc::now().timestamp_millis())
+                    .map(|d| d.delegation_id.clone());
+                let cached_head = g
+                    .snapshot
+                    .v31
+                    .latest_git_head_by_project
+                    .get(&ws_path)
+                    .cloned()
+                    .unwrap_or_default();
+                let cp_v4 = crate::orchestration::v4_department::StructuredCheckpoint {
+                    checkpoint_id: format!("CPV4-{}-{}", task_id, &Uuid::new_v4().simple().to_string()[..8]),
+                    workflow_id: task_id.clone(),
+                    step_id: op_rec.operation_id.clone(),
+                    attempt_id: attempt_id.to_string(),
+                    actor: actor_role,
+                    session_id: finalized_slot_session_id.clone(),
+                    context_revision: ctx_rev,
+                    plan_revision: plan_rev as u64,
+                    requirements_revision: req_rev,
+                    repo_head: cached_head.clone(),
+                    dirty_files: changed_target_files.clone(),
+                    grant_id,
+                    write_lease_active: false,
+                    completed_summary: evidence_summary.chars().take(480).collect(),
+                    known_gaps: vec![],
+                    blockers: vec![],
+                    next_action: if revision_verdict.is_some() {
+                        "Chạy vòng sửa đổi theo phản hồi kiểm chứng.".into()
+                    } else {
+                        "Tiếp tục bước kế tiếp trong quy trình.".into()
+                    },
+                    updated_at: now.clone(),
+                };
+                v4_router::save_checkpoint_locked(&mut g, &self.store, cp_v4);
+                if op_rec.kind == OperationKind::IndependentVerification {
+                    // P2-2: Strict structured `VERDICT:` line check (never match bare `"APPROVE"` substring
+                    // which could misclassify `"do not approve"` as PASS!).
+                    let overall_v = if revision_verdict.is_some() {
+                        crate::orchestration::v4_department::StructuredVerdictKind::Fail
+                    } else if let Some(parsed_line) = evidence_summary.lines().rev().find_map(|l| {
+                        let clean = l
+                            .trim()
+                            .trim_matches(|c| matches!(c, '*' | '`' | '#' | '-' | '>'))
+                            .trim()
+                            .to_ascii_uppercase();
+                        clean.strip_prefix("VERDICT:").map(|r| r.trim().to_string())
+                    }) {
+                        if parsed_line.starts_with("FAIL") {
+                            crate::orchestration::v4_department::StructuredVerdictKind::Fail
+                        } else if parsed_line.starts_with("BLOCKED") {
+                            crate::orchestration::v4_department::StructuredVerdictKind::Blocked
+                        } else if parsed_line.starts_with("UNVERIFIED") {
+                            crate::orchestration::v4_department::StructuredVerdictKind::Unverified
+                        } else if parsed_line.starts_with("PASS_WITH_NOTES") {
+                            crate::orchestration::v4_department::StructuredVerdictKind::PassWithNotes
+                        } else if parsed_line.starts_with("PASS") {
+                            crate::orchestration::v4_department::StructuredVerdictKind::Pass
+                        } else {
+                            crate::orchestration::v4_department::StructuredVerdictKind::Unverified
+                        }
+                    } else {
+                        crate::orchestration::v4_department::StructuredVerdictKind::Unverified
+                    };
+                    let rep_v4 = crate::orchestration::v4_department::StructuredVerificationReport {
+                        report_id: format!("VR-{}-{}", task_id, &Uuid::new_v4().simple().to_string()[..8]),
+                        task_id: task_id.clone(),
+                        step_id: op_rec.operation_id.clone(),
+                        verifier: actor_role,
+                        overall_verdict: overall_v,
+                        code_revision: cached_head,
+                        binary_sha256: String::new(),
+                        criteria: vec![],
+                        security_findings: vec![],
+                        limitations: vec![],
+                        created_at: now.clone(),
+                    };
+                    v4_router::record_verification_report_locked(&mut g, &self.store, rep_v4);
                 }
             }
 
@@ -12036,6 +12448,14 @@ impl OrchestrationRuntimeCtx {
                 ),
                 op_rec.state.label(),
             );
+            let mut op_rec = op_rec;
+            if can_spawn_dynamic_helium {
+                if let Some(op_m) = g.orchestration.operation(op_id) {
+                    op_rec.depends_on_ops = op_m.depends_on_ops.clone();
+                    op_rec.blocker_reason = op_m.blocker_reason.clone();
+                    op_rec.updated_at = op_m.updated_at.clone();
+                }
+            }
             (
                 op_rec.state,
                 ctrl_rec,
@@ -12721,7 +13141,7 @@ impl RuntimeManager {
                 let _ = Self::advance_active_task_to_next_group_step_locked(&mut g, &task_rec.task_id);
             }
             g.orchestration.control.last_feedback = feedback.clone();
-            g.orchestration.control.updated_at = now;
+            g.orchestration.control.updated_at = now.clone();
             let ctrl = g.orchestration.control.clone();
             g.sync_governance_snapshot();
             g.sync_orchestration_snapshot();
@@ -13971,15 +14391,53 @@ impl OrchestrationRuntimeCtx {
                     drop(ev_tx);
                     o
                 } else {
+                    let (orch_codex_imgs, orch_agy_imgs, orch_codex_model, orch_codex_effort) = {
+                        let g = ctx.inner.lock().unwrap();
+                        let imgs = v4_router::resolve_task_image_attachments_locked(&g, &op_task_id);
+                        let c_paths: Vec<String> = imgs
+                            .iter()
+                            .take(crate::runtime::chat_images::MAX_CHAT_IMAGES_PER_MESSAGE)
+                            .map(crate::runtime::chat_images::resolve_preferred_host_image_path)
+                            .collect();
+                        let a_pairs: Vec<(String, String)> = imgs
+                            .iter()
+                            .take(crate::runtime::chat_images::MAX_CHAT_IMAGES_PER_MESSAGE)
+                            .map(|i| {
+                                (
+                                    i.mime_type.clone(),
+                                    crate::runtime::chat_images::resolve_preferred_host_image_path(i),
+                                )
+                            })
+                            .collect();
+                        let s = g.snapshot.slot(SlotId::Codex);
+                        let rm = if !s.requested_model.trim().is_empty() {
+                            Some(s.requested_model.trim().to_string())
+                        } else if g.v4.capabilities.codex_sol_available {
+                            Some(crate::orchestration::v4_department::SOL_MODEL_ID.to_string())
+                        } else {
+                            None
+                        };
+                        let re = if !op_target_effort.trim().is_empty() {
+                            Some(op_target_effort.trim().to_string())
+                        } else if !s.requested_effort.trim().is_empty() {
+                            Some(s.requested_effort.trim().to_string())
+                        } else if rm.as_deref() == Some(crate::orchestration::v4_department::SOL_MODEL_ID) {
+                            Some(crate::orchestration::v4_department::SOL_DEFAULT_EFFORT.to_string())
+                        } else {
+                            None
+                        };
+                        (c_paths, a_pairs, rm, re)
+                    };
                     let mut guard = handle_slot.lock().await;
                     match guard.as_mut() {
                         Some(SlotHandle::Codex(conn)) => {
                             drop(esc_tx);
-                            // AAH-R10: Codex (Slot 1) keeps its native thread model & effort untouched!
-                            conn.send_message(
+                            // V4.0 §3 & §15.1: Enforce `gpt-6.2-sol` (low default) & forward task images!
+                            conn.send_message_with_images(
                                 &prompt_clean,
-                                None,
-                                None,
+                                &orch_codex_imgs,
+                                orch_codex_model.as_deref(),
+                                orch_codex_effort.as_deref(),
                                 cached_quota.as_ref(),
                                 ev_tx,
                                 cancel_rx,
@@ -14047,8 +14505,9 @@ impl OrchestrationRuntimeCtx {
                                 }
                                 s.config_warning = cfg_warn;
                             }
-                            conn.send_message(
+                            conn.send_message_with_images(
                                 &prompt_clean,
+                                &orch_agy_imgs,
                                 eff_for_send.as_deref(),
                                 &orch_permission_policy,
                                 Some(esc_tx),
@@ -14449,22 +14908,43 @@ impl OrchestrationRuntimeCtx {
                         let (retired_for_store, new_ops_for_store, task_for_store, ap_for_store) = {
                             let mut g = ctx.inner.lock().unwrap();
                             let now_auto = Utc::now().to_rfc3339();
+                            let del_id_opt = g
+                                .v4
+                                .active_delegation_for_task(&auto_tid, Utc::now().timestamp_millis())
+                                .map(|d| (d.delegation_id.clone(), d.revision));
+                            let (del_id_str, del_rev_u64) = del_id_opt
+                                .as_ref()
+                                .map(|(id, r)| (id.as_str(), *r))
+                                .unwrap_or(("delegated-ring1", 1));
                             let ap_res = g
                                 .governance
                                 .decide_approval(
                                     &auto_ap_id,
-                                    ApprovalActor::CodexBoundedMediation,
+                                    ApprovalActor::SolDelegatedPolicy,
                                     ApprovalStatus::Approved,
                                     None,
                                     &format!(
-                                        "Codex tự động mở thêm tệp phụ an toàn cùng tính năng: [{}]",
+                                        "Sol tự cấp mở rộng tệp phụ an toàn theo ủy quyền {}: [{}]",
+                                        del_id_str,
                                         auto_paths.join(", ")
                                     ),
                                 )
                                 .ok();
-                            let _ = g
+                            let exec_slot = g
                                 .orchestration
-                                .modify_task_target_paths(&auto_tid, &auto_paths, &[]);
+                                .task(&auto_tid)
+                                .map(|t| t.executor_slot)
+                                .unwrap_or(SlotId::Neon);
+                            v4_router::apply_sol_delegated_grant_locked(
+                                &mut g,
+                                &ctx.store,
+                                &auto_tid,
+                                exec_slot,
+                                &auto_paths,
+                                del_id_str,
+                                del_rev_u64,
+                                &now_auto,
+                            );
                             let t_upd = if let Some(t) = g.orchestration.task_mut(&auto_tid) {
                                 t.state = TaskState::InProgress;
                                 t.blocker_reason.clear();
@@ -15059,7 +15539,8 @@ impl OrchestrationRuntimeCtx {
 
         // 1c. V4.0 Goal-Based Delegation Broker: if the task has an active delegation and this is a
         //     non-sensitive, workspace-contained file/build action by an executor, Sol auto-grants
-        //     with full audit in `v4_agent_messages` — zero DA2/DA3 popup needed!
+        //     atomically across `task.target_paths`, `task_dynamic_grants`, `governance_approvals`,
+        //     and `v4_agent_messages` — zero DA2/DA3 popup needed!
         {
             let now_ms = Utc::now().timestamp_millis();
             let role = v4_router::slot_to_department_role(acting_slot);
@@ -15069,19 +15550,31 @@ impl OrchestrationRuntimeCtx {
             };
             if let Some(del) = del_opt {
                 let action_class = match candidate.action_class.as_str() {
-                    "write_file" | "edit_file" | "write_out_of_scope" => {
+                    "write_auxiliary_workspace_path" | "write_file" | "edit_file" | "write_out_of_scope" => {
                         crate::orchestration::v4_department::DelegatedActionClass::ExpandTechnicalScope
                     }
-                    "run_command" | "build" | "test" => {
-                        crate::orchestration::v4_department::DelegatedActionClass::RunBuildAndTests
+                    "execute_command" | "run_command" | "build" | "test" => {
+                        v4_router::classify_command_for_v4_delegation(&candidate.command_line)
                     }
-                    _ => crate::orchestration::v4_department::DelegatedActionClass::ReadAuthorizedSource,
+                    "read_file" | "read_workspace" | "read_authorized_source" => {
+                        crate::orchestration::v4_department::DelegatedActionClass::ReadAuthorizedSource
+                    }
+                    "delete_workspace_file" => {
+                        crate::orchestration::v4_department::DelegatedActionClass::DestructiveOrSecrets
+                    }
+                    _ => crate::orchestration::v4_department::DelegatedActionClass::ExternalNetworkOrDeploy,
                 };
-                let can_auto_grant_v4 = (action_class == crate::orchestration::v4_department::DelegatedActionClass::ExpandTechnicalScope
-                    || action_class == crate::orchestration::v4_department::DelegatedActionClass::ReadAuthorizedSource)
-                    && !candidate.extracted_paths.is_empty()
-                    || (action_class == crate::orchestration::v4_department::DelegatedActionClass::RunBuildAndTests
-                        && !candidate.command_line.trim().is_empty());
+                let can_auto_grant_v4 = match action_class {
+                    crate::orchestration::v4_department::DelegatedActionClass::ExpandTechnicalScope
+                    | crate::orchestration::v4_department::DelegatedActionClass::ReadAuthorizedSource => {
+                        !candidate.extracted_paths.is_empty()
+                    }
+                    crate::orchestration::v4_department::DelegatedActionClass::RunBuildAndTests
+                    | crate::orchestration::v4_department::DelegatedActionClass::ManageProjectDependencies => {
+                        !candidate.command_line.trim().is_empty()
+                    }
+                    _ => false,
+                };
                 if can_auto_grant_v4 {
                     let ireq = crate::orchestration::v4_department::InternalPermissionRequest {
                         request_id: format!("LIVE-{}-{}", op_id, now_ms),
@@ -15094,7 +15587,11 @@ impl OrchestrationRuntimeCtx {
                         action_class,
                         requested_paths: candidate.extracted_paths.clone(),
                         reason: format!("Live tool request: {}", candidate.tool_label),
-                        impact_summary: candidate.extracted_paths.join(", "),
+                        impact_summary: if candidate.extracted_paths.is_empty() {
+                            candidate.command_line.clone()
+                        } else {
+                            candidate.extracted_paths.join(", ")
+                        },
                         touches_sensitive_data: false,
                         context_revision: 1,
                         requested_ttl_ms: None,
@@ -15112,14 +15609,22 @@ impl OrchestrationRuntimeCtx {
                                 "[Sol V4.0 Tự cấp trong ủy quyền] Đã mở quyền cho {} ({}): {}",
                                 acting_slot.display_name(),
                                 candidate.tool_label,
-                                idec.granted_paths.join(", ")
+                                if idec.granted_paths.is_empty() {
+                                    candidate.command_line.clone()
+                                } else {
+                                    idec.granted_paths.join(", ")
+                                }
                             )
                         } else {
                             format!(
                                 "[Sol V4.0 Delegated] Authorized {} ({}): {}",
                                 acting_slot.display_name(),
                                 candidate.tool_label,
-                                idec.granted_paths.join(", ")
+                                if idec.granted_paths.is_empty() {
+                                    candidate.command_line.clone()
+                                } else {
+                                    idec.granted_paths.join(", ")
+                                }
                             )
                         };
                         return LiveEscalationResolution::AllowOnce { summary };
@@ -16050,7 +16555,7 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
                     op_rec.slot_id.display_name()
                 )
             };
-            g.orchestration.control.updated_at = now;
+            g.orchestration.control.updated_at = now.clone();
             let ctrl_rec = g.orchestration.control.clone();
             g.sync_orchestration_snapshot();
             g.push_event(
@@ -16538,7 +17043,7 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
                 g.orchestration.control.control_state = OrchestrationControlState::Idle;
             }
             g.orchestration.control.last_feedback = provenance_summary.to_string();
-            g.orchestration.control.updated_at = now;
+            g.orchestration.control.updated_at = now.clone();
             let ctrl = g.orchestration.control.clone();
             g.sync_governance_snapshot();
             g.sync_orchestration_snapshot();
@@ -17160,7 +17665,7 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
                         t.clone()
                     });
                     g.orchestration.control.last_feedback = note.clone();
-                    g.orchestration.control.updated_at = now;
+                    g.orchestration.control.updated_at = now.clone();
                     g.snapshot.codex_mediating_permission = false;
                     g.snapshot.auto_transition_in_flight = false;
                     g.snapshot.codex_mediating_banner_text.clear();
@@ -21213,7 +21718,8 @@ mod tests {
             "Mismatched path/task/workspace MUST block delegation"
         );
 
-        // 3b. Matching approval dispatches ONCE and consumes Once approval; 2nd use with new delegation_id MUST fail!
+        // 3b. V4.0 R04: Even with a matching DA3 Once approval, Helium (`Agent6`) is strictly
+        // read-only for product source and MUST NEVER execute `Junior Executor` writes (`child_calls == 0`).
         rt.process_codex_delegation_reply_for_test(
             "op-ok1",
             "m-ok1",
@@ -21223,19 +21729,11 @@ mod tests {
             ),
             &ws_a_str,
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while std::time::Instant::now() < deadline {
-            if child_calls.lock().unwrap().len() >= 1
-                && rt.snapshot().slot(SlotId::Agent6).operation_state == SlotOperationState::Idle
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        std::thread::sleep(Duration::from_millis(80));
         assert_eq!(
             child_calls.lock().unwrap().len(),
-            1,
-            "notices={:?}",
+            0,
+            "V4.0 R04: Helium MUST be hard-denied Junior Executor product writes even with DA3 approval; notices={:?}",
             rt.snapshot()
                 .slot(SlotId::Codex)
                 .messages
@@ -21244,30 +21742,13 @@ mod tests {
                 .map(|m| m.body.as_str())
                 .collect::<Vec<_>>()
         );
-        let ap_after = rt
-            .snapshot()
-            .governance
-            .approvals
-            .into_iter()
-            .find(|a| a.approval_id == ap.approval_id)
-            .unwrap();
-        assert_eq!(ap_after.status, ApprovalStatus::Consumed);
-
-        // Attempt 2nd delegation reusing consumed Once approval -> BLOCKED!
-        rt.process_codex_delegation_reply_for_test(
-            "op-reuse",
-            "m-reuse",
-            &format!(
-                "```bridge-delegate\n{{\"delegation_id\":\"del-ok-2\",\"target_slot\":\"agent6\",\"prompt\":\"Write allowed.rs again\",\"permission_kind\":\"write_workspace_source\",\"task_id\":\"TASK-A\",\"target_paths\":[\"allowed.rs\"],\"approval_id\":\"{}\"}}\n```",
-                ap.approval_id
-            ),
-            &ws_a_str,
-        );
-        std::thread::sleep(Duration::from_millis(80));
-        assert_eq!(
-            child_calls.lock().unwrap().len(),
-            1,
-            "Consumed Once approval MUST NOT be reusable"
+        assert!(
+            rt.snapshot()
+                .slot(SlotId::Codex)
+                .messages
+                .iter()
+                .any(|m| m.body.contains("Helium") || m.body.contains("prohibited") || m.body.contains("Junior Executor")),
+            "Denial message must explain Helium role separation"
         );
 
         let _ = std::fs::remove_file(&db_path);

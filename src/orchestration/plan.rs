@@ -1487,7 +1487,8 @@ pub fn response_requests_revision(text: &str) -> Option<String> {
                     };
                     Some(detail)
                 }
-                "APPROVE" | "APPROVED" | "PASS" | "PASSED" | "ACCEPT" | "ACCEPTED" => None,
+                "APPROVE" | "APPROVED" | "PASS" | "PASS_WITH_NOTES" | "PASSED" | "ACCEPT"
+                | "ACCEPTED" | "UNVERIFIED" | "BLOCKED" | "NOT_APPLICABLE" => None,
                 _ => None,
             };
         }
@@ -1544,7 +1545,10 @@ pub fn response_reports_explicit_blocker(text: &str) -> Option<String> {
                 .next()
                 .unwrap_or("")
                 .to_ascii_uppercase();
-            if matches!(first.as_str(), "BLOCKED" | "WAITING_USER" | "WAITING_APPROVAL" | "INCONCLUSIVE") {
+            if matches!(
+                first.as_str(),
+                "BLOCKED" | "UNVERIFIED" | "WAITING_USER" | "WAITING_APPROVAL" | "INCONCLUSIVE"
+            ) {
                 return Some(cleaned.to_string());
             }
         }
@@ -1581,8 +1585,12 @@ pub fn verification_turn_lacks_pass_verdict(text: &str, require_explicit_pass: b
     if let Some(blk) = response_reports_explicit_blocker(trimmed_all) {
         return Some(blk);
     }
-    let low = trimmed_all.to_lowercase();
-    let has_explicit_pass = trimmed_all.lines().any(|raw_line| {
+    // V4.0 §10.1: If ANY structured `VERDICT:` line is present, decide STRICTLY from its token
+    // (never let prose phrases like "unit test đạt kiểm tra" override `VERDICT: UNVERIFIED`/`FAIL`/`BLOCKED`!).
+    let mut saw_verdict_token = false;
+    let mut explicit_pass_token = false;
+    let mut explicit_non_pass_detail: Option<String> = None;
+    for raw_line in trimmed_all.lines() {
         let cleaned = raw_line
             .trim()
             .trim_matches('*')
@@ -1601,11 +1609,43 @@ pub fn verification_turn_lacks_pass_verdict(text: &str, require_explicit_pass: b
                 .next()
                 .unwrap_or("")
                 .to_ascii_uppercase();
-            return matches!(first.as_str(), "PASS" | "PASSED" | "APPROVE" | "APPROVED" | "ACCEPT" | "ACCEPTED");
+            if !first.is_empty() {
+                saw_verdict_token = true;
+                if matches!(
+                    first.as_str(),
+                    "PASS" | "PASS_WITH_NOTES" | "PASSED" | "APPROVE" | "APPROVED" | "ACCEPT" | "ACCEPTED"
+                ) {
+                    explicit_pass_token = true;
+                } else {
+                    explicit_pass_token = false;
+                    explicit_non_pass_detail = Some(if after.len() > first.len() {
+                        after.to_string()
+                    } else {
+                        format!("VERDICT: {}", first)
+                    });
+                }
+            }
         }
-        false
-    }) || low.contains("đạt kiểm tra")
-        || low.contains("kiểm chứng đạt");
+    }
+    if saw_verdict_token {
+        return if explicit_pass_token {
+            None
+        } else {
+            Some(explicit_non_pass_detail.unwrap_or_else(|| {
+                "Lượt kiểm chứng chưa kết luận ĐẠT (VERDICT không hợp lệ).".to_string()
+            }))
+        };
+    }
+
+    let low = trimmed_all.to_lowercase();
+    let prose_negated = low.contains("chưa đạt kiểm tra")
+        || low.contains("không đạt kiểm tra")
+        || low.contains("chưa kiểm chứng đạt")
+        || low.contains("không kiểm chứng đạt")
+        || low.contains("unverified")
+        || low.contains("not verified");
+    let has_explicit_pass = !prose_negated
+        && (low.contains("đạt kiểm tra") || low.contains("kiểm chứng đạt"));
 
     if has_explicit_pass {
         return None;

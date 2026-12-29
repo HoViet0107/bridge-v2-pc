@@ -329,16 +329,75 @@ pub fn parse_chat_image_ids_from_meta(meta: &str) -> Vec<String> {
     out
 }
 
+/// Saves a PC-selected image/screenshot while preserving its canonical original host path
+/// (`original_selected_path`), rejecting symlinks/reparse points and recording SHA-256 (§15.1).
+pub fn save_pc_selected_chat_image(
+    workspace_path: &str,
+    original_path: &Path,
+) -> Result<ChatImageAttachment, String> {
+    if is_symlink_or_reparse_point(original_path) {
+        return Err("Từ chối đọc ảnh qua symlink/reparse point vì lý do bảo mật.".into());
+    }
+    let meta = std::fs::metadata(original_path)
+        .map_err(|e| format!("Không đọc được thông tin tệp ảnh đã chọn: {}", e))?;
+    if !meta.is_file() {
+        return Err("Đường dẫn ảnh đã chọn không phải tệp hợp lệ.".into());
+    }
+    if meta.len() > MAX_CHAT_IMAGE_BYTES as u64 {
+        return Err("Ảnh vượt quá dung lượng tối đa 8 MB.".into());
+    }
+    let bytes = std::fs::read(original_path)
+        .map_err(|e| format!("Không đọc được tệp ảnh đã chọn: {}", e))?;
+    let disp_name = original_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "screenshot.png".to_string());
+    let mut att = save_uploaded_chat_image(workspace_path, &disp_name, &bytes)?;
+    let orig_canon = std::fs::canonicalize(original_path)
+        .unwrap_or_else(|_| original_path.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+    att.original_selected_path = crate::governance::normalize_workspace_path_display(&orig_canon);
+    att.origin = "pc_file".to_string();
+    Ok(att)
+}
+
+/// Picks verified `original_selected_path` if still present on disk with matching SHA-256;
+/// otherwise falls back to the managed `.bridge/chat_uploads/...` snapshot (§15.1.4).
+pub fn resolve_preferred_host_image_path(img: &ChatImageAttachment) -> String {
+    let orig = img.original_selected_path.trim();
+    if !orig.is_empty() && img.origin == "pc_file" {
+        let p = Path::new(orig);
+        if p.is_file() && !is_symlink_or_reparse_point(p) {
+            if let Ok(bytes) = std::fs::read(p) {
+                if img.sha256.is_empty() || sha256_hex_bytes(&bytes) == img.sha256 {
+                    return orig.to_string();
+                }
+            }
+        }
+    }
+    img.abs_path.clone()
+}
+
 pub fn build_chat_image_wire_prefix(images: &[ChatImageAttachment]) -> String {
     if images.is_empty() {
         return String::new();
     }
     let mut out = format!(
-        "[ĐÍNH KÈM ẢNH TỪ NGƯỜI DÙNG ({} ảnh lưu trong workspace)]:\n",
+        "[ĐÍNH KÈM ẢNH TỪ NGƯỜI DÙNG ({} ảnh đã xác thực SHA-256)]:\n",
         images.len()
     );
     for img in images.iter().take(MAX_CHAT_IMAGES_PER_MESSAGE) {
-        out.push_str(&format!("- {}\n", img.rel_path));
+        let host_path = resolve_preferred_host_image_path(img);
+        let short_sha: String = img.sha256.chars().take(12).collect();
+        if short_sha.is_empty() {
+            out.push_str(&format!("- id={} | path=\"{}\" | rel={}\n", img.image_id, host_path, img.rel_path));
+        } else {
+            out.push_str(&format!(
+                "- id={} | sha256={} | path=\"{}\" | rel={}\n",
+                img.image_id, short_sha, host_path, img.rel_path
+            ));
+        }
     }
     out.push_str("[KẾT THÚC ĐÍNH KÈM ẢNH]\n\n");
     out

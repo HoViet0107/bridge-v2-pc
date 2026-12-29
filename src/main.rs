@@ -6218,6 +6218,10 @@ fn compute_non_chat_domain_fp(snap: &RuntimeSnapshot, active_page: i32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     active_page.hash(&mut h);
+    snap.non_chat_revision.hash(&mut h);
+    snap.v4_delegations.len().hash(&mut h);
+    snap.v4_agent_messages.len().hash(&mut h);
+    snap.v4_context_packages.len().hash(&mut h);
     snap.app_settings.language.hash(&mut h);
     snap.app_settings.startup_behavior.hash(&mut h);
     snap.app_settings.auto_save_layout.hash(&mut h);
@@ -10841,6 +10845,27 @@ fn main() -> Result<(), slint::PlatformError> {
         (*db_path_str).clone(),
     );
     let _ = SHARED_PRESENCE_ROUTER.set(mobile_ctrl.presence_router());
+    let _ = MOBILE_SYNC_CTRL.set(Arc::clone(&mobile_ctrl));
+    ui_sync_queue.seed_from_snapshot(&initial_snap);
+    // Optional headless host mode (`BRIDGE_V2_HEADLESS=1`) for automated live acceptance / server-only runs
+    // without launching a GUI window (default launch with no env var runs normal Slint GUI unchanged).
+    if std::env::var("BRIDGE_V2_HEADLESS").as_deref() == Ok("1") {
+        let sync_enabled = initial_snap
+            .app_settings
+            .mobile_sync_enabled;
+        let sync_port = initial_snap.app_settings.mobile_sync_port;
+        mobile_ctrl.on_runtime_snapshot_arc(Arc::clone(&initial_snap), &[]);
+        if sync_enabled {
+            let _ = mobile_ctrl.reconcile_listener_with_settings(true, sync_port);
+        }
+        eprintln!(
+            "BRIDGE_V2_HEADLESS_READY db={} port={} enabled={}",
+            db_path_str, sync_port, sync_enabled
+        );
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
     {
         let ui_w = ui.as_weak();
         let rt_w = Arc::clone(&runtime);
@@ -10868,7 +10893,6 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         }));
     }
-    let _ = MOBILE_SYNC_CTRL.set(Arc::clone(&mobile_ctrl));
     {
         let schedule_probe_wakeup: Arc<dyn Fn() + Send + Sync> = {
             let ui_w = ui.as_weak();
@@ -10902,7 +10926,6 @@ fn main() -> Result<(), slint::PlatformError> {
         mobile_sync::dto::set_disk_sha_completed_listener(Arc::clone(&schedule_probe_wakeup));
         runtime::streamlined_wf::set_background_probe_completed_listener(schedule_probe_wakeup);
     }
-    ui_sync_queue.seed_from_snapshot(&initial_snap);
     sync_notification_center_ui(&ui, &initial_snap.app_settings, &db_path_str);
     ui.set_settings_categories(map_settings_categories(is_vi(&initial_snap)));
     {
@@ -12168,6 +12191,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
             let ui_w = ui_weak.clone();
+            let rt_bg = Arc::clone(&rt);
             let staged_bg = Arc::clone(&staged);
             std::thread::spawn(move || {
                 #[cfg(windows)]
@@ -12218,12 +12242,20 @@ fn main() -> Result<(), slint::PlatformError> {
                             .and_then(|n| n.to_str())
                             .unwrap_or("image.jpg")
                             .to_string();
-                        match std::fs::read(&path) {
-                            Ok(bytes) => {
-                                match runtime::chat_images::save_uploaded_chat_image(&ws, &name, &bytes) {
-                                    Ok(att) => list.push(att),
-                                    Err(e) => notice = e,
-                                }
+                        match runtime::chat_images::save_pc_selected_chat_image(
+                            &ws,
+                            std::path::Path::new(&path),
+                        ) {
+                            Ok(att) => {
+                                let manifest_json = serde_json::to_string(&att).unwrap_or_default();
+                                let _ = rt_bg.store().upsert_v4_attachment_manifest_json(
+                                    &att.image_id,
+                                    "",
+                                    &att.sha256,
+                                    &manifest_json,
+                                    &Utc::now().to_rfc3339(),
+                                );
+                                list.push(att);
                             }
                             Err(e) => notice = format!("Không đọc được ảnh '{}': {}", name, e),
                         }
@@ -19291,7 +19323,7 @@ mod tests {
         {
             let store2 = StateStore::open_at(p.clone()).expect("reopen v9");
             assert_eq!(store2.schema_version().unwrap(), storage::CURRENT_SCHEMA_VERSION);
-            assert_eq!(storage::CURRENT_SCHEMA_VERSION, 11);
+            assert_eq!(storage::CURRENT_SCHEMA_VERSION, 12);
             let reg = store2.load_artifacts_registry().expect("load artifacts_registry");
             assert!(
                 reg.iter().any(|a| a.task_id == task_id && a.artifact_type == "plan"),
@@ -20965,12 +20997,14 @@ while ($true) {
         let h2_fail = rt
             .dispatch_orchestrated_operation_atomic(&op2_impl_id, false, false)
             .expect("dispatch step 2 implement");
+        // Step 1 (`SurveyOrResearch`) now runs on Helium (`Agent6`) under V4.0, so Step 2 (`Neon`)
+        // receives a Full handoff prompt carrying the exact Objective + Helium's prior evidence!
         assert!(
-            h2_fail.prompt_text.contains("PAM02")
-                && h2_fail
-                    .prompt_text
-                    .contains("Objective: Implement resilient thought_level fallback and step retry"),
-            "PAM02 Delta prompt on Step 2 must carry exact Objective sentence: {}",
+            h2_fail
+                .prompt_text
+                .contains("Objective: Implement resilient thought_level fallback and step retry")
+                && h2_fail.prompt_text.contains("Surveyed src/lib.rs cleanly."),
+            "Step 2 prompt on Neon must carry exact Objective and Helium prior evidence: {}",
             h2_fail.prompt_text
         );
         rt.finalize_orchestrated_operation(
@@ -22263,6 +22297,23 @@ while ($true) {
             ))
         }));
 
+        // Under V4.0 active delegation, Sol auto-grants in-workspace execute_command in 0 LLM calls.
+        let res_v4 = rt.mediate_live_permission_with_codex_for_test(
+            SlotId::Neon,
+            &task.task_id,
+            &op_id,
+            &candidate,
+            &dyn_grants,
+        );
+        assert!(
+            matches!(res_v4, LiveEscalationResolution::AllowOnce { .. }),
+            "V4.0 Sol delegation broker must auto-grant in-workspace execute_command, got {:?}",
+            res_v4
+        );
+        assert_eq!(codex_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Revoke V4.0 delegation (clears dynamic grants) -> legacy Tier 2 Codex DA2 mediates in 1 LLM call!
+        let _ = rt.v4_revoke_delegation(&task.task_id, "test legacy Tier-2 Codex DA2");
         let res1 = rt.mediate_live_permission_with_codex_for_test(
             SlotId::Neon,
             &task.task_id,
@@ -26495,6 +26546,7 @@ VERDICT: PASS",
             updated_at: chrono::Utc::now().to_rfc3339(),
         };
         rt.seed_task_for_test(incomplete_task);
+        rt.seed_luna_available_for_test();
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let rt_t = Arc::clone(&rt);
@@ -26639,6 +26691,7 @@ VERDICT: PASS",
             updated_at: chrono::Utc::now().to_rfc3339(),
         });
 
+        rt.seed_luna_available_for_test();
         let sha = rt
             .streamlined_execute_designated_commit("TASK-P001-LIVE", Some("test live commit".into()))
             .expect("Live commit must ignore stale empty UI cache and commit scoped.txt");
@@ -27455,6 +27508,128 @@ VERDICT: PASS",
     // ========================================================================
 
     #[test]
+    fn v4_dynamic_helium_research_request_spawns_survey_records_result_and_resumes_executor() {
+        let dir = std::env::temp_dir().join(format!("bridge_v4_dyn_helium_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("target.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        let ws = dir.to_string_lossy().to_string();
+        let db = dir.join("state.sqlite");
+        let store = StateStore::open_at(db).unwrap();
+        let rt = RuntimeManager::new(store, Arc::new(|_| {})).unwrap();
+        rt.set_slot_connected_for_test(SlotId::Neon, "agy-neon-dyn-h");
+        rt.set_slot_connected_for_test(SlotId::Agent6, "agy-helium-dyn-h");
+        rt.set_slot_connected_for_test(SlotId::Carbon, "agy-carbon-dyn-h");
+
+        let md = "```bridge-plan\n{\"title\":\"Dynamic Helium Loop\",\"objective\":\"Update target.rs after confirming API\",\"complexity\":\"CX2\",\"risk_level\":\"RK1\",\"include_survey\":false,\"target_paths\":[\"target.rs\"],\"executor_slot\":\"neon\",\"verifier_slot\":\"carbon\"}\n```";
+        let (_, plan_opt) = extract_plan_from_markdown(md, &ws);
+        let (task, ops, _) = rt
+            .create_task_from_plan_proposal(
+                &plan_opt.expect("valid plan"),
+                "P-H1",
+                &ws,
+                true,
+                false,
+            )
+            .unwrap();
+        rt.set_slot_connected_for_test(SlotId::Codex, "codex-sol-dyn-h");
+        let task_id = task.task_id;
+        let impl_op = ops
+            .iter()
+            .find(|o| o.kind == orchestration::OperationKind::ImplementChange)
+            .cloned()
+            .expect("implement op exists");
+        for pred in ops.iter().filter(|o| impl_op.depends_on_ops.contains(&o.operation_id)) {
+            let hp = rt
+                .dispatch_orchestrated_operation_atomic(&pred.operation_id, false, false)
+                .expect("dispatch predecessor op");
+            rt.finalize_orchestrated_operation(
+                &hp.operation_id,
+                &hp.attempt_id,
+                adapters::TurnEndKind::Completed,
+                "Framed task prompt.".into(),
+                None,
+                None,
+                true,
+                hp.budget_reservation_id.as_deref(),
+            )
+            .expect("finalize predecessor op");
+        }
+        let h_exec = rt
+            .dispatch_orchestrated_operation_atomic(&impl_op.operation_id, false, false)
+            .expect("dispatch implement op");
+        let research_reply = "Need API confirmation before editing.\n[BRIDGE_V4_DIRECTIVE] {\"kind\":\"research_request\",\"summary\":\"Check target API contract\",\"body\":\"Verify return type contract for target.rs\",\"paths\":[\"target.rs\"]}";
+        let st_after_req = rt
+            .finalize_orchestrated_operation_with_zero_change_gate(
+                &h_exec.operation_id,
+                &h_exec.attempt_id,
+                adapters::TurnEndKind::Completed,
+                research_reply.into(),
+                None,
+                None,
+                true,
+                h_exec.budget_reservation_id.as_deref(),
+            )
+            .expect("finalize with research directive");
+        assert_eq!(st_after_req, orchestration::OperationState::Queued, "executor op must re-queue behind Helium survey");
+        let helium_id = format!("{}-HELIUM-01", impl_op.operation_id);
+        let snap1 = rt.snapshot();
+        let helium_op = snap1
+            .orchestration
+            .operations
+            .iter()
+            .find(|o| o.operation_id == helium_id)
+            .expect("dynamic Helium op spawned");
+        assert_eq!(helium_op.slot_id, SlotId::Agent6);
+        assert_eq!(helium_op.kind, orchestration::OperationKind::SurveyOrResearch);
+        let exec_after = snap1
+            .orchestration
+            .operations
+            .iter()
+            .find(|o| o.operation_id == impl_op.operation_id)
+            .unwrap();
+        assert!(exec_after.depends_on_ops.contains(&helium_id));
+
+        // Now complete Helium's survey -> marks ResearchRequest Handled + records ResearchResult
+        let h_hel = rt
+            .dispatch_orchestrated_operation_atomic(&helium_id, false, false)
+            .expect("dispatch dynamic Helium op");
+        let st_hel = rt
+            .finalize_orchestrated_operation(
+                &h_hel.operation_id,
+                &h_hel.attempt_id,
+                adapters::TurnEndKind::Completed,
+                "Confirmed API contract: ok() returns bool cleanly.".into(),
+                None,
+                None,
+                true,
+                h_hel.budget_reservation_id.as_deref(),
+            )
+            .expect("finalize Helium survey");
+        assert_eq!(st_hel, orchestration::OperationState::Completed);
+        let msgs = rt.v4_messages_for_task(&task_id, 20);
+        assert!(msgs.iter().any(|m| {
+            m.kind == orchestration::v4_department::AgentMessageKind::ResearchRequest
+                && m.delivery_state == orchestration::v4_department::MessageDeliveryState::Handled
+        }));
+        assert!(msgs.iter().any(|m| {
+            m.kind == orchestration::v4_department::AgentMessageKind::ResearchResult
+                && m.sender == orchestration::v4_department::DepartmentRole::Helium
+                && m.summary.contains("Confirmed API contract")
+        }));
+
+        // Resume executor op -> receives Helium verified fact in context block!
+        let h_resume = rt
+            .dispatch_orchestrated_operation_atomic(&impl_op.operation_id, false, false)
+            .expect("resume executor op after Helium completed");
+        assert!(
+            h_resume.prompt_text.contains("Confirmed API contract"),
+            "Resumed executor must receive Helium ResearchResult fact: {}",
+            h_resume.prompt_text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn v4_matrix_roles_delegation_and_inter_agent_research() {
         use crate::orchestration::v4_department::{
             AgentMessageKind, DelegatedActionClass, DepartmentRole, InternalPermissionRequest,
@@ -27702,7 +27877,7 @@ VERDICT: PASS",
         let t_open = std::time::Instant::now();
         let store = StateStore::open_at(tmp_db.clone()).expect("migrate real v10 -> v11");
         let open_ms = t_open.elapsed().as_millis();
-        assert_eq!(store.schema_version().unwrap(), 11);
+        assert_eq!(store.schema_version().unwrap(), 12);
 
         // Verify ZERO row loss on all core tables via raw SQL counts (load_* methods apply UI LIMITs)
         let raw_counts: (i64, i64, i64, i64, String) = {

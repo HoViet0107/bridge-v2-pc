@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use uuid::Uuid;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 11;
+pub const CURRENT_SCHEMA_VERSION: i64 = 12;
 pub const DEFAULT_MAX_RETAINED_JOURNAL_ROWS: usize = 2000;
 #[allow(dead_code)]
 pub const MAX_RETAINED_JOURNAL_ROWS: usize = DEFAULT_MAX_RETAINED_JOURNAL_ROWS;
@@ -1345,6 +1345,33 @@ impl StateStore {
             );
             CREATE INDEX IF NOT EXISTS idx_v4_attach_task
                 ON v4_attachment_manifests(task_id, created_at DESC);
+
+            -- V4.0 Final Hardening (Schema v12 — 100% additive): Durable Execution Checkpoints
+            -- & Structured Verification/Security Reports for crash recovery, handoff & QA audit.
+            CREATE TABLE IF NOT EXISTS v4_checkpoints (
+                checkpoint_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                step_id TEXT NOT NULL,
+                attempt_id TEXT NOT NULL DEFAULT '',
+                actor TEXT NOT NULL,
+                context_revision INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_v4_checkpoints_task_updated
+                ON v4_checkpoints(task_id, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS v4_verification_reports (
+                report_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                step_id TEXT NOT NULL,
+                verifier TEXT NOT NULL,
+                overall_verdict TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_v4_verif_reports_task
+                ON v4_verification_reports(task_id, created_at DESC);
 
             -- Performance indexes on hot tables (non-destructive, additive)
             CREATE INDEX IF NOT EXISTS idx_conv_msg_slot_id
@@ -7224,6 +7251,7 @@ impl StateStore {
             .collect())
     }
 
+    #[allow(dead_code)]
     pub fn upsert_v4_context_ack(
         &self,
         ack: &crate::orchestration::v4_department::ContextAckRecord,
@@ -7258,6 +7286,7 @@ impl StateStore {
             .collect())
     }
 
+    #[allow(dead_code)]
     pub fn upsert_v4_context_conflict(
         &self,
         rec: &crate::orchestration::v4_department::ContextConflictRecord,
@@ -7390,6 +7419,149 @@ impl StateStore {
             .query_map(params![limit.max(1) as i64], |r| r.get::<_, String>(0))
             .map_err(|e| format!("Failed mapping v4_attachment_manifests: {}", e))?;
         Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    #[allow(dead_code)]
+    pub fn load_v4_context_packages_for_task(
+        &self,
+        workflow_id: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::orchestration::v4_department::ContextPackage>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload_json FROM v4_context_packages
+                 WHERE workflow_id = ?1
+                 ORDER BY context_revision DESC LIMIT ?2",
+            )
+            .map_err(|e| format!("Failed querying v4_context_packages by task: {}", e))?;
+        let rows = stmt
+            .query_map(params![workflow_id, limit.max(1) as i64], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(|e| format!("Failed mapping v4_context_packages by task: {}", e))?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter_map(|j| serde_json::from_str(&j).ok())
+            .collect())
+    }
+
+    #[allow(dead_code)]
+    pub fn load_v4_agent_messages_for_task(
+        &self,
+        task_id: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::orchestration::v4_department::AgentMessageEnvelope>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload_json FROM v4_agent_messages
+                 WHERE task_id = ?1
+                 ORDER BY sent_at DESC LIMIT ?2",
+            )
+            .map_err(|e| format!("Failed querying v4_agent_messages by task: {}", e))?;
+        let rows = stmt
+            .query_map(params![task_id, limit.max(1) as i64], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(|e| format!("Failed mapping v4_agent_messages by task: {}", e))?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter_map(|j| serde_json::from_str(&j).ok())
+            .collect())
+    }
+
+    pub fn upsert_v4_checkpoint(
+        &self,
+        cp: &crate::orchestration::v4_department::StructuredCheckpoint,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        let json = serde_json::to_string(cp).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO v4_checkpoints
+             (checkpoint_id, task_id, step_id, attempt_id, actor, context_revision, payload_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(checkpoint_id) DO UPDATE SET
+               attempt_id = excluded.attempt_id,
+               context_revision = excluded.context_revision,
+               payload_json = excluded.payload_json,
+               updated_at = excluded.updated_at",
+            params![
+                cp.checkpoint_id,
+                cp.workflow_id,
+                cp.step_id,
+                cp.attempt_id,
+                cp.actor.as_str(),
+                cp.context_revision as i64,
+                json,
+                cp.updated_at,
+            ],
+        )
+        .map_err(|e| format!("Failed upserting v4_checkpoints: {}", e))?;
+        Ok(())
+    }
+
+    pub fn load_v4_checkpoints(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::orchestration::v4_department::StructuredCheckpoint>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM v4_checkpoints ORDER BY updated_at DESC LIMIT ?1")
+            .map_err(|e| format!("Failed querying v4_checkpoints: {}", e))?;
+        let rows = stmt
+            .query_map(params![limit.max(1) as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed mapping v4_checkpoints: {}", e))?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter_map(|j| serde_json::from_str(&j).ok())
+            .collect())
+    }
+
+    pub fn upsert_v4_verification_report(
+        &self,
+        rep: &crate::orchestration::v4_department::StructuredVerificationReport,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        let json = serde_json::to_string(rep).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO v4_verification_reports
+             (report_id, task_id, step_id, verifier, overall_verdict, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(report_id) DO UPDATE SET
+               overall_verdict = excluded.overall_verdict,
+               payload_json = excluded.payload_json",
+            params![
+                rep.report_id,
+                rep.task_id,
+                rep.step_id,
+                rep.verifier.as_str(),
+                format!("{:?}", rep.overall_verdict),
+                json,
+                rep.created_at,
+            ],
+        )
+        .map_err(|e| format!("Failed upserting v4_verification_reports: {}", e))?;
+        Ok(())
+    }
+
+    pub fn load_v4_verification_reports(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::orchestration::v4_department::StructuredVerificationReport>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload_json FROM v4_verification_reports ORDER BY created_at DESC LIMIT ?1",
+            )
+            .map_err(|e| format!("Failed querying v4_verification_reports: {}", e))?;
+        let rows = stmt
+            .query_map(params![limit.max(1) as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed mapping v4_verification_reports: {}", e))?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter_map(|j| serde_json::from_str(&j).ok())
+            .collect())
     }
 }
 

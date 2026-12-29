@@ -1618,14 +1618,19 @@ impl OrchestrationEngine {
         let eff_step_mode =
             plan::resolve_effective_step_mode(raw_step_mode, &task.title, &task.objective);
 
-        // Optional Op: SurveyOrResearch (read-only) — skipped when primary op itself is diagnostic
+        // Optional Op: SurveyOrResearch (read-only) — V4.0 §3 routes surveys to Helium (`Agent6`) when available.
         if include_survey && eff_step_mode != "diagnostic" {
             let op_s_id = format!("OP-{}-0{}", &task_id[5..], seq);
+            let survey_slot = if !executor_slot.is_orchestrator_slot() {
+                SlotId::Agent6
+            } else {
+                executor_slot
+            };
             let step_obj = next_step_hint(
                 &mut step_hint_idx,
                 format!(
                     "{} khảo sát chỉ-đọc các tệp [{}] để xác định chính xác vị trí và ràng buộc trước khi sửa.",
-                    executor_slot.display_name(),
+                    survey_slot.display_name(),
                     target_list_short
                 ),
             );
@@ -1634,7 +1639,7 @@ impl OrchestrationEngine {
                 task_id: task_id.clone(),
                 assignment_id: String::new(),
                 kind: OperationKind::SurveyOrResearch,
-                slot_id: executor_slot,
+                slot_id: survey_slot,
                 role: AgentRole::Researcher,
                 state: OperationState::Queued,
                 waiting_reason: None,
@@ -2647,9 +2652,12 @@ impl OrchestrationEngine {
         });
 
         // HG-05: Next agent eligibility + Separation of Duties + Flexible clear gate + Reassessment & Budget gates
+        // V4.0 §3: Helium (`SlotId::Agent6`) IS eligible for read-only `SurveyOrResearch`, NEVER write/verify!
         let mut hg05_err: Option<String> = None;
-        if !op.slot_id.is_workflow_slot() {
-            hg05_err = Some("Agent 6 cannot execute workflow operations (ad-hoc User/Codex only).".into());
+        if !op.slot_id.is_workflow_slot()
+            && !(op.slot_id == SlotId::Agent6 && op.kind == OperationKind::SurveyOrResearch)
+        {
+            hg05_err = Some("Helium (Agent 6) chỉ được phép khảo sát chỉ-đọc (SurveyOrResearch), không được ghi mã hoặc nghiệm thu độc lập.".into());
         } else if slot_op_state == SlotOperationState::Unknown {
             hg05_err = Some(format!(
                 "Target slot '{}' is in UnknownOperation state; reconcile before dispatch.",
@@ -3480,8 +3488,9 @@ impl OrchestrationEngine {
         })
     }
 
-    /// Returns true if `task_id` has a DA3-`Approved` `modify_task_target_scope` record that has
+    /// Returns true if `task_id` has a user DA3-`Approved` `modify_task_target_scope` record that has
     /// NOT yet been explicitly consumed by the user clicking `"Chạy bước sửa"`.
+    /// Host-verified `ApprovalActor::SolDelegatedPolicy` records never stall `HG-06`.
     pub fn has_approved_unconsumed_scope_expansion(
         governance: &GovernanceEngine,
         task_id: &str,
@@ -3490,7 +3499,7 @@ impl OrchestrationEngine {
             a.action_kind == "modify_task_target_scope"
                 && a.status == crate::governance::ApprovalStatus::Approved
                 && a.task_id == task_id
-                && !a.decision_note.contains("[V4_DELEGATED_SOL]")
+                && !crate::governance::ApprovalActor::from_str(&a.granted_by).is_sol_delegated()
         })
     }
 

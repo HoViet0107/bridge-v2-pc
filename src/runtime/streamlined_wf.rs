@@ -172,7 +172,11 @@ fn parse_carbon_acceptance_verdict(report_text: &str) -> Option<&'static str> {
             let rest = clean.trim_start_matches("VERDICT:").trim();
             if rest.starts_with("PASS") {
                 return Some("passed");
-            } else if rest.starts_with("FAIL") || rest.starts_with("BLOCKED") {
+            } else if rest.starts_with("BLOCKED") {
+                return Some("blocked");
+            } else if rest.starts_with("UNVERIFIED") {
+                return Some("unverified");
+            } else if rest.starts_with("FAIL") {
                 return Some("failed");
             }
         }
@@ -4013,6 +4017,28 @@ impl RuntimeManager {
                     store_t.title = fixed_title;
                     store_t.depends_on = new_t.depends_on.clone();
                 }
+                // V4.0 §4.1 & §7.3: Record new requirement version + active goal delegation for replanned steps!
+                let _ = crate::runtime::v4_router::record_requirement_change_locked(
+                    &mut g,
+                    &self.store,
+                    &new_t.project_id,
+                    &new_t.task_id,
+                    &new_t.objective,
+                    &new_t.title,
+                    vec![new_t.objective.clone()],
+                );
+                let _ = crate::runtime::v4_router::create_delegation_and_initial_context_locked(
+                    &mut g,
+                    &self.store,
+                    &new_t.project_id,
+                    &new_t.workspace_path,
+                    &new_t.task_id,
+                    &new_t.objective,
+                    &new_t.title,
+                    vec![new_t.objective.clone()],
+                    true,
+                    vec![],
+                );
                 prev_dep = Some(new_t.task_id.clone());
             }
 
@@ -5749,10 +5775,20 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
                         .clone()
                         .unwrap_or_else(|| "Lượt kiểm thử nghiệm thu chưa hoàn tất hoặc bị lỗi.".into()),
                 )
+            } else if parsed_verdict == Some("blocked") {
+                (
+                    "blocked".to_string(),
+                    "Carbon báo bị chặn môi trường/quyền khi kiểm thử thực tế — xem báo cáo chi tiết bên dưới.".to_string(),
+                )
+            } else if parsed_verdict == Some("unverified") {
+                (
+                    "needs_review".to_string(),
+                    "Carbon chưa thể xác minh đủ điều kiện thực tế (UNVERIFIED) — xem báo cáo và bằng chứng còn thiếu bên dưới.".to_string(),
+                )
             } else if parsed_verdict == Some("failed") {
                 (
                     "failed".to_string(),
-                    "Carbon báo lỗi hoặc bị chặn trong quá trình kiểm thử thực tế — xem báo cáo chi tiết bên dưới.".to_string(),
+                    "Carbon báo lỗi trong quá trình kiểm thử thực tế — xem báo cáo chi tiết bên dưới.".to_string(),
                 )
             } else if parsed_verdict == Some("passed") && substantive {
                 (
@@ -5965,6 +6001,42 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
     /// - Phase 2 (Per-workspace commit mutex, NO `self.inner` lock): fresh uncached live Git probe,
     ///   brief re-verification lock, and live selective Git commit.
     /// - Phase 3 (Brief apply lock + unlocked SQLite + `emit()`): record commit hash & journal safely.
+    #[cfg(test)]
+    pub(crate) fn seed_luna_available_for_test(&self) {
+        let mut g = self.inner.lock().unwrap();
+        let avail = g
+            .snapshot
+            .codex_env
+            .availability
+            .get_or_insert_with(|| crate::adapters::RuntimeAvailability {
+                provider: crate::adapters::ProviderKind::Codex,
+                available: true,
+                executable: "codex".to_string(),
+                version: Some("test".to_string()),
+                auth_summary: None,
+                capabilities_summary: None,
+                available_models: Vec::new(),
+                daemon_running: false,
+                desktop_processes_detected: false,
+                warning: None,
+                error: None,
+            });
+        avail.available = true;
+        let luna_id = crate::orchestration::v4_department::LUNA_COMMIT_MODEL_ID;
+        if !avail
+            .available_models
+            .iter()
+            .any(|m| m.id.eq_ignore_ascii_case(luna_id))
+        {
+            avail.available_models.push(crate::adapters::ModelOption {
+                id: luna_id.to_string(),
+                display_name: "GPT-6 Luna".to_string(),
+                supported_efforts: vec!["low".to_string()],
+                default_effort: Some("low".to_string()),
+            });
+        }
+    }
+
     pub fn streamlined_execute_designated_commit(
         &self,
         task_id: &str,
@@ -5985,25 +6057,36 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
                 || matches!(t.state, TaskState::Completed | TaskState::Accepted)
         };
 
-        // Phase 0 (V4.0 §11): Fail closed if Codex runtime was probed and `gpt-6-luna` (`low`) is missing.
+        // Phase 0 (V4.0 §11): Fail closed if Codex runtime is unprobed OR lacks exact `gpt-6-luna` (`low`).
+        // Transition to non-blocking `WaitingCommit` ("Chờ lưu phiên bản") instead of failing other workflows!
         {
-            let g = self.inner.lock().unwrap();
-            if let Some(avail) = g.snapshot.codex_env.availability.as_ref() {
-                let has_luna = avail.available
-                    && avail.available_models.iter().any(|m| {
-                        let id_l = m.id.trim().to_ascii_lowercase();
-                        let is_luna = id_l == crate::orchestration::v4_department::LUNA_COMMIT_MODEL_ID;
-                        let low_ok = m.supported_efforts.is_empty()
-                            || m.supported_efforts
-                                .iter()
-                                .any(|e| e.eq_ignore_ascii_case("low"));
-                        is_luna && low_ok
-                    });
-                if !has_luna {
-                    drop(g);
-                    let msg = "Chờ lưu phiên bản: runtime hiện chưa có model bắt buộc 'gpt-6-luna' (effort: low). Không tự chuyển sang model khác.";
-                    return Err(msg.to_string());
-                }
+            let mut g = self.inner.lock().unwrap();
+            let has_luna = g
+                .snapshot
+                .codex_env
+                .availability
+                .as_ref()
+                .is_some_and(|avail| {
+                    avail.available
+                        && avail.available_models.iter().any(|m| {
+                            let id_l = m.id.trim().to_ascii_lowercase();
+                            let is_luna = id_l == crate::orchestration::v4_department::LUNA_COMMIT_MODEL_ID;
+                            let low_ok = m.supported_efforts.is_empty()
+                                || m.supported_efforts
+                                    .iter()
+                                    .any(|e| e.eq_ignore_ascii_case(crate::orchestration::v4_department::LUNA_COMMIT_EFFORT));
+                            is_luna && low_ok
+                        })
+                });
+            if !has_luna {
+                g.snapshot.v31.code_preservation.insert(
+                    resolved_tid.clone(),
+                    crate::orchestration::v31_hardening::CodePreservationStatus::WaitingCommit,
+                );
+                g.sync_orchestration_snapshot();
+                drop(g);
+                let msg = "Chờ lưu phiên bản: runtime hiện chưa xác minh có model bắt buộc 'gpt-6-luna' (effort: low). Không tự chuyển sang model khác.";
+                return Err(self.record_streamlined_commit_error(&resolved_tid, msg.to_string()));
             }
         }
 
@@ -6089,11 +6172,30 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
         let (designated_files, _, _, _) =
             probe_designated_git_changes_live_for_commit(&ws_path, &scope_targets);
         if designated_files.is_empty() {
+            drop(_ws_guard);
             return Err(self.record_streamlined_commit_error(
                 &target_tid,
                 "Không còn thay đổi mã nguồn mới nào trong các tệp chỉ định cần commit (tệp đã khớp HEAD hoặc đã nằm trong .gitignore)."
                     .into(),
             ));
+        }
+
+        // Deterministic pre-commit fingerprint check against `v31_commit_journal` (idempotent retries!).
+        let pre_head = crate::runtime::v4_router::probe_live_git_repo_state(&ws_path).0;
+        let cand_fp = format!(
+            "designated-{}-{}-{}",
+            target_tid,
+            &pre_head[..pre_head.len().min(12)],
+            crate::orchestration::workspace::sha256_bytes(
+                format!("{}\n{}", designated_files.join("\n"), commit_msg).as_bytes()
+            )
+            .chars()
+            .take(12)
+            .collect::<String>()
+        );
+        if let Ok(Some(existing_sha)) = self.store.v31_find_commit_journal(&cand_fp, &cand_fp) {
+            drop(_ws_guard);
+            return Ok(existing_sha);
         }
 
         // Re-verify task authority & absence of active write lock right before invoking `git commit`
@@ -6113,6 +6215,7 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
             }
         };
         if let Some(err) = reverify_err {
+            drop(_ws_guard);
             return Err(self.record_streamlined_commit_error(&target_tid, err));
         }
 
@@ -6164,10 +6267,10 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
         let _ = self.store.v31_insert_commit_journal(
             &commit_sha,
             &target_tid,
-            &format!("designated-{}-{}", target_tid, short_sha),
+            &cand_fp,
             &commit_sha,
-            &format!("designated-{}", Uuid::new_v4().simple()),
-            "pc",
+            &cand_fp,
+            "pc_or_web",
             Utc::now().timestamp_millis(),
         );
         self.v31_record_project_context_event(
@@ -7070,6 +7173,7 @@ mod tests {
         );
 
         // User clicks 1 button: `Lưu code (Luna Commit)`
+        rt.seed_luna_available_for_test();
         let commit_sha = rt
             .streamlined_execute_designated_commit("TASK-CMT1", Some(sugg.commit_message.clone()))
             .expect("Luna selective commit must succeed cleanly without USER_STAGED_INDEX_PRESENT");
@@ -7231,6 +7335,7 @@ mod tests {
         )
         .unwrap();
 
+        rt.seed_luna_available_for_test();
         let err = rt
             .streamlined_execute_designated_commit("TASK-TRAP1", None)
             .expect_err("failing pre-commit hook must fail commit cleanly");
@@ -7683,6 +7788,7 @@ mod tests {
             db_path,
         );
 
+        rt.seed_luna_available_for_test();
         let rev0 = rt.store.v31_get_domain_revision("workflow").unwrap_or(1);
         let r1 = ctrl.execute_mobile_command(
             "dev-test",
@@ -7932,6 +8038,7 @@ mod tests {
             g.sync_orchestration_snapshot();
         }
 
+        rt.seed_luna_available_for_test();
         let sha = rt
             .streamlined_execute_designated_commit("TASK-GC1", None)
             .expect("group commit should succeed");
@@ -7998,6 +8105,7 @@ mod tests {
             db_path,
         );
 
+        rt.seed_luna_available_for_test();
         let rev0 = rt.store.v31_get_domain_revision("workflow").unwrap_or(1);
         // Perform one valid command to establish baseline seq_id and rev1
         let r_ok = ctrl.execute_mobile_command(
@@ -8126,6 +8234,7 @@ mod tests {
         }
 
         // Case 1: `!has_unrelated_staged` fast path
+        rt.seed_luna_available_for_test();
         let sha1 = rt
             .streamlined_execute_designated_commit("TASK-IGN1", Some("fix: tracked script test".into()))
             .expect("tracked file inside /scripts/ must commit cleanly via git add -u");
@@ -8597,6 +8706,7 @@ mod tests {
         assert_eq!(cs.deleted_files, vec!["src/legacy_capcut.ts".to_string()]);
         assert!(!cs.designated_files.iter().any(|p| p.contains(".bridge")));
 
+        rt.seed_luna_available_for_test();
         let sha = rt
             .streamlined_execute_designated_commit("TASK-DEL1", Some("chore: remove legacy capcut".into()))
             .expect("Luna Commit must commit the approved single-file deletion cleanly");

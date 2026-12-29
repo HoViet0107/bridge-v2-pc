@@ -29,9 +29,15 @@ pub struct ClientPresenceRecord {
 
 impl ClientPresenceRecord {
     pub fn is_actively_used(&self, now_ms: i64) -> bool {
-        self.visible
-            && (now_ms.saturating_sub(self.last_heartbeat_ms) <= PRESENCE_ACTIVE_TTL_MS)
-            && (self.focused || now_ms.saturating_sub(self.last_input_ms) <= PRESENCE_ACTIVE_TTL_MS)
+        if !self.visible || now_ms.saturating_sub(self.last_heartbeat_ms) > PRESENCE_ACTIVE_TTL_MS {
+            return false;
+        }
+        // Desktop PC window must be actively focused; Web/mobile requires focus OR recent input (< 15s).
+        if self.surface == "pc" {
+            self.focused
+        } else {
+            self.focused || now_ms.saturating_sub(self.last_input_ms) <= 15_000
+        }
     }
 }
 
@@ -94,6 +100,10 @@ impl PresenceAndNotificationRouter {
                 ) -> u32;
                 fn IsIconic(hwnd: *mut std::ffi::c_void) -> i32;
             }
+            let minimized = unsafe {
+                let hwnd = GetForegroundWindow();
+                hwnd.is_null() || IsIconic(hwnd) != 0
+            };
             let focused = unsafe {
                 let hwnd = GetForegroundWindow();
                 if hwnd.is_null() || IsIconic(hwnd) != 0 {
@@ -104,16 +114,20 @@ impl PresenceAndNotificationRouter {
                     pid == std::process::id()
                 }
             };
-            if focused {
-                self.update_client_presence(ClientPresenceRecord {
-                    device_id: "pc-native".to_string(),
-                    surface: "pc".to_string(),
-                    visible: true,
-                    focused: true,
-                    last_heartbeat_ms: now_ms,
-                    last_input_ms: self.pc_last_input_ms.load(Ordering::Relaxed).max(now_ms),
-                });
-            }
+            // Always update `"pc-native"` presence (even when unfocused/minimized!) so Alt-Tab/minimize
+            // immediately stops suppressing sound/external ntfy notifications (V4.0 §14, N02/N04).
+            self.update_client_presence(ClientPresenceRecord {
+                device_id: "pc-native".to_string(),
+                surface: "pc".to_string(),
+                visible: !minimized && focused,
+                focused,
+                last_heartbeat_ms: now_ms,
+                last_input_ms: if focused {
+                    self.pc_last_input_ms.load(Ordering::Relaxed).max(now_ms)
+                } else {
+                    0
+                },
+            });
             focused
         }
         #[cfg(not(windows))]
@@ -148,6 +162,7 @@ impl PresenceAndNotificationRouter {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_toast_acknowledged(&self, event_id: &str) -> bool {
         self.acked_toasts.lock().unwrap().contains(event_id)
     }

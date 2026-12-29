@@ -562,7 +562,7 @@ pub fn resolve_survey_target_slot(
             }
         }
         _ => {
-            for &sid in &[SlotId::Hydrogen, SlotId::Agent6] {
+            for &sid in &[SlotId::Agent6, SlotId::Hydrogen] {
                 let s = snap.slot(sid);
                 if s.connection_state == SlotConnectionState::Connected
                     && s.operation_state == SlotOperationState::Idle
@@ -570,7 +570,7 @@ pub fn resolve_survey_target_slot(
                     return Ok(sid);
                 }
             }
-            for &sid in &[SlotId::Hydrogen, SlotId::Agent6] {
+            for &sid in &[SlotId::Agent6, SlotId::Hydrogen] {
                 if snap.slot(sid).connection_state == SlotConnectionState::Connected {
                     return Ok(sid);
                 }
@@ -4839,15 +4839,39 @@ Nếu người dùng yêu cầu lập kế hoạch (```bridge-plan ...```), luô
         }
         let defects = self.store.v31_list_open_defects(workflow_id, step_id)?;
         let evs = self.store.v31_list_evidence_for_step(workflow_id, step_id)?;
-        if !live_digests.is_empty() {
-            let _ = self.v31_refresh_quality_reports_validity(workflow_id, live_digests);
+        let computed_digests: BTreeMap<String, String> = if live_digests.is_empty() {
+            let task_opt = {
+                let g = self.inner.lock().unwrap();
+                g.orchestration
+                    .task(step_id)
+                    .or_else(|| g.orchestration.task(workflow_id))
+                    .map(|t| (t.workspace_path.clone(), t.target_paths.clone()))
+            };
+            let mut m = BTreeMap::new();
+            if let Some((ws, paths)) = task_opt {
+                if !ws.trim().is_empty() {
+                    for rel in paths {
+                        let abs = std::path::Path::new(&ws).join(&rel);
+                        if let Ok(bytes) = std::fs::read(&abs) {
+                            let sha = crate::runtime::chat_images::sha256_hex_bytes(&bytes);
+                            m.insert(rel.replace('\\', "/"), sha);
+                        }
+                    }
+                }
+            }
+            m
+        } else {
+            live_digests.clone()
+        };
+        if !computed_digests.is_empty() {
+            let _ = self.v31_refresh_quality_reports_validity(workflow_id, &computed_digests);
         }
         let verdict = {
             let g = self.inner.lock().unwrap();
             evaluate_step_recheck(
                 &defects,
                 &evs,
-                live_digests,
+                &computed_digests,
                 &g.snapshot.v31.explicitly_invalidated_evidence,
             )
         };
@@ -4907,20 +4931,81 @@ Nếu người dùng yêu cầu lập kế hoạch (```bridge-plan ...```), luô
         step_id: &str,
     ) -> Result<V31FlowcardReadOnlyAnswer, String> {
         let defects = self.store.v31_list_open_defects(workflow_id, step_id)?;
-        let text = if !defects.is_empty() {
-            defects
+        let runtime_diag = {
+            let g = self.inner.lock().unwrap();
+            let tid = if !step_id.trim().is_empty() && g.orchestration.task(step_id).is_some() {
+                step_id
+            } else {
+                workflow_id
+            };
+            let task_blk = g
+                .orchestration
+                .task(tid)
+                .map(|t| (t.state, t.blocker_reason.clone(), t.reassessment_required));
+            let ops_summary: Vec<String> = g
+                .orchestration
+                .operations_for_task(tid)
                 .iter()
-                .map(|d| format!("{} ({}): {}", d.defect_code, d.path, d.message))
-                .collect::<Vec<_>>()
-                .join(" | ")
+                .rev()
+                .take(4)
+                .filter(|o| {
+                    !o.blocker_reason.trim().is_empty()
+                        || matches!(
+                            o.state,
+                            crate::orchestration::OperationState::Failed
+                                | crate::orchestration::OperationState::Blocked
+                                | crate::orchestration::OperationState::Cancelled
+                                | crate::orchestration::OperationState::Unknown
+                        )
+                })
+                .map(|o| {
+                    format!(
+                        "{} ({}) -> {}{}",
+                        o.operation_id,
+                        o.kind.short_label(),
+                        o.state.label(),
+                        if o.blocker_reason.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {}", o.blocker_reason.trim())
+                        }
+                    )
+                })
+                .collect();
+            (task_blk, ops_summary)
+        };
+        let (has_diag, text) = if !defects.is_empty() {
+            (
+                true,
+                defects
+                    .iter()
+                    .map(|d| format!("{} ({}): {}", d.defect_code, d.path, d.message))
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+            )
+        } else if !runtime_diag.1.is_empty() {
+            (true, format!("Phân tích nguyên nhân từ các lượt gần nhất: {}", runtime_diag.1.join(" | ")))
+        } else if let Some((st, blk, reass_req)) = runtime_diag.0 {
+            let detail = if !blk.trim().is_empty() {
+                blk
+            } else if reass_req {
+                "Cần đánh giá lại kế hoạch (reassessment required).".to_string()
+            } else {
+                String::new()
+            };
+            if !detail.is_empty() {
+                (true, format!("Trạng thái bước {:?}: {}", st, detail))
+            } else {
+                (false, "Chưa ghi nhận lỗi bền vững trong sổ lỗi. Kiểm tra nhật ký lượt thực thi, trạng thái quyền hoặc kết quả Auto Mode.".to_string())
+            }
         } else {
-            "Chưa ghi nhận lỗi bền vững trong sổ lỗi. Kiểm tra nhật ký lượt thực thi, trạng thái quyền hoặc kết quả Auto Mode.".to_string()
+            (false, "Chưa ghi nhận lỗi bền vững trong sổ lỗi. Kiểm tra nhật ký lượt thực thi, trạng thái quyền hoặc kết quả Auto Mode.".to_string())
         };
         let ans = V31FlowcardReadOnlyAnswer {
             workflow_id: workflow_id.to_string(),
             step_id: step_id.to_string(),
             kind: "rca".into(),
-            verdict: if defects.is_empty() { "no_recorded_defect" } else { "root_cause_found" }.into(),
+            verdict: if has_diag { "root_cause_found" } else { "no_recorded_defect" }.into(),
             text,
             created_at_ms: Utc::now().timestamp_millis(),
         };
@@ -5813,7 +5898,23 @@ impl RuntimeManager {
             }
             #[cfg(not(test))]
             {
-                String::new()
+                // V4.0 §9: Perform a real lightweight read-only host condition probe instead of returning `""`!
+                let (live_head, live_dirty) =
+                    crate::runtime::v4_router::probe_live_git_repo_state(&ws_path);
+                let ws_ok = std::path::Path::new(&ws_path).is_dir();
+                let mut probe_parts = Vec::new();
+                probe_parts.push(format!("workspace_ok={}", ws_ok));
+                if !live_head.is_empty() {
+                    probe_parts.push(format!("head={}", &live_head[..live_head.len().min(12)]));
+                }
+                probe_parts.push(format!("dirty_count={}", live_dirty.len()));
+                let any_target_exists = targets.iter().any(|p| {
+                    let cand = std::path::Path::new(&ws_path).join(p);
+                    cand.exists()
+                });
+                probe_parts.push(format!("target_accessible={}", any_target_exists));
+                probe_parts.push(format!("checked_at_ms={}", Utc::now().timestamp_millis()));
+                probe_parts.join(" ")
             }
         };
 
@@ -5877,6 +5978,14 @@ impl RuntimeManager {
             };
 
             // Respect rejected permissions strictly: never silently clear & resume without new approval!
+            let now_ms_cp = now.timestamp_millis();
+            let active_del_active = g
+                .v4
+                .active_delegation_for_task(&tid, now_ms_cp)
+                .is_some();
+            if active_del_active && cp.blocker_category == Some(BlockerCategory::WaitingPermission) && !has_rejected_perm {
+                // Delegation active and user has NOT rejected permission -> Sol broker handles it cleanly
+            }
             if has_rejected_perm && cp.blocker_category == Some(BlockerCategory::WaitingPermission) {
                 let mut upd = cp.clone();
                 upd.last_probe_summary = if probe_text.trim().is_empty() {

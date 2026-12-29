@@ -3362,6 +3362,9 @@ impl MobileSyncController {
         }
 
         ws_closed.store(true, Ordering::SeqCst);
+        if let Some(p) = crate::SHARED_PRESENCE_ROUTER.get() {
+            p.remove_client_presence(&device_id);
+        }
         self.condvar.notify_all();
         if let Ok(w) = writer.lock() {
             let _ = w.shutdown(Shutdown::Both);

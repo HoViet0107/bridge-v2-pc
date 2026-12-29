@@ -98,6 +98,7 @@ impl DepartmentRole {
         matches!(self, DepartmentRole::Helium | DepartmentRole::Carbon)
     }
 
+    #[allow(dead_code)]
     pub fn required_model_id(self) -> Option<&'static str> {
         match self {
             DepartmentRole::Sol => Some(SOL_MODEL_ID),
@@ -544,8 +545,14 @@ pub fn evaluate_internal_permission_policy(
             denied.push(raw_p.clone());
             continue;
         }
-        let in_ws = is_relative_safe_path(raw_p)
-            || is_path_strictly_within(&del.canonical_workspace, raw_p);
+        let in_ws = if !del.canonical_workspace.is_empty() {
+            crate::governance::paths_within_workspace(
+                &del.canonical_workspace,
+                std::slice::from_ref(raw_p),
+            )
+        } else {
+            is_relative_safe_path(raw_p)
+        };
         let in_extra_read = req.action_class == DelegatedActionClass::CrossRepoReadOnly
             && del.authorizes_extra_read(raw_p, now_ms);
         if in_ws || in_extra_read {
@@ -620,11 +627,8 @@ pub fn evaluate_internal_permission_policy(
 }
 
 pub fn normalize_canonical_key(raw: &str) -> String {
-    raw.trim()
-        .trim_start_matches(r"\\?\")
+    crate::governance::normalize_workspace_path_canonical(raw)
         .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
 }
 
 pub fn is_relative_safe_path(raw: &str) -> bool {
@@ -645,18 +649,28 @@ pub fn has_parent_traversal(raw: &str) -> bool {
         .any(|seg| seg == "..")
 }
 
-/// Checks segment-boundary containment AND rejects `..` traversal (prevents `proj` matching `proj-secret`).
+/// Checks real filesystem canonical segment-boundary containment via `governance::paths_within_workspace`
+/// (resolving Windows 8.3 short paths, NTFS junctions, symlinks, and `\\?\` / `\\?\UNC\` prefixes;
+/// fails closed on broken/escaping reparse points and `..` traversal).
 pub fn is_path_strictly_within(root: &str, candidate: &str) -> bool {
-    let norm_root = normalize_canonical_key(root);
-    if norm_root.is_empty() || has_parent_traversal(candidate) {
+    let root_trim = root.trim();
+    let cand_trim = candidate.trim();
+    if root_trim.is_empty() || cand_trim.is_empty() || has_parent_traversal(cand_trim) {
         return false;
     }
-    let norm_cand = normalize_canonical_key(candidate);
-    if norm_cand == norm_root {
+    if !crate::governance::paths_within_workspace(root_trim, &[cand_trim.to_string()]) {
+        return false;
+    }
+    // Reject relative-only lexical pass when caller passed a relative path against a non-existent root
+    if is_relative_safe_path(cand_trim) && !std::path::Path::new(root_trim).exists() {
         return true;
     }
-    let prefix = format!("{}/", norm_root);
-    norm_cand.starts_with(&prefix)
+    let norm_root = normalize_canonical_key(root_trim);
+    let norm_cand = normalize_canonical_key(cand_trim);
+    if is_relative_safe_path(cand_trim) {
+        return true;
+    }
+    norm_cand == norm_root || norm_cand.starts_with(&format!("{}/", norm_root))
 }
 
 pub fn is_sensitive_path(raw: &str) -> bool {
@@ -684,6 +698,7 @@ pub fn is_sensitive_path(raw: &str) -> bool {
 // 3. 7-LAYER CONTEXT MANAGER (§7)
 // ============================================================================
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextLayer {
@@ -949,6 +964,7 @@ pub struct ContextAckRecord {
 }
 
 /// Validates whether a returned actor ACK matches the expected revisions (§7.3).
+#[allow(dead_code)]
 pub fn validate_context_ack(
     expected_ctx_rev: u64,
     expected_req_rev: u64,
@@ -1094,6 +1110,7 @@ impl AgentMessageKind {
         }
     }
 
+    #[allow(dead_code)]
     pub fn from_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "assignment" => Some(Self::Assignment),
@@ -1145,6 +1162,7 @@ impl MessageDeliveryState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn from_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "dispatched" => Self::Dispatched,
@@ -1231,8 +1249,23 @@ pub fn strip_untrusted_authority_claims(raw: &str) -> String {
 }
 
 /// Parses structured agent requests emitted inside an authenticated agent's response.
-/// Never elevates privileges or honors `[SYSTEM]`/`[ADMIN]` claims inside quoted content.
+/// Supports preferred JSON single-line `[BRIDGE_V4_DIRECTIVE] {...}` (handles paths with spaces & Unicode)
+/// plus legacy `[RESEARCH_REQUEST]` / `[PERMISSION_REQUEST]` / etc. lines with quoted-path extraction.
+/// Never elevates privileges or honors `[SYSTEM]`/`[ADMIN]` claims inside quoted/fenced content.
 pub fn parse_agent_protocol_directives(raw_body: &str) -> Vec<ParsedAgentDirective> {
+    #[derive(Deserialize)]
+    struct JsonDirective {
+        kind: String,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        question: String,
+        #[serde(default)]
+        paths: Vec<String>,
+    }
+
     let mut out = Vec::new();
     let markers: [(&str, AgentMessageKind); 5] = [
         ("[RESEARCH_REQUEST]", AgentMessageKind::ResearchRequest),
@@ -1272,6 +1305,61 @@ pub fn parse_agent_protocol_directives(raw_body: &str) -> Vec<ParsedAgentDirecti
             // Quoted/fenced blocks are untrusted data, never directives.
             continue;
         }
+        if let Some(json_rest) = trimmed.strip_prefix("[BRIDGE_V4_DIRECTIVE]") {
+            if let Ok(parsed) = serde_json::from_str::<JsonDirective>(json_rest.trim()) {
+                let kind_opt = match parsed.kind.trim().to_ascii_lowercase().as_str() {
+                    "research_request" => Some(AgentMessageKind::ResearchRequest),
+                    "context_request" => Some(AgentMessageKind::ContextRequest),
+                    "permission_request" => Some(AgentMessageKind::PermissionRequest),
+                    "blocker" | "blocker_report" => Some(AgentMessageKind::Blocker),
+                    "product_decision_request" | "product_decision" => {
+                        Some(AgentMessageKind::ProductDecisionRequest)
+                    }
+                    _ => None,
+                };
+                if let Some(kind) = kind_opt {
+                    let body_raw = if !parsed.body.trim().is_empty() {
+                        parsed.body
+                    } else if !parsed.question.trim().is_empty() {
+                        parsed.question
+                    } else {
+                        parsed.summary.clone()
+                    };
+                    let cleaned = strip_untrusted_authority_claims(body_raw.trim());
+                    let summary_clean = strip_untrusted_authority_claims(
+                        if !parsed.summary.trim().is_empty() {
+                            parsed.summary.trim()
+                        } else {
+                            cleaned.trim()
+                        },
+                    );
+                    if !cleaned.trim().is_empty() || !summary_clean.trim().is_empty() {
+                        let clean_paths: Vec<String> = parsed
+                            .paths
+                            .into_iter()
+                            .map(|p| p.trim().to_string())
+                            .filter(|p| {
+                                !p.is_empty()
+                                    && p.len() <= 260
+                                    && !p.starts_with("http://")
+                                    && !p.starts_with("https://")
+                            })
+                            .collect();
+                        out.push(ParsedAgentDirective {
+                            kind,
+                            summary: summary_clean.chars().take(180).collect(),
+                            body: if cleaned.trim().is_empty() {
+                                summary_clean
+                            } else {
+                                cleaned
+                            },
+                            paths: clean_paths,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
         for (marker, kind) in markers {
             if let Some(rest) = trimmed.strip_prefix(marker) {
                 let cleaned = strip_untrusted_authority_claims(rest.trim());
@@ -1292,12 +1380,48 @@ pub fn parse_agent_protocol_directives(raw_body: &str) -> Vec<ParsedAgentDirecti
 
 fn extract_directive_paths(text: &str) -> Vec<String> {
     let mut paths = Vec::new();
-    for tok in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '`' | '"' | '\'')) {
+    // 1. Extract quoted paths first so Windows paths containing spaces/Unicode stay intact.
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    let mut unquoted = String::with_capacity(text.len());
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '"' || ch == '\'' || ch == '`' {
+            let quote = ch;
+            i += 1;
+            let mut inner = String::new();
+            while i < chars.len() && chars[i] != quote {
+                inner.push(chars[i]);
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+            let t = inner.trim();
+            if (t.contains('/') || t.contains('\\'))
+                && !t.starts_with("http://")
+                && !t.starts_with("https://")
+                && t.len() <= 260
+                && !paths.iter().any(|x| x == t)
+            {
+                paths.push(t.to_string());
+            } else {
+                unquoted.push(' ');
+                unquoted.push_str(t);
+                unquoted.push(' ');
+            }
+        } else {
+            unquoted.push(ch);
+            i += 1;
+        }
+    }
+    // 2. Fall back to whitespace tokens for unquoted relative paths.
+    for tok in unquoted.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';')) {
         let t = tok.trim();
         if (t.contains('/') || t.contains('\\'))
             && !t.starts_with("http://")
             && !t.starts_with("https://")
-            && t.len() <= 220
+            && t.len() <= 260
             && !paths.iter().any(|x| x == t)
         {
             paths.push(t.to_string());

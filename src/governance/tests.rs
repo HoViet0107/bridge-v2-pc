@@ -1604,13 +1604,18 @@ fn def_p4_03_readonly_roles_and_dynamic_role_transitions() {
             .is_err());
     }
 
-    // 3. Dynamic role assignment on Carbon: switching to SeniorExecutor revokes old approvals (no inheritance)
+    // 3. V4.0 R04: Carbon is permanently read-only for product source (cannot assume SeniorExecutor).
+    assert!(
+        rt.set_slot_assigned_role(SlotId::Carbon, AgentRole::SeniorExecutor, ws).is_err(),
+        "V4.0 R04: Carbon must be hard-denied SeniorExecutor role assignment"
+    );
+    // Dynamic role transition on Hydrogen: switching to SeniorExecutor revokes old approvals (no inheritance)
     // and allows writing ONLY after a fresh scoped approval!
-    rt.set_slot_assigned_role(SlotId::Carbon, AgentRole::SeniorExecutor, ws)
-        .expect("assign Carbon SeniorExecutor");
-    assert_eq!(rt.snapshot().slot(SlotId::Carbon).assigned_role, AgentRole::SeniorExecutor);
+    rt.set_slot_assigned_role(SlotId::Hydrogen, AgentRole::SeniorExecutor, ws)
+        .expect("assign Hydrogen SeniorExecutor");
+    assert_eq!(rt.snapshot().slot(SlotId::Hydrogen).assigned_role, AgentRole::SeniorExecutor);
     let after_switch_no_fresh_ap = rt.evaluate_governance_action(
-        SlotId::Carbon,
+        SlotId::Hydrogen,
         AgentRole::SeniorExecutor,
         GovernanceAction::WriteWorkspaceSource {
             target_paths: vec![r"C:\Workspace\DemoRepo\src\a.rs".into()],
@@ -1629,13 +1634,13 @@ fn def_p4_03_readonly_roles_and_dynamic_role_transitions() {
 
     let ap_c2 = rt
         .request_governance_approval(
-            SlotId::Carbon,
+            SlotId::Hydrogen,
             "write_workspace_source",
             "VidiSub",
             ws,
             "TASK-04",
             ApprovalScope::Task,
-            "Carbon executor assignment",
+            "Hydrogen executor assignment",
             vec![],
         )
         .unwrap();
@@ -1649,7 +1654,7 @@ fn def_p4_03_readonly_roles_and_dynamic_role_transitions() {
     .unwrap();
     assert_eq!(
         rt.evaluate_governance_action(
-            SlotId::Carbon,
+            SlotId::Hydrogen,
             AgentRole::SeniorExecutor,
             GovernanceAction::WriteWorkspaceSource {
                 target_paths: vec![r"C:\Workspace\DemoRepo\src\a.rs".into()],
@@ -1867,7 +1872,7 @@ fn def_p4_05_idle_ownership_reconciliation_and_persisted_assigned_roles() {
     let (store, p) = temp_store("def_p4_05");
     let ws = r"C:\Workspace\DemoRepo";
 
-    // Session 1: Neon acquires ExclusiveWriter on ws, Carbon assigned SeniorExecutor, then restart!
+    // Session 1: Neon acquires ExclusiveWriter on ws, Hydrogen assigned SeniorExecutor, Carbon stays read-only Researcher, then restart!
     {
         let rt = RuntimeManager::new(store, Arc::new(|_| {})).expect("rt1");
         rt.acquire_workspace_write_ownership(
@@ -1878,18 +1883,21 @@ fn def_p4_05_idle_ownership_reconciliation_and_persisted_assigned_roles() {
             "TASK-05",
         )
         .unwrap();
-        rt.set_slot_assigned_role(SlotId::Carbon, AgentRole::SeniorExecutor, ws)
+        rt.set_slot_assigned_role(SlotId::Hydrogen, AgentRole::SeniorExecutor, ws)
+            .unwrap();
+        rt.set_slot_assigned_role(SlotId::Carbon, AgentRole::Researcher, ws)
             .unwrap();
         rt.shutdown_all();
     }
 
-    // Session 2: Restart -> Neon is Idle yet holds Uncertain ownership; Carbon retains SeniorExecutor!
+    // Session 2: Restart -> Neon is Idle yet holds Uncertain ownership; Hydrogen & Carbon retain persisted roles!
     {
         let store2 = StateStore::open_at(p.clone()).expect("reopen2");
         let rt2 = RuntimeManager::new(store2, Arc::new(|_| {})).expect("rt2");
         let snap = rt2.snapshot();
         assert_eq!(snap.slot(SlotId::Neon).operation_state, SlotOperationState::Idle);
-        assert_eq!(snap.slot(SlotId::Carbon).assigned_role, AgentRole::SeniorExecutor);
+        assert_eq!(snap.slot(SlotId::Hydrogen).assigned_role, AgentRole::SeniorExecutor);
+        assert_eq!(snap.slot(SlotId::Carbon).assigned_role, AgentRole::Researcher);
         assert_eq!(snap.recovery_label(), "Reconciliation Required");
 
         // Unsafe release attempts MUST fail!

@@ -18,7 +18,7 @@ use crate::orchestration::v4_department::{
     ContextDeliveryPayload, ContextPackage, DelegatedActionClass, DelegationStatus,
     DepartmentRole, ExternalHandoffImport, HostCapabilityCatalog, InternalPermissionDecision,
     InternalPermissionRequest, MessageDeliveryState, PermissionDecisionKind, RepoContextState,
-    RequirementVersionRecord, SecurityFindingRecord, StructuredCheckpoint,
+    RequirementVersionRecord, StructuredCheckpoint,
     StructuredVerificationReport, TaskDelegationRecord, CARBON_MODEL_ID, HELIUM_MODEL_ID,
     HYDRAGON_MODEL_ID, LUNA_COMMIT_MODEL_ID, NEON_MODEL_ID, SOL_MODEL_ID,
 };
@@ -34,11 +34,13 @@ pub struct V4DepartmentState {
     pub requirements: Vec<RequirementVersionRecord>,
     pub context_packages: Vec<ContextPackage>,
     pub context_acks: HashMap<String, ContextAckRecord>,
+    #[allow(dead_code)]
     pub context_conflicts: Vec<ContextConflictRecord>,
     pub agent_messages: Vec<AgentMessageEnvelope>,
     pub checkpoints: HashMap<String, StructuredCheckpoint>,
-    pub security_findings: Vec<SecurityFindingRecord>,
     pub verification_reports: Vec<StructuredVerificationReport>,
+    pub attachment_manifests: Vec<crate::runtime::chat_images::ChatImageAttachment>,
+    pub task_attachments: HashMap<String, Vec<String>>,
 }
 
 impl V4DepartmentState {
@@ -54,6 +56,33 @@ impl V4DepartmentState {
         }
         let context_conflicts = store.load_v4_context_conflicts().unwrap_or_default();
         let agent_messages = store.load_v4_agent_messages(300).unwrap_or_default();
+        let cp_vec = store.load_v4_checkpoints(120).unwrap_or_default();
+        let mut checkpoints = HashMap::new();
+        for cp in cp_vec {
+            checkpoints.entry(cp.workflow_id.clone()).or_insert(cp);
+        }
+        let verification_reports = store.load_v4_verification_reports(120).unwrap_or_default();
+        let mut attachment_manifests = Vec::new();
+        let mut task_attachments: HashMap<String, Vec<String>> = HashMap::new();
+        for raw in store.load_v4_attachment_manifest_jsons(200).unwrap_or_default() {
+            if let Ok(att) = serde_json::from_str::<crate::runtime::chat_images::ChatImageAttachment>(&raw) {
+                attachment_manifests.push(att);
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let (Some(tid), Some(aid)) = (
+                    v.get("task_id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()),
+                    v.get("image_id")
+                        .or_else(|| v.get("attachment_id"))
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty()),
+                ) {
+                    let list = task_attachments.entry(tid.to_string()).or_default();
+                    if !list.iter().any(|x| x == aid) {
+                        list.push(aid.to_string());
+                    }
+                }
+            }
+        }
 
         let mut capabilities = HostCapabilityCatalog::default();
         capabilities.desktop_gui_interactive =
@@ -70,9 +99,10 @@ impl V4DepartmentState {
             context_acks,
             context_conflicts,
             agent_messages,
-            checkpoints: HashMap::new(),
-            security_findings: Vec::new(),
-            verification_reports: Vec::new(),
+            checkpoints,
+            verification_reports,
+            attachment_manifests,
+            task_attachments,
         }
     }
 
@@ -178,6 +208,7 @@ impl V4DepartmentState {
         self.capabilities.notes = notes;
     }
 
+    #[allow(dead_code)]
     pub fn messages_for_task(&self, task_id: &str, limit: usize) -> Vec<AgentMessageEnvelope> {
         self.agent_messages
             .iter()
@@ -230,6 +261,529 @@ fn which_bin(name: &str) -> bool {
         }
     }
     false
+}
+
+/// Classifies a live shell command deterministically for V4.0 delegation broker (§4.1 & §4.2).
+/// Never allows git push/pull/reset/clean, destructive deletes, secret reads, or network deploys automatically.
+pub(crate) fn classify_command_for_v4_delegation(cmd: &str) -> DelegatedActionClass {
+    let low = cmd.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return DelegatedActionClass::ExternalNetworkOrDeploy;
+    }
+    // P1-1: Fail closed on shell chaining, redirection, command substitution, multiline, inline eval,
+    // destructive Windows/POSIX aliases, secrets, remote git/deploy, or network commands.
+    if low.contains("&&")
+        || low.contains("||")
+        || low.contains(';')
+        || low.contains('|')
+        || low.contains('`')
+        || low.contains("$(")
+        || low.contains('>')
+        || low.contains('\n')
+        || low.contains('\r')
+        || low.contains("node -e")
+        || low.contains("node --eval")
+        || low.contains("python -c")
+        || low.contains("python3 -c")
+        || low.contains("git push")
+        || low.contains("git pull")
+        || low.contains("git reset")
+        || low.contains("git clean")
+        || low.contains("rm -r")
+        || low.contains("rd /s")
+        || low.contains("rmdir /s")
+        || low.contains("del /s")
+        || low.contains("del /f")
+        || low.contains("remove-item")
+        || low.contains("-recurse")
+        || low.contains("format ")
+        || low.contains(".env")
+        || low.contains(".pem")
+        || low.contains(".key")
+        || low.contains("secret")
+        || low.contains(".ssh")
+        || low.contains("id_rsa")
+        || low.contains("credentials")
+        || low.contains("vercel deploy")
+        || low.contains("wrangler deploy")
+        || low.contains("supabase db push")
+        || low.contains("curl ")
+        || low.contains("invoke-webrequest")
+        || low.contains("wget ")
+    {
+        return DelegatedActionClass::DestructiveOrSecrets;
+    }
+    // Package / dependency changes inside project
+    if low.starts_with("npm install")
+        || low.starts_with("npm i ")
+        || low.starts_with("pnpm add")
+        || low.starts_with("cargo add")
+        || low.starts_with("pip install")
+    {
+        return DelegatedActionClass::ManageProjectDependencies;
+    }
+    // Safe build/test/typecheck/lint/read-only git commands
+    if low.starts_with("cargo test")
+        || low.starts_with("cargo check")
+        || low.starts_with("cargo build")
+        || low.starts_with("npm test")
+        || low.starts_with("npm run build")
+        || low.starts_with("npm run test")
+        || low.starts_with("npm run lint")
+        || low.starts_with("npx tsc")
+        || low.starts_with("npx vitest")
+        || low.starts_with("git status")
+        || low.starts_with("git diff")
+        || low.starts_with("git rev-parse")
+        || low.starts_with("git log")
+        || low.starts_with("rustc ")
+        || low.starts_with("node ")
+        || low.starts_with("python ")
+    {
+        return DelegatedActionClass::RunBuildAndTests;
+    }
+    DelegatedActionClass::ExternalNetworkOrDeploy
+}
+
+/// Captures live `(head_sha, dirty_files)` for a workspace without panicking on non-git dirs.
+pub(crate) fn probe_live_git_repo_state(workspace_path: &str) -> (String, Vec<String>) {
+    let ws = workspace_path.trim();
+    if ws.is_empty() || !std::path::Path::new(ws).is_dir() {
+        return (String::new(), Vec::new());
+    }
+    let run_git = |args: &[&str]| -> Option<String> {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C").arg(ws).args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).to_string())
+    };
+    let head = run_git(&["rev-parse", "HEAD"])
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let dirty_raw = run_git(&["status", "--porcelain"]).unwrap_or_default();
+    let dirty_files: Vec<String> = dirty_raw
+        .lines()
+        .filter_map(|l| {
+            let trimmed = l.get(3..)?.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+        .take(80)
+        .collect();
+    (head, dirty_files)
+}
+
+/// Atomically applies Sol's delegated grant across all 4 authoritative stores (§4.2):
+/// 1) `task.target_paths` (persisted via `upsert_orchestrated_task`)
+/// 2) `g.task_dynamic_grants` (in-turn 0-token reuse)
+/// 3) `g.governance.approvals` (`ApprovalActor::SolDelegatedPolicy`, persisted via `upsert_governance_approval`)
+/// 4) `v4_agent_messages` (already audited by caller)
+pub(crate) fn apply_sol_delegated_grant_locked(
+    g: &mut RuntimeInner,
+    store: &StateStore,
+    task_id: &str,
+    actor_slot: SlotId,
+    granted_paths: &[String],
+    delegation_id: &str,
+    delegation_rev: u64,
+    now_iso: &str,
+) {
+    let Some(task_snap) = g.orchestration.task(task_id).cloned() else {
+        return;
+    };
+    if !paths_within_workspace(&task_snap.workspace_path, granted_paths) {
+        return;
+    }
+    let mut newly_added = Vec::new();
+    if let Some(task) = g.orchestration.tasks.iter_mut().find(|t| t.task_id == task_id) {
+        for p in granted_paths {
+            let rel_clean = p.trim().replace('\\', "/");
+            if rel_clean.is_empty() {
+                continue;
+            }
+            if !task.target_paths.iter().any(|e| e.replace('\\', "/").eq_ignore_ascii_case(&rel_clean)) {
+                task.target_paths.push(rel_clean.clone());
+                newly_added.push(rel_clean);
+            }
+        }
+        if !newly_added.is_empty() {
+            task.updated_at = now_iso.to_string();
+            let t_clone = task.clone();
+            let _ = store.upsert_orchestrated_task(&t_clone);
+        }
+    }
+    let all_paths = g
+        .orchestration
+        .task(task_id)
+        .map(|t| t.target_paths.clone())
+        .unwrap_or_else(|| task_snap.target_paths.clone());
+
+    // Update dynamic turn grants for immediate in-turn reuse without re-escalation.
+    let dyn_arc = g
+        .task_dynamic_grants
+        .entry(task_id.to_string())
+        .or_default()
+        .clone();
+    if let Ok(mut dg) = dyn_arc.lock() {
+        for p in &newly_added {
+            if !dg.extra_approved_write_paths.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+                dg.extra_approved_write_paths.push(p.clone());
+            }
+        }
+    }
+
+    // Update authoritative `governance_approvals` using structured `ApprovalActor::SolDelegatedPolicy`.
+    let exec_slot = if !matches!(actor_slot, SlotId::Agent6 | SlotId::Carbon | SlotId::CarbonOrchestrator) {
+        actor_slot
+    } else {
+        task_snap.executor_slot
+    };
+    let sess_gen = g.snapshot.slot(exec_slot).session_generation;
+    let changed_aps = g.governance.sync_sol_delegated_scope_and_write_grant(
+        &task_snap.project_id,
+        &task_snap.workspace_path,
+        task_id,
+        exec_slot,
+        sess_gen,
+        &all_paths,
+        &newly_added,
+        delegation_id,
+        delegation_rev,
+    );
+    for ap in &changed_aps {
+        let _ = store.upsert_governance_approval(ap);
+    }
+    g.sync_governance_snapshot();
+    g.sync_orchestration_snapshot();
+}
+
+/// Persists a durable `StructuredCheckpoint` into SQLite `v4_checkpoints` and RAM (§7.4).
+pub(crate) fn save_checkpoint_locked(
+    g: &mut RuntimeInner,
+    store: &StateStore,
+    cp: StructuredCheckpoint,
+) {
+    let _ = store.upsert_v4_checkpoint(&cp);
+    g.v4.checkpoints.insert(cp.workflow_id.clone(), cp);
+}
+
+/// Persists a durable `StructuredVerificationReport` into SQLite and RAM (§10.1).
+pub(crate) fn record_verification_report_locked(
+    g: &mut RuntimeInner,
+    store: &StateStore,
+    rep: StructuredVerificationReport,
+) {
+    let _ = store.upsert_v4_verification_report(&rep);
+    g.v4.verification_reports.insert(0, rep);
+    if g.v4.verification_reports.len() > 120 {
+        g.v4.verification_reports.truncate(120);
+    }
+}
+
+/// Appends an immutable `RequirementVersionRecord`, supersedes the prior version,
+/// invalidates stale ACKs for impacted actors, and bumps `context_revision` (§7.3, C03).
+#[allow(dead_code)]
+pub(crate) fn record_requirement_change_locked(
+    g: &mut RuntimeInner,
+    store: &StateStore,
+    project_id: &str,
+    workflow_id: &str,
+    verbatim_user_text: &str,
+    summary: &str,
+    acceptance_criteria: Vec<String>,
+) -> RequirementVersionRecord {
+    let now = Utc::now().to_rfc3339();
+    let prev_ver = g.v4.latest_requirement_version(workflow_id);
+    let next_ver = prev_ver + 1;
+    if prev_ver > 0 {
+        for r in &mut g.v4.requirements {
+            if r.workflow_id == workflow_id && r.version == prev_ver {
+                r.superseded_by_version = Some(next_ver);
+                let clone = r.clone();
+                let _ = store.upsert_v4_requirement(&clone);
+            }
+        }
+    }
+    let req_rec = RequirementVersionRecord {
+        req_id: format!("REQ-{}-V{}", workflow_id, next_ver),
+        project_id: project_id.to_string(),
+        workflow_id: workflow_id.to_string(),
+        version: next_ver,
+        verbatim_user_text: verbatim_user_text.to_string(),
+        summary: summary.to_string(),
+        must_follow_ids: vec![format!("REQ-{}-V{}", workflow_id, next_ver)],
+        acceptance_criteria,
+        superseded_by_version: None,
+        source_message_id: String::new(),
+        created_at: now,
+    };
+    let _ = store.upsert_v4_requirement(&req_rec);
+    g.v4.requirements.push(req_rec.clone());
+
+    let active_assignments: Vec<(DepartmentRole, Vec<String>)> = g
+        .orchestration
+        .tasks
+        .iter()
+        .filter(|t| t.task_id == workflow_id)
+        .flat_map(|t| {
+            vec![
+                (slot_to_department_role(t.executor_slot), t.target_paths.clone()),
+                (slot_to_department_role(t.verifier_slot), t.target_paths.clone()),
+            ]
+        })
+        .collect();
+    let impacted =
+        crate::orchestration::v4_department::detect_impacted_actors(&[], true, &active_assignments);
+    for actor in impacted {
+        let prefix = format!("{}|{}|", workflow_id, actor.as_str());
+        g.v4.context_acks.retain(|k, _| !k.starts_with(&prefix));
+    }
+    g.sync_v4_snapshot();
+    req_rec
+}
+
+/// Records a task-bound image attachment ID in RAM & persists manifest binding.
+pub(crate) fn bind_task_attachments_locked(
+    g: &mut RuntimeInner,
+    store: &StateStore,
+    task_id: &str,
+    images: &[crate::runtime::chat_images::ChatImageAttachment],
+) {
+    if images.is_empty() || task_id.trim().is_empty() {
+        return;
+    }
+    let now = Utc::now().to_rfc3339();
+    let ids = g.v4.task_attachments.entry(task_id.to_string()).or_default();
+    for img in images {
+        if !ids.iter().any(|x| x == &img.image_id) {
+            ids.push(img.image_id.clone());
+        }
+        if !g.v4.attachment_manifests.iter().any(|m| m.image_id == img.image_id) {
+            g.v4.attachment_manifests.insert(0, img.clone());
+        }
+        let mut val = serde_json::to_value(img).unwrap_or_default();
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("task_id".into(), serde_json::Value::String(task_id.to_string()));
+        }
+        let _ = store.upsert_v4_attachment_manifest_json(
+            &img.image_id,
+            task_id,
+            &img.sha256,
+            &val.to_string(),
+            &now,
+        );
+    }
+}
+
+/// Resolves all `ChatImageAttachment` records bound to `task_id` (validating file presence on disk).
+pub(crate) fn resolve_task_image_attachments_locked(
+    g: &RuntimeInner,
+    task_id: &str,
+) -> Vec<crate::runtime::chat_images::ChatImageAttachment> {
+    let mut out = Vec::new();
+    let Some(ids) = g.v4.task_attachments.get(task_id) else {
+        return out;
+    };
+    for id in ids {
+        if let Some(att) = g.v4.attachment_manifests.iter().find(|m| &m.image_id == id) {
+            if std::path::Path::new(&att.abs_path).is_file()
+                || (!att.original_selected_path.is_empty()
+                    && std::path::Path::new(&att.original_selected_path).is_file())
+            {
+                out.push(att.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Builds a validated 7-layer V4.0 ContextPackage (or compact ContextDelta if ACKed on the same session)
+/// and returns `(context_revision, prompt_block)` to prepend to dispatched operations (§7.2–§7.3).
+pub(crate) fn build_and_deliver_context_block_locked(
+    g: &mut RuntimeInner,
+    store: &StateStore,
+    task_id: &str,
+    step_id: &str,
+    attempt_id: &str,
+    actor: DepartmentRole,
+    session_id: &str,
+    session_is_new_or_compacted: bool,
+    repo_head: &str,
+    dirty_files: &[String],
+) -> (u64, String) {
+    let Some(task) = g.orchestration.task(task_id).cloned() else {
+        return (0, String::new());
+    };
+    let now = Utc::now().to_rfc3339();
+    let now_ms = Utc::now().timestamp_millis();
+    let prev_pkg = g.v4.latest_context_for_actor(task_id, actor).cloned();
+    let ctx_rev = g.v4.next_context_revision(task_id);
+    let latest_req = g
+        .v4
+        .requirements
+        .iter()
+        .filter(|r| r.workflow_id == task_id)
+        .max_by_key(|r| r.version)
+        .cloned();
+    let req_ver = latest_req.as_ref().map(|r| r.version).unwrap_or(1);
+    let must_follow = latest_req
+        .as_ref()
+        .map(|r| {
+            let mut mf = r.must_follow_ids.clone();
+            if !r.verbatim_user_text.trim().is_empty() {
+                mf.push(r.verbatim_user_text.chars().take(400).collect());
+            }
+            mf
+        })
+        .unwrap_or_else(|| vec![task.objective.clone()]);
+    let acceptance_criteria = latest_req
+        .as_ref()
+        .map(|r| r.acceptance_criteria.clone())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec!["Hoàn thành đúng mục tiêu và phạm vi được giao.".into()]);
+    let grants = g
+        .v4
+        .active_delegation_for_task(task_id, now_ms)
+        .map(|d| vec![d.delegation_id.clone()])
+        .unwrap_or_default();
+
+    // Collect Helium research facts strictly scoped to THIS task & project (LIVE-16 isolation!).
+    let mut inputs = Vec::new();
+    let mut verified_facts = Vec::new();
+    for m in g
+        .v4
+        .agent_messages
+        .iter()
+        .filter(|m| m.task_id == task_id && m.project_id == task.project_id)
+    {
+        if m.kind == AgentMessageKind::ResearchResult {
+            inputs.push(m.message_id.clone());
+            let fact = format!("Helium: {}", m.summary.trim());
+            if !verified_facts.iter().any(|x| x == &fact) {
+                verified_facts.push(fact);
+            }
+        }
+    }
+    let attachment_refs = g
+        .v4
+        .task_attachments
+        .get(task_id)
+        .cloned()
+        .unwrap_or_default();
+    // Blind-First Independent Verification (P2-1): NEVER leak Executor self-assessment prose
+    // (`completed_summary`) into Carbon OR any `IndependentVerification` step prompt!
+    let is_blind_verify = actor == DepartmentRole::Carbon
+        || g.orchestration
+            .operation(step_id)
+            .is_some_and(|op| op.kind == crate::orchestration::OperationKind::IndependentVerification);
+    let prev_progress = if is_blind_verify {
+        String::new()
+    } else {
+        g.v4.checkpoints
+            .get(task_id)
+            .map(|cp| cp.completed_summary.clone())
+            .unwrap_or_default()
+    };
+    let blockers = if task.blocker_reason.trim().is_empty() {
+        vec![]
+    } else {
+        vec![task.blocker_reason.clone()]
+    };
+
+    let target_pkg = ContextPackage {
+        context_id: format!("CTX-{}-R{}", task_id, ctx_rev),
+        project_id: task.project_id.clone(),
+        workflow_id: task_id.to_string(),
+        step_id: step_id.to_string(),
+        attempt_id: attempt_id.to_string(),
+        actor,
+        context_revision: ctx_rev,
+        plan_revision: 1,
+        requirements_revision: req_ver,
+        objective: task.objective.clone(),
+        must_follow,
+        acceptance_criteria,
+        repo_state: RepoContextState {
+            workspace_id: normalize_canonical_key(&task.workspace_path),
+            head: repo_head.to_string(),
+            dirty_diff_ref: String::new(),
+            dirty_files: dirty_files.to_vec(),
+        },
+        grants,
+        inputs,
+        verified_facts,
+        open_questions: vec![],
+        previous_progress: prev_progress,
+        blockers,
+        next_action: format!("Thực hiện bước {} cho tác vụ '{}'.", step_id, task.title),
+        expected_outputs: match actor {
+            DepartmentRole::Helium => vec!["research_report".into(), "source_refs".into()],
+            DepartmentRole::Carbon => vec!["VERDICT: PASS|PASS_WITH_NOTES|FAIL|UNVERIFIED|BLOCKED".into(), "evidence".into()],
+            _ => vec!["diff".into(), "tests".into(), "report".into()],
+        },
+        attachment_refs,
+        created_at: now,
+    };
+
+    let ack_key = format!("{}|{}|{}", task_id, actor.as_str(), session_id);
+    let acked_rev = g.v4.context_acks.get(&ack_key).map(|a| a.acked_context_revision);
+    let delivery = build_context_delta_or_full(
+        prev_pkg.as_ref(),
+        &target_pkg,
+        acked_rev,
+        session_is_new_or_compacted,
+    );
+    let _ = store.save_v4_context_package(&target_pkg);
+    g.v4.context_packages.insert(0, target_pkg.clone());
+    if g.v4.context_packages.len() > 250 {
+        g.v4.context_packages.truncate(250);
+    }
+
+    let mut block = match delivery {
+        ContextDeliveryPayload::Full { package } => package.render_prompt_block(),
+        ContextDeliveryPayload::Delta { delta } => {
+            let mut d = format!(
+                "[CẬP NHẬT NGỮ CẢNH V4.0 (DELTA) · base={} -> target={} · task={}]\n",
+                delta.base_revision, delta.target_revision, task_id
+            );
+            if !delta.new_verified_facts.is_empty() {
+                d.push_str(&format!("- Dữ kiện mới từ Helium/Host: {}\n", delta.new_verified_facts.join("; ")));
+            }
+            if !delta.added_or_changed_requirements.is_empty() {
+                d.push_str(&format!("- Yêu cầu mới/đổi: {}\n", delta.added_or_changed_requirements.join("; ")));
+            }
+            if !delta.new_inputs_or_refs.is_empty() {
+                d.push_str(&format!("- Đầu vào mới: {}\n", delta.new_inputs_or_refs.join(", ")));
+            }
+            if !delta.grant_changes.is_empty() {
+                d.push_str(&format!("- Quyền hiện hành: {}\n", delta.grant_changes.join(", ")));
+            }
+            d.push_str(&format!("- Hành động kế tiếp: {}\n[KẾT THÚC DELTA V4.0]\n", delta.next_action));
+            d
+        }
+    };
+
+    // Concise V4.0 inter-agent protocol directive instructions (only 4 lines, saves tokens!).
+    block.push_str(
+        "\n[GIAO THỨC PHÒNG BAN V4.0 — TÙY CHỌN KHI THIẾU THÔNG TIN/QUYỀN]\n\
+         - Thiếu thông tin repo/tài liệu ngoài: xuất 1 dòng `[BRIDGE_V4_DIRECTIVE] {\"kind\":\"research_request\",\"summary\":\"...\",\"question\":\"...\",\"paths\":[\"...\"]}` (Bridge tự gọi Helium và nối lại phiên của bạn).\n\
+         - Cần sửa thêm tệp kỹ thuật trong workspace: xuất 1 dòng `[BRIDGE_V4_DIRECTIVE] {\"kind\":\"permission_request\",\"summary\":\"...\",\"body\":\"lý do\",\"paths\":[\"duong/dan co dau cach.rs\"]}` (Sol tự duyệt trong ủy quyền).\n\
+         - Cần quyết định sản phẩm hoặc bị chặn ngoài ý muốn: dùng `\"kind\":\"product_decision_request\"` hoặc `\"kind\":\"blocker\"`.\n"
+    );
+
+    (ctx_rev, block)
 }
 
 /// Pure helper invoked while holding `inner` to record an idempotent agent message.
@@ -475,28 +1029,22 @@ pub(crate) fn evaluate_internal_permission_shared(
             DelegatedActionClass::ExpandTechnicalScope | DelegatedActionClass::WriteProjectFiles
         ) && !decision.granted_paths.is_empty()
         {
-            if let Some(task) = g
-                .orchestration
-                .tasks
-                .iter_mut()
-                .find(|t| t.task_id == req.task_id)
-            {
-                if paths_within_workspace(&task.workspace_path, &decision.granted_paths) {
-                    let mut changed = false;
-                    for p in &decision.granted_paths {
-                        if !task.target_paths.iter().any(|existing| existing == p) {
-                            task.target_paths.push(p.clone());
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        task.updated_at = now_iso;
-                        let t_clone = task.clone();
-                        let _ = store.upsert_orchestrated_task(&t_clone);
-                        g.sync_orchestration_snapshot();
-                    }
-                }
-            }
+            let exec_slot = department_role_to_slot(req.actor);
+            let del_id = del
+                .as_ref()
+                .map(|d| d.delegation_id.as_str())
+                .unwrap_or("");
+            let del_rev = del.as_ref().map(|d| d.revision).unwrap_or(0);
+            apply_sol_delegated_grant_locked(
+                &mut g,
+                store,
+                &req.task_id,
+                exec_slot,
+                &decision.granted_paths,
+                del_id,
+                del_rev,
+                &now_iso,
+            );
         }
         g.sync_v4_snapshot();
         (decision, Some(g.snapshot.clone()))
@@ -641,6 +1189,7 @@ pub(crate) fn latest_context_prompt_block_locked(
 }
 
 impl RuntimeManager {
+    #[allow(dead_code)]
     pub fn v4_capabilities(&self) -> HostCapabilityCatalog {
         self.inner.lock().unwrap().v4.capabilities.clone()
     }
@@ -654,6 +1203,7 @@ impl RuntimeManager {
             .collect()
     }
 
+    #[allow(dead_code)]
     pub fn v4_messages_for_task(&self, task_id: &str, limit: usize) -> Vec<AgentMessageEnvelope> {
         self.inner
             .lock()
@@ -662,6 +1212,7 @@ impl RuntimeManager {
             .messages_for_task(task_id, limit)
     }
 
+    #[allow(dead_code)]
     pub fn v4_context_summary_for_task(&self, task_id: &str) -> serde_json::Value {
         let g = self.inner.lock().unwrap();
         let req_ver = g.v4.latest_requirement_version(task_id);
@@ -816,10 +1367,11 @@ impl RuntimeManager {
         Ok(env)
     }
 
-    /// Revokes an active task delegation (blocks new delegated actions immediately, §4.2).
+    /// Revokes an active task delegation (blocks new delegated actions & revokes Sol grants immediately, §4.2).
     pub fn v4_revoke_delegation(&self, task_id: &str, reason: &str) -> Result<String, String> {
         let now = Utc::now().to_rfc3339();
         let mut updated_id = None;
+        let mut revoked_aps = Vec::new();
         {
             let mut g = self.inner.lock().unwrap();
             if let Some(del) = g
@@ -836,6 +1388,19 @@ impl RuntimeManager {
                 updated_id = Some(clone.delegation_id.clone());
             }
             if let Some(did) = &updated_id {
+                // Immediately revoke all `SolDelegatedPolicy` governance approvals & clear in-turn extra grants!
+                revoked_aps = g.governance.revoke_sol_delegated_approvals_for_task(
+                    task_id,
+                    &format!("Thu hồi ủy quyền {}: {}", did, reason),
+                );
+                if let Some(dyn_arc) = g.task_dynamic_grants.get(task_id) {
+                    if let Ok(mut dg) = dyn_arc.lock() {
+                        dg.extra_approved_write_paths.clear();
+                        dg.approved_command_patterns.clear();
+                    }
+                }
+                g.sync_governance_snapshot();
+                g.sync_v4_snapshot();
                 g.push_event(
                     "V4-DLG-REVOKED",
                     "Delegation",
@@ -843,6 +1408,9 @@ impl RuntimeManager {
                     "Attention",
                 );
             }
+        }
+        for ap in &revoked_aps {
+            let _ = self.store.upsert_governance_approval(ap);
         }
         if let Some(did) = updated_id {
             self.emit();
@@ -883,6 +1451,7 @@ impl RuntimeManager {
     }
 
     /// Builds either a compact `ContextDelta` or full `ContextPackage` for an agent assignment.
+    #[allow(dead_code)]
     pub fn v4_prepare_context_delivery(
         &self,
         workflow_id: &str,
@@ -910,6 +1479,7 @@ impl RuntimeManager {
         payload
     }
 
+    #[allow(dead_code)]
     pub fn v4_record_context_ack(&self, ack: ContextAckRecord) -> Result<(), String> {
         let mut g = self.inner.lock().unwrap();
         let expected_ctx = g
@@ -928,7 +1498,9 @@ impl RuntimeManager {
         Ok(())
     }
 
-    /// Safe executor handoff (`Neon <-> Hydragon`, §7.4) checking canonical worktree writer lease.
+    /// Safe executor handoff (`Neon <-> Hydragon`, §7.4) checking canonical worktree writer lease,
+    /// cross-checking live Git HEAD/dirty files, transferring `task.executor_slot`, queued/waiting
+    /// write ops, and `write_workspace_source` governance grants, and saving a durable checkpoint.
     pub fn v4_handoff_executor(
         &self,
         task_id: &str,
@@ -942,7 +1514,21 @@ impl RuntimeManager {
                 to_role.display_name()
             ));
         }
+        let ws_path_probe = {
+            let g = self.inner.lock().unwrap();
+            g.orchestration
+                .task(task_id)
+                .map(|t| t.workspace_path.clone())
+                .ok_or_else(|| format!("Không tìm thấy tác vụ '{}'.", task_id))?
+        };
+        // Cross-check live Git HEAD & working tree outside the runtime mutex!
+        let (live_head, live_dirty) = probe_live_git_repo_state(&ws_path_probe);
         let now = Utc::now().to_rfc3339();
+        let mut ops_to_persist = Vec::new();
+        let aps_to_persist: Vec<crate::governance::ApprovalRecord>;
+        let mut owns_to_persist = Vec::new();
+        let mut updated_task_opt = None;
+
         let pkg = {
             let mut g = self.inner.lock().unwrap();
             let task = g
@@ -950,31 +1536,117 @@ impl RuntimeManager {
                 .task(task_id)
                 .cloned()
                 .ok_or_else(|| format!("Không tìm thấy tác vụ '{}'.", task_id))?;
-            // Reject handoff while another executor holds an active write lock on the same worktree.
             let from_slot = department_role_to_slot(from_role);
+            let to_slot = department_role_to_slot(to_role);
+            // Reject handoff while another executor holds an active write lock on the same canonical worktree.
             let gov_snap = g.governance.snapshot();
-            let active_owner = gov_snap
-                .ownerships
-                .iter()
-                .find(|o| {
-                    o.state == crate::governance::OwnershipState::Active
-                        && normalize_canonical_key(&o.workspace_path)
-                            == normalize_canonical_key(&task.workspace_path)
-                        && !o.holder_slot.eq_ignore_ascii_case(from_slot.id_str())
-                });
+            let task_ws_canon = crate::governance::normalize_workspace_path_canonical(&task.workspace_path);
+            let active_owner = gov_snap.ownerships.iter().find(|o| {
+                o.state == crate::governance::OwnershipState::Active
+                    && crate::governance::normalize_workspace_path_canonical(&o.workspace_path)
+                        == task_ws_canon
+                    && !o.holder_slot.eq_ignore_ascii_case(from_slot.id_str())
+            });
             if let Some(conflict_own) = active_owner {
                 return Err(format!(
                     "Không thể bàn giao khi '{}' đang giữ khóa ghi trên cùng workspace.",
                     conflict_own.holder_slot
                 ));
             }
-            let ctx_rev = g.v4.next_context_revision(task_id);
-            let req_ver = g.v4.latest_requirement_version(task_id).max(1);
+            // Release prior executor's write lease cleanly before transferring.
+            owns_to_persist.extend(g.governance.release_slot_ownerships(from_slot));
+
+            // Mutate task executor + queued/waiting/blocked write operations to the new executor slot!
+            if let Some(t_mut) = g.orchestration.task_mut(task_id) {
+                t_mut.executor_slot = to_slot;
+                t_mut.updated_at = now.clone();
+                if t_mut.state == crate::orchestration::TaskState::SuspendedQuota {
+                    t_mut.state = crate::orchestration::TaskState::InProgress;
+                    t_mut.blocker_reason.clear();
+                }
+                updated_task_opt = Some(t_mut.clone());
+            }
+            for op in &mut g.orchestration.operations {
+                if op.task_id == task_id
+                    && op.kind.is_write_capable()
+                    && op.slot_id == from_slot
+                    && matches!(
+                        op.state,
+                        crate::orchestration::OperationState::Queued
+                            | crate::orchestration::OperationState::Waiting
+                            | crate::orchestration::OperationState::Blocked
+                    )
+                {
+                    op.slot_id = to_slot;
+                    op.state = crate::orchestration::OperationState::Queued;
+                    op.waiting_reason = None;
+                    op.blocker_reason.clear();
+                    op.updated_at = now.clone();
+                    ops_to_persist.push(op.clone());
+                }
+            }
+
             let del_id = g
                 .v4
                 .active_delegation_for_task(task_id, Utc::now().timestamp_millis())
-                .map(|d| vec![d.delegation_id.clone()])
+                .map(|d| d.delegation_id.clone())
                 .unwrap_or_default();
+            let to_gen = g.snapshot.slot(to_slot).session_generation;
+            aps_to_persist = g.governance.transfer_task_write_grant_slot(
+                &task.project_id,
+                &task.workspace_path,
+                task_id,
+                from_slot,
+                to_slot,
+                to_gen,
+                &task.target_paths,
+                &del_id,
+            );
+
+            // Carry full requirements, research facts, verified progress & attachments to the new executor!
+            let latest_req = g
+                .v4
+                .requirements
+                .iter()
+                .filter(|r| r.workflow_id == task_id)
+                .max_by_key(|r| r.version)
+                .cloned();
+            let req_ver = latest_req.as_ref().map(|r| r.version).unwrap_or(1);
+            let must_follow = latest_req
+                .as_ref()
+                .map(|r| {
+                    let mut v = r.must_follow_ids.clone();
+                    if !r.verbatim_user_text.trim().is_empty() {
+                        v.push(r.verbatim_user_text.chars().take(400).collect());
+                    }
+                    v
+                })
+                .unwrap_or_else(|| vec![task.objective.clone()]);
+            let acceptance_criteria = latest_req
+                .as_ref()
+                .map(|r| r.acceptance_criteria.clone())
+                .unwrap_or_default();
+            let mut inputs = Vec::new();
+            let mut verified_facts = Vec::new();
+            for m in g
+                .v4
+                .agent_messages
+                .iter()
+                .filter(|m| m.task_id == task_id && m.project_id == task.project_id)
+            {
+                if m.kind == AgentMessageKind::ResearchResult {
+                    inputs.push(m.message_id.clone());
+                    verified_facts.push(format!("Helium: {}", m.summary.trim()));
+                }
+            }
+            let attachment_refs = g.v4.task_attachments.get(task_id).cloned().unwrap_or_default();
+            let dirty_union = if !live_dirty.is_empty() {
+                live_dirty.clone()
+            } else {
+                task.target_paths.clone()
+            };
+
+            let ctx_rev = g.v4.next_context_revision(task_id);
             let pkg = ContextPackage {
                 context_id: format!("CTX-{}-R{}", task_id, ctx_rev),
                 project_id: task.project_id.clone(),
@@ -985,32 +1657,62 @@ impl RuntimeManager {
                 context_revision: ctx_rev,
                 plan_revision: 1,
                 requirements_revision: req_ver,
-                objective: task.title.clone(),
-                must_follow: vec![],
-                acceptance_criteria: vec![],
+                objective: task.objective.clone(),
+                must_follow,
+                acceptance_criteria,
                 repo_state: RepoContextState {
-                    workspace_id: normalize_canonical_key(&task.workspace_path),
-                    head: String::new(),
+                    workspace_id: task_ws_canon,
+                    head: live_head.clone(),
                     dirty_diff_ref: String::new(),
-                    dirty_files: task.target_paths.clone(),
+                    dirty_files: dirty_union.clone(),
                 },
-                grants: del_id,
-                inputs: vec![],
-                verified_facts: vec![],
+                grants: if del_id.is_empty() { vec![] } else { vec![del_id.clone()] },
+                inputs,
+                verified_facts,
                 open_questions: vec![],
                 previous_progress: format!(
-                    "Bàn giao từ {} sang {}.",
+                    "Bàn giao từ {} sang {} (HEAD={}, {} tệp đang đổi).",
                     from_role.display_name(),
-                    to_role.display_name()
+                    to_role.display_name(),
+                    if live_head.is_empty() { "unknown" } else { &live_head[..live_head.len().min(8)] },
+                    dirty_union.len()
                 ),
                 blockers: vec![],
                 next_action: remaining_summary.to_string(),
                 expected_outputs: vec!["diff".into(), "tests".into(), "report".into()],
-                attachment_refs: vec![],
+                attachment_refs,
                 created_at: now.clone(),
             };
             let _ = self.store.save_v4_context_package(&pkg);
             g.v4.context_packages.insert(0, pkg.clone());
+            save_checkpoint_locked(
+                &mut g,
+                &self.store,
+                StructuredCheckpoint {
+                    checkpoint_id: format!("CP-{}-HO-{}", task_id, ctx_rev),
+                    workflow_id: task_id.to_string(),
+                    step_id: "handoff".to_string(),
+                    attempt_id: String::new(),
+                    actor: to_role,
+                    session_id: String::new(),
+                    context_revision: ctx_rev,
+                    plan_revision: 1,
+                    requirements_revision: req_ver,
+                    repo_head: live_head,
+                    dirty_files: dirty_union,
+                    grant_id: if del_id.is_empty() {
+                        None
+                    } else {
+                        Some(del_id.clone())
+                    },
+                    write_lease_active: false,
+                    completed_summary: pkg.previous_progress.clone(),
+                    known_gaps: vec![],
+                    blockers: vec![],
+                    next_action: remaining_summary.to_string(),
+                    updated_at: now.clone(),
+                },
+            );
             record_agent_message_locked(
                 &mut g,
                 &self.store,
@@ -1040,17 +1742,31 @@ impl RuntimeManager {
                     refs: pkg.repo_state.dirty_files.clone(),
                     context_revision: ctx_rev,
                     plan_revision: 1,
-                    code_revision: String::new(),
-                    grant_id: pkg.grants.first().cloned().unwrap_or_default(),
+                    code_revision: pkg.repo_state.head.clone(),
+                    grant_id: del_id,
                     sent_at: now,
-                    delivery_state: MessageDeliveryState::Queued,
+                    delivery_state: MessageDeliveryState::Dispatched,
                     received_at: String::new(),
                     handled_at: String::new(),
                     priority: 2,
                 },
             );
+            g.sync_governance_snapshot();
+            g.sync_orchestration_snapshot();
             pkg
         };
+        if let Some(ref t) = updated_task_opt {
+            let _ = self.store.upsert_orchestrated_task(t);
+        }
+        for op in &ops_to_persist {
+            let _ = self.store.upsert_orchestration_operation(op);
+        }
+        for ap in &aps_to_persist {
+            let _ = self.store.upsert_governance_approval(ap);
+        }
+        for own in &owns_to_persist {
+            let _ = self.store.upsert_governance_ownership(own);
+        }
         self.emit();
         Ok(pkg)
     }
@@ -1124,6 +1840,7 @@ impl RuntimeManager {
         Ok(env)
     }
 
+    #[allow(dead_code)]
     pub fn v4_record_conflict(
         &self,
         conflict: ContextConflictRecord,
