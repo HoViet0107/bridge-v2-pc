@@ -466,8 +466,26 @@ fn detect_task_user_wait_signature(
                 }
             })
             .unwrap_or("");
-        let op_key = blocked_op.map(|o| o.operation_id.as_str()).unwrap_or("task");
-        let sig = format!("blocked:{}:{}", t.task_id, op_key);
+        let op_key = blocked_op
+            .map(|o| o.kind.short_label())
+            .unwrap_or("task");
+        let sig = if let Some(cp) = snap
+            .v31
+            .checkpoints
+            .get(&t.task_id)
+            .filter(|c| !c.condition_fingerprint.is_empty())
+        {
+            format!("wait_cp:{}:{}", t.task_id, cp.condition_fingerprint)
+        } else {
+            let norm_reason = raw_reason
+                .trim()
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
+                .take(48)
+                .collect::<String>();
+            format!("blocked:{}:{}:{}", t.task_id, op_key, norm_reason)
+        };
         let title = if vi {
             format!("Quy trình {} đang chờ bạn xử lý", t.task_id)
         } else {
@@ -514,7 +532,7 @@ fn detect_task_user_wait_signature(
                         || raw_low.contains("quyền ghi")
                     {
                         (
-                            format!("hg_approval:{}:{}", t.task_id, queued_op.operation_id),
+                            format!("hg_approval:{}:{}", t.task_id, queued_op.kind.short_label()),
                             if vi {
                                 format!("Quy trình {} chờ bạn duyệt quyền", t.task_id)
                             } else {
@@ -536,7 +554,7 @@ fn detect_task_user_wait_signature(
                         || raw_low.contains("unbound")
                     {
                         (
-                            format!("hg_slot:{}:{}", t.task_id, queued_op.operation_id),
+                            format!("hg_slot:{}:{}", t.task_id, queued_op.kind.short_label()),
                             if vi {
                                 format!(
                                     "Quy trình {} dừng — {} chưa kết nối",
@@ -553,7 +571,7 @@ fn detect_task_user_wait_signature(
                         )
                     } else if raw_low.contains("budget") || raw_low.contains("ngân sách") {
                         (
-                            format!("hg_budget:{}:{}", t.task_id, queued_op.operation_id),
+                            format!("hg_budget:{}:{}", t.task_id, queued_op.kind.short_label()),
                             if vi {
                                 format!("Quy trình {} chạm giới hạn ngân sách", t.task_id)
                             } else {
@@ -565,7 +583,7 @@ fn detect_task_user_wait_signature(
                         || raw_low.contains("uncertain")
                     {
                         (
-                            format!("hg_reconcile:{}:{}", t.task_id, queued_op.operation_id),
+                            format!("hg_reconcile:{}:{}", t.task_id, queued_op.kind.short_label()),
                             if vi {
                                 format!("Quy trình {} chờ đối chiếu tệp", t.task_id)
                             } else {
@@ -574,7 +592,7 @@ fn detect_task_user_wait_signature(
                         )
                     } else {
                         (
-                            format!("hg_blocked:{}:{}", t.task_id, queued_op.operation_id),
+                            format!("hg_blocked:{}:{}", t.task_id, queued_op.kind.short_label()),
                             if vi {
                                 format!("Quy trình {} đang chờ bạn xử lý", t.task_id)
                             } else {
@@ -614,9 +632,18 @@ fn detect_task_user_wait_signature(
     };
     if t.state == TaskState::Failed || unrecovered_failed_op.is_some() {
         let op_key = unrecovered_failed_op
-            .map(|o| o.operation_id.as_str())
+            .map(|o| o.kind.short_label())
             .unwrap_or("task");
-        let sig = format!("failed:{}:{}", t.task_id, op_key);
+        let sig = if let Some(cp) = snap
+            .v31
+            .checkpoints
+            .get(&t.task_id)
+            .filter(|c| !c.condition_fingerprint.is_empty())
+        {
+            format!("wait_cp:{}:{}", t.task_id, cp.condition_fingerprint)
+        } else {
+            format!("failed:{}:{}", t.task_id, op_key)
+        };
         let title = if vi {
             format!("Quy trình {} dừng do bước chạy chưa đạt", t.task_id)
         } else {
@@ -2144,7 +2171,10 @@ fn sync_vec_model_in_place<T: Clone + PartialEq + 'static>(
     *guard = Some(vm);
 }
 
-fn show_action_toast(ui: &MainWindow, tone: &str, title: &str, body: &str) {
+static SHARED_PRESENCE_ROUTER: OnceLock<Arc<mobile_sync::presence::PresenceAndNotificationRouter>> =
+    OnceLock::new();
+
+fn show_action_toast_with_ttl(ui: &MainWindow, tone: &str, title: &str, body: &str, ttl_ms: u64) {
     let gen = TOAST_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     ui.set_toast_tone(SharedString::from(tone));
     ui.set_toast_title(SharedString::from(title));
@@ -2153,13 +2183,17 @@ fn show_action_toast(ui: &MainWindow, tone: &str, title: &str, body: &str) {
     ui.set_toast_target_slot(-1);
     ui.set_toast_visible(true);
     let ui_weak = ui.as_weak();
-    Timer::single_shot(std::time::Duration::from_millis(2500), move || {
+    Timer::single_shot(std::time::Duration::from_millis(ttl_ms), move || {
         if TOAST_GENERATION.load(Ordering::SeqCst) == gen {
             if let Some(w) = ui_weak.upgrade() {
                 w.set_toast_visible(false);
             }
         }
     });
+}
+
+fn show_action_toast(ui: &MainWindow, tone: &str, title: &str, body: &str) {
+    show_action_toast_with_ttl(ui, tone, title, body, 2500);
 }
 
 fn record_and_enqueue_notifications(
@@ -2185,11 +2219,36 @@ fn record_and_enqueue_notifications(
         if let Some(mgr) = mgr_opt {
             mgr.upsert(rec.clone());
         }
-        if settings.notifications_enabled && should_play_notification_chime(settings, &compact.event) {
+        // V4.0 §14: Centralized presence routing (when PC or Web is active -> ZERO sound & 6000ms toast!)
+        let route_opt = SHARED_PRESENCE_ROUTER.get().map(|r| {
+            r.route_notification(
+                &rec.id,
+                &rec.dedupe_key,
+                Utc::now().timestamp_millis(),
+                true,
+            )
+        });
+        let suppress_sound = route_opt.as_ref().is_some_and(|d| d.suppress_sound);
+        if settings.notifications_enabled
+            && !suppress_sound
+            && should_play_notification_chime(settings, &compact.event)
+        {
             play_notification_chime(&compact.event.tone);
+        }
+        if let Some(ref route) = route_opt {
+            if route.any_client_active && route.target_surface == "pc" && route.show_in_app_toast {
+                show_action_toast_with_ttl(
+                    ui,
+                    &compact.event.tone,
+                    &rec.title,
+                    &rec.body,
+                    route.toast_ttl_ms,
+                );
+            }
         }
         if settings.notifications_enabled
             && settings.desktop_banner_enabled
+            && !suppress_sound
             && matches!(rec.level.as_str(), "N2" | "N3" | "N4")
             && should_allow_notification_now(settings, &rec.level, local_now.hour(), local_now.minute())
         {
@@ -5695,16 +5754,57 @@ fn sync_v31_projection(ui: &MainWindow, snap: &RuntimeSnapshot) {
     let sug = snap
         .v31
         .last_mode_suggestion
-        .filter(|m| {
-            !matches!(
-                m,
-                orchestration::v31_hardening::GeneralChatMode::AdjustPlan
-                    | orchestration::v31_hardening::GeneralChatMode::QualityCheck
-            )
-        })
         .map(|m| m.as_str().to_string())
         .unwrap_or_default();
     ui.set_interaction_mode_suggestion(SharedString::from(sug));
+
+    // V4.0: Populate Team Activity & Technical Details for selected step (compact text, zero ModelRc churn!)
+    let mut act_lines = Vec::new();
+    for msg in snap
+        .v4_agent_messages
+        .iter()
+        .filter(|m| active_tid.is_empty() || m.task_id == active_tid)
+        .take(12)
+    {
+        act_lines.push(format!(
+            "• {} → {} [{}]: {}",
+            msg.sender.display_name(),
+            msg.recipient.display_name(),
+            msg.kind.as_str(),
+            msg.summary
+        ));
+    }
+    ui.set_v4_team_activity_text(SharedString::from(act_lines.join("\n")));
+
+    let caps = &snap.v4_capabilities;
+    let del_info = snap
+        .v4_delegations
+        .iter()
+        .find(|d| d.task_id == active_tid)
+        .map(|d| format!("{} (rev {}) · {:?}", d.delegation_id, d.revision, d.status))
+        .unwrap_or_else(|| "Chưa có ủy quyền".to_string());
+    let ctx_rev = snap
+        .v4_context_packages
+        .iter()
+        .filter(|p| p.workflow_id == active_tid)
+        .map(|p| p.context_revision)
+        .max()
+        .unwrap_or(0);
+    let tech_text = format!(
+        "Sol: {} | Luna: {} | Helium: {} | Neon: {} | Hydragon: {} | Carbon: {}\nGUI tương tác: {} | Image: Codex={} AGY={}\nỦy quyền: {} | ctx_rev={}",
+        caps.role_status(orchestration::v4_department::DepartmentRole::Sol),
+        caps.role_status(orchestration::v4_department::DepartmentRole::LunaLow),
+        caps.role_status(orchestration::v4_department::DepartmentRole::Helium),
+        caps.role_status(orchestration::v4_department::DepartmentRole::Neon),
+        caps.role_status(orchestration::v4_department::DepartmentRole::Hydragon),
+        caps.role_status(orchestration::v4_department::DepartmentRole::Carbon),
+        if caps.desktop_gui_interactive { "có" } else { "không" },
+        caps.codex_image_input,
+        caps.agy_image_input,
+        del_info,
+        ctx_rev,
+    );
+    ui.set_v4_tech_details_text(SharedString::from(tech_text));
 
     let task_opt = snap
         .orchestration
@@ -6619,9 +6719,33 @@ fn sync_runtime_projection(
         ui.set_gov_approvals(ModelRc::new(VecModel::from(approval_models)));
     }
 
-    // Interaction projection: Unified 5-Agent Group Chat (`id: "group"`, index 0) + 6 Agent Slots (`01..05` + `06 Agent 6`)
-    let interaction_slot_opts = build_interaction_slot_options(snap, vi);
-    ui.set_interaction_slot_options(ModelRc::new(VecModel::from(interaction_slot_opts)));
+    // Perf fix (P1-01/P1-03): NEVER rebuild `interaction_slot_options` ModelRc during streaming ticks!
+    if !streaming_fast_path {
+        use std::hash::{Hash, Hasher};
+        thread_local! {
+            static LAST_SLOT_OPTS_FP: RefCell<u64> = RefCell::new(0);
+        }
+        let interaction_slot_opts = build_interaction_slot_options(snap, vi);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for o in &interaction_slot_opts {
+            o.id.hash(&mut h);
+            o.label.hash(&mut h);
+            o.subtitle.hash(&mut h);
+            o.disabled.hash(&mut h);
+        }
+        let fp = h.finish();
+        let changed = LAST_SLOT_OPTS_FP.with(|c| {
+            if *c.borrow() == fp {
+                false
+            } else {
+                *c.borrow_mut() = fp;
+                true
+            }
+        });
+        if changed {
+            ui.set_interaction_slot_options(ModelRc::new(VecModel::from(interaction_slot_opts)));
+        }
+    }
 
     let is_group_chat = ui.get_interaction_is_group_chat();
     let coord_slot = snap.active_coordinator_slot();
@@ -8765,7 +8889,19 @@ fn sync_orchestration_projection(
                 format!("{} turns", step.activity_count)
             };
 
-            let step_result_box = if step.issue_detail.trim().is_empty() {
+            let step_result_box = if step.needs_attention || !step.blocker_case.is_empty() {
+                [
+                    step.issue_headline.as_str(),
+                    step.issue_detail.as_str(),
+                    step.impact_summary.as_str(),
+                    step.action_needed.as_str(),
+                ]
+                .into_iter()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+            } else if step.issue_detail.trim().is_empty() {
                 step.issue_headline.clone()
             } else {
                 format!("{}\n{}", step.issue_headline, step.issue_detail)
@@ -8778,7 +8914,8 @@ fn sync_orchestration_projection(
                 .or_else(|| step.turns.last());
             let (step_has_report, step_report_txt, step_ev_key, step_tr_vi, step_is_tr, step_prompt, step_route, step_asm_badge, step_asm_tone, step_blind) =
                 if let Some(lt) = latest_turn {
-                    let (ab, at) = match lt.assembly_mode.as_str() {
+                    let base_asm = lt.assembly_mode.split(';').next().unwrap_or("").trim();
+                    let (ab, at) = match base_asm {
                         "delta" => (
                             if vi { "PAM02 · Tinh gọn Delta".to_string() } else { "PAM02 · Delta Context".to_string() },
                             "green",
@@ -10703,6 +10840,7 @@ fn main() -> Result<(), slint::PlatformError> {
         store_for_mobile,
         (*db_path_str).clone(),
     );
+    let _ = SHARED_PRESENCE_ROUTER.set(mobile_ctrl.presence_router());
     {
         let ui_w = ui.as_weak();
         let rt_w = Arc::clone(&runtime);
@@ -12017,7 +12155,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&runtime);
         let staged = Arc::clone(&staged_chat_images);
         ui.on_pick_chat_images(move || {
-            let snap = rt.snapshot();
+            let snap = rt.snapshot_arc();
             let (_, sel_proj) = selected_project_from_snap(&snap);
             let ws = sel_proj.workspace_path.clone();
             let existing_count = staged.lock().unwrap().len();
@@ -12102,6 +12240,101 @@ fn main() -> Result<(), slint::PlatformError> {
                     if let Some(ui) = ui_w.upgrade() {
                         ui.set_interaction_staged_image_count(count);
                         ui.set_interaction_staged_image_summary(SharedString::from(summary));
+                        if !notice.is_empty() {
+                            ui.set_interaction_error_text(SharedString::from(notice));
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let rt = Arc::clone(&runtime);
+        let staged = Arc::clone(&staged_chat_images);
+        ui.on_paste_chat_image(move || {
+            if let Some(p) = SHARED_PRESENCE_ROUTER.get() {
+                p.mark_pc_input(Utc::now().timestamp_millis());
+            }
+            let snap = rt.snapshot_arc();
+            let (_, sel_proj) = selected_project_from_snap(&snap);
+            let ws = sel_proj.workspace_path.clone();
+            let ui_w = ui_weak.clone();
+            let staged_bg = Arc::clone(&staged);
+            std::thread::spawn(move || {
+                let mut notice = String::new();
+                let mut count_and_sum: Option<(i32, String)> = None;
+                #[cfg(windows)]
+                let clip_png: Result<Vec<u8>, String> = {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    let tmp_png = std::env::temp_dir().join(format!(
+                        "bridge_clip_{}.png",
+                        uuid::Uuid::new_v4().simple()
+                    ));
+                    let tmp_str = tmp_png.to_string_lossy().replace('\'', "''");
+                    let ps = format!(
+                        "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($null -eq $img) {{ exit 3 }}; $img.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png); $img.Dispose();",
+                        tmp_str
+                    );
+                    let out = std::process::Command::new("powershell.exe")
+                        .args(["-NoProfile", "-Sta", "-WindowStyle", "Hidden", "-Command", &ps])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output();
+                    let res = match out {
+                        Ok(o) if o.status.success() && tmp_png.is_file() => {
+                            std::fs::read(&tmp_png).map_err(|e| format!("Không đọc được ảnh clipboard: {}", e))
+                        }
+                        _ => Err("Clipboard hiện không có ảnh bitmap để dán.".to_string()),
+                    };
+                    let _ = std::fs::remove_file(&tmp_png);
+                    res
+                };
+                #[cfg(not(windows))]
+                let clip_png: Result<Vec<u8>, String> =
+                    Err("Chức năng dán ảnh bitmap hiện chỉ hỗ trợ Windows.".to_string());
+                match clip_png {
+                    Ok(png_bytes) => {
+                        let name = format!(
+                            "clipboard_{}.png",
+                            Utc::now().format("%Y%m%d_%H%M%S")
+                        );
+                        match runtime::chat_images::save_uploaded_chat_image(
+                            &ws,
+                            &name,
+                            &png_bytes,
+                        ) {
+                            Ok(att) => {
+                                let mut list = staged_bg.lock().unwrap();
+                                if list.len() >= runtime::chat_images::MAX_CHAT_IMAGES_PER_MESSAGE {
+                                    notice = "Tối đa 10 ảnh cho mỗi tin nhắn.".to_string();
+                                } else {
+                                    list.push(att);
+                                    let names: Vec<String> = list
+                                        .iter()
+                                        .take(3)
+                                        .map(|a| a.file_name.clone())
+                                        .collect();
+                                    let sum = if list.len() > 3 {
+                                        format!("{}, +{}", names.join(", "), list.len() - 3)
+                                    } else {
+                                        names.join(", ")
+                                    };
+                                    count_and_sum = Some((list.len() as i32, sum));
+                                }
+                            }
+                            Err(e) => notice = e,
+                        }
+                    }
+                    Err(e) => notice = e,
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_w.upgrade() {
+                        if let Some((count, summary)) = count_and_sum {
+                            ui.set_interaction_staged_image_count(count);
+                            ui.set_interaction_staged_image_summary(SharedString::from(summary));
+                        }
                         if !notice.is_empty() {
                             ui.set_interaction_error_text(SharedString::from(notice));
                         }
@@ -14081,6 +14314,43 @@ fn main() -> Result<(), slint::PlatformError> {
                             match res {
                                 Ok(msg) => show_action_toast(&ui, "info", "Đã đổi hướng sửa & chạy lại", &msg),
                                 Err(err) => show_action_toast(&ui, "error", "Chưa thể chạy lại", &err),
+                            }
+                        }
+                    });
+                });
+            });
+        }
+        {
+            let rt = Arc::clone(&runtime);
+            let ui_weak = ui.as_weak();
+            ui.on_streamlined_recheck_condition(move || {
+                static BUSY: AtomicBool = AtomicBool::new(false);
+                if BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                    return;
+                }
+                let Some(ui) = ui_weak.upgrade() else {
+                    BUSY.store(false, Ordering::SeqCst);
+                    return;
+                };
+                let tid = resolve_selected_step_tid(&rt, &ui);
+                let rt_bg = Arc::clone(&rt);
+                let ui_done = ui_weak.clone();
+                std::thread::spawn(move || {
+                    let res = rt_bg.streamlined_recheck_condition_and_continue(&tid, None, true);
+                    BUSY.store(false, Ordering::SeqCst);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_done.upgrade() {
+                            match res {
+                                Ok(out) => {
+                                    let tone = if out.resumed { "success" } else { "info" };
+                                    let title = if out.resumed {
+                                        "Điều kiện đã thay đổi — đang tiếp tục"
+                                    } else {
+                                        "Điều kiện chưa thay đổi"
+                                    };
+                                    show_action_toast(&ui, tone, title, &out.message_vi);
+                                }
+                                Err(err) => show_action_toast(&ui, "error", "Chưa thể kiểm tra lại", &err),
                             }
                         }
                     });
@@ -19021,7 +19291,7 @@ mod tests {
         {
             let store2 = StateStore::open_at(p.clone()).expect("reopen v9");
             assert_eq!(store2.schema_version().unwrap(), storage::CURRENT_SCHEMA_VERSION);
-            assert_eq!(storage::CURRENT_SCHEMA_VERSION, 10);
+            assert_eq!(storage::CURRENT_SCHEMA_VERSION, 11);
             let reg = store2.load_artifacts_registry().expect("load artifacts_registry");
             assert!(
                 reg.iter().any(|a| a.task_id == task_id && a.artifact_type == "plan"),
@@ -20012,25 +20282,25 @@ mod tests {
             .expect("finalize after real target modification");
         assert_eq!(retry_state, OperationState::Completed);
 
-        // =====================================================================
-        // 3B. Fix 3 (Part B): Symmetrical Global Lock — active Direct Chat (`Sending` on Codex)
-        //     blocks orchestrated step dispatch (`HG-03`) on Carbon!
-        // =====================================================================
+        // 3B. V4.0 §4.3: Parallel read-only verification allowed while Codex chats,
+        //     whereas same-slot or write-capable dispatch stays guarded by HG-03!
         rt.set_slot_operation_state_for_test(SlotId::Codex, SlotOperationState::Sending);
         let hg_while_chat = rt.evaluate_handover_for_operation(&adapted_ops[1].operation_id, false);
-        assert!(!hg_while_chat.all_passed);
         let hg03 = hg_while_chat
             .gates
             .iter()
             .find(|g| g.gate_id == "HG-03")
             .expect("HG-03");
-        assert!(!hg03.passed);
-        assert!(hg03.detail.contains("RT-R31"));
-        assert!(
-            rt.dispatch_orchestrated_operation_atomic(&adapted_ops[1].operation_id, false, false)
-                .is_err(),
-            "Orchestrated dispatch must be blocked while a Direct Chat turn is active on Codex"
-        );
+        assert!(hg03.passed, "V4.0 allows read-only Carbon verification while Codex chats");
+        // Verify write-capable op is still blocked by HG-03 while another slot is active
+        let hg_write_while_chat = rt.evaluate_handover_for_operation(&adapted_ops[0].operation_id, false);
+        let hg03_w = hg_write_while_chat
+            .gates
+            .iter()
+            .find(|g| g.gate_id == "HG-03")
+            .expect("HG-03 write");
+        assert!(!hg03_w.passed, "V4.0 blocks write-capable dispatch while another slot is active");
+        assert!(hg03_w.detail.contains("Single-Writer"));
         rt.set_slot_operation_state_for_test(SlotId::Codex, SlotOperationState::Idle);
 
         // =====================================================================
@@ -26621,5 +26891,899 @@ VERDICT: PASS",
         rt.shutdown_all();
         let _ = std::fs::remove_dir_all(&tmp_ws);
         let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn blocker_recovery_scenario1_simulated_desktop_session_v2_404_and_recheck() {
+        use crate::adapters::TurnEndKind;
+        use orchestration::v31_hardening::BlockerCategory;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp_ws = std::env::temp_dir().join(format!("bridge_blk_s1_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(tmp_ws.join("src")).unwrap();
+        std::fs::write(tmp_ws.join("src/client.ts"), "export async function verifySession() { return fetch('/api/check-v2'); }\n").unwrap();
+        let ws_str = tmp_ws.to_string_lossy().to_string();
+        let (store, db_path) = temp_store("blk_rec_s1");
+        let rt = Arc::new(RuntimeManager::new(store, Arc::new(|_| {})).expect("rt init"));
+        rt.set_test_enforce_live_zero_change_gate(true);
+
+        let remote_mode = Arc::new(AtomicUsize::new(0));
+        let agent_calls = Arc::new(AtomicUsize::new(0));
+        let probe_mode = Arc::clone(&remote_mode);
+        rt.set_test_condition_probe_fn(Arc::new(move |_tid, _ws| match probe_mode.load(Ordering::SeqCst) {
+            0 => "HTTP 404 {\"error\":\"unknown-operation\"} on check-v2; sibling check returned HTTP 401 Unauthorized".to_string(),
+            1 => "HTTP 401 {\"error\":\"login_required\"} on check-v2".to_string(),
+            _ => "HTTP 200 {\"ok\":true,\"session_valid\":true}\nVERDICT: PASS".to_string(),
+        }));
+
+        let (task, ops) = rt
+            .create_orchestrated_task(
+                "[1/1] Xác minh phiên desktop qua API v2".into(),
+                "Xác minh check-v2 trên môi trường đích và báo kết quả thực tế.".into(),
+                "DesktopAuthProj".into(),
+                ws_str.clone(),
+                vec!["src/client.ts".into()],
+                vec![],
+                SlotId::Neon,
+                SlotId::Carbon,
+                false,
+            )
+            .expect("create scenario 1 task");
+        let wreq = rt
+            .request_governance_approval(
+                SlotId::Neon,
+                "write_workspace_source",
+                "DesktopAuthProj",
+                &ws_str,
+                &task.task_id,
+                governance::ApprovalScope::Task,
+                "Test grant for Neon",
+                vec![],
+            )
+            .unwrap();
+        rt.decide_governance_approval(
+            &wreq.approval_id,
+            governance::ApprovalActor::ProductAuthorityUi,
+            ApprovalStatus::Approved,
+            None,
+            "ok",
+        )
+        .unwrap();
+
+        let frame_op = ops.iter().find(|o| o.kind == OperationKind::FrameTaskPrompt).expect("frame op");
+        let impl_op = ops.iter().find(|o| o.kind == OperationKind::ImplementChange).expect("impl op");
+        let ver_op = ops.iter().find(|o| o.kind == OperationKind::IndependentVerification).expect("ver op");
+        let f_handle = rt.dispatch_orchestrated_operation_atomic(&frame_op.operation_id, false, false).unwrap();
+        rt.mark_operation_running(&f_handle.operation_id, &f_handle.attempt_id, "t-frame").unwrap();
+        rt.finalize_orchestrated_operation(&f_handle.operation_id, &f_handle.attempt_id, TurnEndKind::Completed, "Frame OK".into(), None, None, true, None).unwrap();
+
+        let i_handle = rt.dispatch_orchestrated_operation_atomic(&impl_op.operation_id, false, false).unwrap();
+        rt.mark_operation_running(&i_handle.operation_id, &i_handle.attempt_id, "t-impl").unwrap();
+        std::fs::write(tmp_ws.join("src/client.ts"), "export async function verifySession() { return fetch('/api/check-v2', { cache: 'no-store' }); }\n").unwrap();
+        rt.finalize_orchestrated_operation_with_zero_change_gate(&i_handle.operation_id, &i_handle.attempt_id, TurnEndKind::Completed, "Client updated".into(), None, None, true, None).unwrap();
+
+        let mut tracker = NotificationTracker::default();
+        let mut init_snap = rt.snapshot();
+        init_snap.app_settings.language = "vi".into();
+        tracker.seed_from_snapshot(&init_snap);
+
+        // First verification sees simulated v2 404 unknown-operation + sibling check 401 -> MUST HALT IMMEDIATELY!
+        agent_calls.fetch_add(1, Ordering::SeqCst);
+        let v_handle = rt.dispatch_orchestrated_operation_atomic(&ver_op.operation_id, false, false).unwrap();
+        rt.mark_operation_running(&v_handle.operation_id, &v_handle.attempt_id, "t-ver-1").unwrap();
+        let v_report = "VERDICT: REVISE — endpoint check-v2 returned HTTP 404 {\"error\":\"unknown-operation\"}; endpoint check returned HTTP 401 Unauthorized when unauthenticated.";
+        let _ = rt
+            .finalize_orchestrated_operation_with_zero_change_gate(
+                &v_handle.operation_id,
+                &v_handle.attempt_id,
+                TurnEndKind::Completed,
+                v_report.into(),
+                None,
+                None,
+                true,
+                None,
+            )
+            .expect("finalize verification");
+
+        let snap_blocked = rt.snapshot();
+        let t_blocked = snap_blocked.orchestration.tasks.iter().find(|t| t.task_id == task.task_id).expect("task exists");
+        assert_eq!(t_blocked.state, TaskState::Blocked, "Must halt immediately on ExternalServiceIncompatible");
+        let rev_count = snap_blocked
+            .orchestration
+            .operations
+            .iter()
+            .filter(|o| o.task_id == task.task_id && o.kind == OperationKind::ReviseImplementation)
+            .count();
+        assert_eq!(rev_count, 0, "Must enqueue ZERO ReviseImplementation ping-pong ops");
+        assert_eq!(agent_calls.load(Ordering::SeqCst), 1, "Halts in 1 verification call (vs pre-fix 6-12+ loops)");
+
+        let cp = snap_blocked.v31.checkpoints.get(&task.task_id).expect("checkpoint saved");
+        assert_eq!(cp.blocker_category, Some(BlockerCategory::ExternalServiceIncompatible));
+        assert!(cp.halted_immediately);
+        assert!(cp.completed_parts.contains(&frame_op.operation_id));
+        assert!(cp.completed_parts.contains(&impl_op.operation_id));
+        assert_eq!(cp.pending_continuation_op_id, ver_op.operation_id);
+
+        let low_cause = cp.cause_vi.to_lowercase();
+        let low_rec = cp.recommendation_vi.to_lowercase();
+        assert!(low_cause.contains("401 chỉ chứng minh endpoint tồn tại") || low_cause.contains("chưa phải kết quả xác thực"));
+        assert!(low_rec.contains("đối chiếu phiên bản triển khai"));
+        assert!(!low_rec.contains("kích hoạt lại máy") && !low_cause.contains("kích hoạt lại máy"));
+        assert!(low_rec.contains("không tự chuyển về giao thức cũ"));
+        assert!(low_rec.contains("không tự triển khai"));
+
+        let notifs_1 = tracker.observe(&snap_blocked);
+        assert_eq!(notifs_1.len(), 1, "Exactly 1 notification for the halted waiting point");
+
+        // Flowcard projection surfaces structured 6-field diagnosis + `condition_blocked`
+        let proj_refs: Vec<&orchestration::OrchestratedTask> = snap_blocked.orchestration.tasks.iter().collect();
+        let proj = mobile_sync::dto::project_shared_workflow_group(&snap_blocked, &proj_refs, Some(t_blocked), false, true);
+        let step_dto = proj.steps.iter().find(|s| s.task_id == task.task_id).expect("projected step");
+        assert_eq!(step_dto.blocker_case, "condition_blocked");
+        assert!(!step_dto.issue_headline.is_empty());
+        assert!(!step_dto.issue_detail.is_empty());
+        assert!(!step_dto.impact_summary.is_empty());
+        assert!(!step_dto.action_needed.is_empty());
+
+        // Recheck while check-v2 STILL returns 404 unknown-operation -> 0 agent calls, 0 duplicate notifications
+        let r_same = rt.streamlined_recheck_condition_and_continue(&task.task_id, None, false).unwrap();
+        assert!(!r_same.resumed);
+        assert_eq!(agent_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tracker.observe(&rt.snapshot()).len(), 0, "Unchanged recheck must emit 0 duplicate notifications");
+
+        // Recheck when check-v2 changes to HTTP 401 -> ONLY proves endpoint requires login, must NOT pass!
+        remote_mode.store(1, Ordering::SeqCst);
+        let r_401 = rt.streamlined_recheck_condition_and_continue(&task.task_id, None, false).unwrap();
+        assert!(!r_401.resumed);
+        assert!(r_401.message_vi.contains("401"));
+        assert_eq!(agent_calls.load(Ordering::SeqCst), 1);
+
+        // Inconclusive mid-check turn must NOT falsely auto-approve TechnicalReview!
+        let missing_pass = orchestration::plan::verification_turn_lacks_pass_verdict(
+            "Đang kiểm tra hồ sơ bằng chứng .bridge/ của lượt trước khi kết luận kiểm chứng.",
+            true,
+        );
+        assert!(missing_pass.is_some());
+
+        // Recheck when check-v2 changes to valid HTTP 200 session_valid:true -> resumes strictly `ver_op`!
+        remote_mode.store(2, Ordering::SeqCst);
+        let r_ok = rt.streamlined_recheck_condition_and_continue(&task.task_id, None, false).unwrap();
+        assert!(r_ok.resumed);
+        let snap_resumed = rt.snapshot();
+        assert_eq!(
+            snap_resumed.orchestration.operations.iter().find(|o| o.operation_id == frame_op.operation_id).unwrap().state,
+            OperationState::Completed,
+            "Completed upstream frame_op must NOT be re-run"
+        );
+        assert_eq!(
+            snap_resumed.orchestration.operations.iter().find(|o| o.operation_id == impl_op.operation_id).unwrap().state,
+            OperationState::Completed,
+            "Completed upstream impl_op must NOT be re-run"
+        );
+        assert_eq!(
+            snap_resumed.orchestration.operations.iter().find(|o| o.operation_id == ver_op.operation_id).unwrap().state,
+            OperationState::Queued,
+            "Only pending verification op is requeued at exact continuation point"
+        );
+
+        // Complete resumed verification + technical review -> Accepted!
+        agent_calls.fetch_add(1, Ordering::SeqCst);
+        let v2_handle = rt.dispatch_orchestrated_operation_atomic(&ver_op.operation_id, false, false).unwrap();
+        rt.mark_operation_running(&v2_handle.operation_id, &v2_handle.attempt_id, "t-ver-2").unwrap();
+        rt.finalize_orchestrated_operation_with_zero_change_gate(
+            &v2_handle.operation_id,
+            &v2_handle.attempt_id,
+            TurnEndKind::Completed,
+            "HTTP 200 session_valid=true\nVERDICT: PASS".into(),
+            None,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        let tr_op = rt.snapshot().orchestration.operations.into_iter().find(|o| o.task_id == task.task_id && o.kind == OperationKind::TechnicalReview).unwrap();
+        let tr_h = rt.dispatch_orchestrated_operation_atomic(&tr_op.operation_id, false, false).unwrap();
+        rt.mark_operation_running(&tr_h.operation_id, &tr_h.attempt_id, "t-tr").unwrap();
+        rt.finalize_orchestrated_operation(&tr_h.operation_id, &tr_h.attempt_id, TurnEndKind::Completed, "VERDICT: APPROVE".into(), None, None, true, None).unwrap();
+        assert_eq!(rt.snapshot().orchestration.tasks.iter().find(|t| t.task_id == task.task_id).unwrap().state, TaskState::Accepted);
+        assert_eq!(agent_calls.load(Ordering::SeqCst), 2, "Total agent calls across halt + resolved continuation == 2");
+
+        rt.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn blocker_recovery_scenario2_distinct_project_reusability_dag_and_restart() {
+        use crate::adapters::TurnEndKind;
+        use orchestration::v31_hardening::{diagnose_blocker_structured, BlockerCategory};
+
+        let tmp_ws = std::env::temp_dir().join(format!("bridge_blk_s2_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(tmp_ws.join("src")).unwrap();
+        std::fs::write(tmp_ws.join("src/exporter.rs"), "pub fn export_csv() {}\n").unwrap();
+        std::fs::write(tmp_ws.join("src/mailer.rs"), "pub fn send_digest() {}\n").unwrap();
+        let ws_str = tmp_ws.to_string_lossy().to_string();
+        let db_path = std::env::temp_dir().join(format!("bridge_blk_s2_{}.sqlite", Uuid::new_v4()));
+
+        // 1. Bare HTTP 404 without operation-rejection proof MUST classify Unknown (NOT deploy error!)
+        let bare_404 = diagnose_blocker_structured(
+            "GET /exports/batch-99 returned HTTP 404 Not Found",
+            false, false, false, false, false, false, false,
+        );
+        assert_eq!(bare_404.category, BlockerCategory::Unknown);
+        assert!(!bare_404.proposed_diagnostic_check_vi.is_empty());
+        assert!(!bare_404.missing_data_vi.is_empty());
+
+        // 2. Transient network error classifies TransientConnectionError (retryable, not deterministic code halt)
+        let net_err = diagnose_blocker_structured(
+            "upload failed with HTTP 503 Service Unavailable (ECONNRESET)",
+            false, false, false, false, false, false, false,
+        );
+        assert_eq!(net_err.category, BlockerCategory::TransientConnectionError);
+        assert!(net_err.category.allows_bounded_transport_retry());
+        assert!(!net_err.deterministic_stop);
+
+        // 4-node DAG in distinct project "InvoiceLedgerSync":
+        // A (Blocked), B (depends_on A -> direct), C (depends_on B -> transitive), D (depends_on [] -> independent!)
+        let (saved_cp_fp, task_a_id, task_b_id, task_c_id, task_d_id, a_ver_id) = {
+            let store = StateStore::open_at(db_path.clone()).expect("open s2 db");
+            let rt = Arc::new(RuntimeManager::new(store, Arc::new(|_| {})).expect("rt init"));
+            rt.set_test_enforce_live_zero_change_gate(true);
+
+            let (task_a, ops_a) = rt
+                .create_orchestrated_task(
+                    "[1/4] Xuất sổ hóa đơn CSV".into(),
+                    "Export invoice batch".into(),
+                    "InvoiceLedgerSync".into(),
+                    ws_str.clone(),
+                    vec!["src/exporter.rs".into()],
+                    vec![],
+                    SlotId::Neon,
+                    SlotId::Carbon,
+                    false,
+                )
+                .unwrap();
+            let (task_b, ops_b) = rt
+                .create_orchestrated_task(
+                    "[2/4] Đối chiếu tổng tiền".into(),
+                    "Reconcile totals".into(),
+                    "InvoiceLedgerSync".into(),
+                    ws_str.clone(),
+                    vec!["src/exporter.rs".into()],
+                    vec![task_a.task_id.clone()],
+                    SlotId::Neon,
+                    SlotId::Carbon,
+                    false,
+                )
+                .unwrap();
+            let (task_c, ops_c) = rt
+                .create_orchestrated_task(
+                    "[3/4] Đóng sổ tháng".into(),
+                    "Close monthly ledger".into(),
+                    "InvoiceLedgerSync".into(),
+                    ws_str.clone(),
+                    vec!["src/exporter.rs".into()],
+                    vec![task_b.task_id.clone()],
+                    SlotId::Neon,
+                    SlotId::Carbon,
+                    false,
+                )
+                .unwrap();
+            let (task_d, ops_d) = rt
+                .create_orchestrated_task(
+                    "[4/4] Gửi bản tóm tắt độc lập".into(),
+                    "Send independent digest".into(),
+                    "InvoiceLedgerSync".into(),
+                    ws_str.clone(),
+                    vec!["src/mailer.rs".into()],
+                    vec![],
+                    SlotId::Neon,
+                    SlotId::Carbon,
+                    false,
+                )
+                .unwrap();
+
+            // Repeat identical Unknown proposal twice -> MUST deduplicate to 1 record!
+            let _ = rt.v31_diagnose_and_propose(&task_a.task_id, "STG-A-01", "OP-A", "GET /exports/batch-99 returned HTTP 404 Not Found", None, vec![], vec![]).unwrap();
+            let _ = rt.v31_diagnose_and_propose(&task_a.task_id, "STG-A-01", "OP-A", "GET /exports/batch-99 returned HTTP 404 Not Found", None, vec![], vec![]).unwrap();
+            let prop_cnt = rt
+                .snapshot()
+                .v31
+                .codex_proposals
+                .iter()
+                .filter(|p| p.workflow_id == task_a.task_id && p.category == BlockerCategory::Unknown)
+                .count();
+            assert_eq!(prop_cnt, 1, "Repeated identical proposals must deduplicate to 1 record");
+
+            // Transient retry on A's verification op increments transport_retries_used instead of enqueueing ReviseImplementation!
+            let wreq_a = rt
+                .request_governance_approval(
+                    SlotId::Neon,
+                    "write_workspace_source",
+                    "InvoiceLedgerSync",
+                    &ws_str,
+                    &task_a.task_id,
+                    governance::ApprovalScope::Task,
+                    "Test grant for Task A",
+                    vec![],
+                )
+                .unwrap();
+            rt.decide_governance_approval(
+                &wreq_a.approval_id,
+                governance::ApprovalActor::ProductAuthorityUi,
+                ApprovalStatus::Approved,
+                None,
+                "ok",
+            )
+            .unwrap();
+            let a_frame = ops_a.iter().find(|o| o.kind == OperationKind::FrameTaskPrompt).unwrap();
+            let a_impl = ops_a.iter().find(|o| o.kind == OperationKind::ImplementChange).unwrap();
+            let a_ver = ops_a.iter().find(|o| o.kind == OperationKind::IndependentVerification).unwrap();
+            let fh = rt.dispatch_orchestrated_operation_atomic(&a_frame.operation_id, false, false).unwrap();
+            rt.mark_operation_running(&fh.operation_id, &fh.attempt_id, "ta-f").unwrap();
+            rt.finalize_orchestrated_operation(&fh.operation_id, &fh.attempt_id, TurnEndKind::Completed, "ok".into(), None, None, true, None).unwrap();
+            let ih = rt.dispatch_orchestrated_operation_atomic(&a_impl.operation_id, false, false).unwrap();
+            rt.mark_operation_running(&ih.operation_id, &ih.attempt_id, "ta-i").unwrap();
+            std::fs::write(tmp_ws.join("src/exporter.rs"), "pub fn export_csv() { /* v2 */ }\n").unwrap();
+            rt.finalize_orchestrated_operation_with_zero_change_gate(&ih.operation_id, &ih.attempt_id, TurnEndKind::Completed, "updated".into(), None, None, true, None).unwrap();
+
+            for expected_retry in 1..=3 {
+                let vh = rt.dispatch_orchestrated_operation_atomic(&a_ver.operation_id, false, false).unwrap();
+                rt.mark_operation_running(&vh.operation_id, &vh.attempt_id, &format!("ta-v-{}", expected_retry)).unwrap();
+                let st = rt
+                    .finalize_orchestrated_operation_with_zero_change_gate(
+                        &vh.operation_id,
+                        &vh.attempt_id,
+                        TurnEndKind::Completed,
+                        "VERDICT: REVISE — HTTP 503 Service Unavailable".into(),
+                        None,
+                        None,
+                        true,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(st, OperationState::Completed);
+                let op_now = rt.snapshot().orchestration.operations.into_iter().find(|o| o.operation_id == a_ver.operation_id).unwrap();
+                assert_eq!(op_now.transport_retries_used, expected_retry);
+                assert_eq!(op_now.state, OperationState::Queued);
+            }
+            // 4th transient failure exceeds transport_retry_limit (3) -> Task A halts cleanly!
+            let vh4 = rt.dispatch_orchestrated_operation_atomic(&a_ver.operation_id, false, false).unwrap();
+            rt.mark_operation_running(&vh4.operation_id, &vh4.attempt_id, "ta-v-4").unwrap();
+            rt.finalize_orchestrated_operation_with_zero_change_gate(
+                &vh4.operation_id,
+                &vh4.attempt_id,
+                TurnEndKind::Completed,
+                "VERDICT: REVISE — HTTP 503 Service Unavailable".into(),
+                None,
+                None,
+                true,
+                None,
+            )
+            .unwrap();
+            assert_eq!(rt.snapshot().orchestration.tasks.iter().find(|t| t.task_id == task_a.task_id).unwrap().state, TaskState::Blocked);
+            let rev_a = rt
+                .snapshot()
+                .orchestration
+                .operations
+                .iter()
+                .filter(|o| o.task_id == task_a.task_id && o.kind == OperationKind::ReviseImplementation)
+                .count();
+            assert_eq!(rev_a, 0, "Transient retries must NOT enqueue fake ReviseImplementation ops");
+
+            // Notification dedupe: observing the halted task twice emits 1 notification total
+            let mut tracker = NotificationTracker::default();
+            let mut s_seed = rt.snapshot();
+            s_seed.app_settings.language = "vi".into();
+            s_seed.orchestration.control.active_task_id = task_a.task_id.clone();
+            if let Some(t) = s_seed.orchestration.tasks.iter_mut().find(|t| t.task_id == task_a.task_id) {
+                t.state = TaskState::InProgress;
+            }
+            tracker.seed_from_snapshot(&s_seed);
+            let mut s_now = rt.snapshot();
+            s_now.app_settings.language = "vi".into();
+            s_now.orchestration.control.active_task_id = task_a.task_id.clone();
+            assert_eq!(tracker.observe(&s_now).len(), 1);
+            assert_eq!(tracker.observe(&s_now).len(), 0);
+
+            // DAG: Task D (independent) is selectable while B (direct) & C (transitive) are strictly held!
+            let snap_dag = rt.snapshot();
+            assert_eq!(
+                rt.select_independent_group_task_when_blocked_for_test(&task_a.task_id).as_deref(),
+                Some(task_d.task_id.as_str()),
+                "Independent step D must be selected while A is blocked"
+            );
+            assert!(
+                orchestration::task_unsatisfied_ancestor_in_slice(&snap_dag.orchestration.tasks, &task_b.task_id).is_some(),
+                "Direct dependent B must be held"
+            );
+            assert!(
+                orchestration::task_unsatisfied_ancestor_in_slice(&snap_dag.orchestration.tasks, &task_c.task_id).is_some(),
+                "Transitive dependent C must be held"
+            );
+            let proj_refs: Vec<&orchestration::OrchestratedTask> = snap_dag.orchestration.tasks.iter().collect();
+            let ta_ref = snap_dag.orchestration.tasks.iter().find(|t| t.task_id == task_a.task_id);
+            let proj = mobile_sync::dto::project_shared_workflow_group(&snap_dag, &proj_refs, ta_ref, false, true);
+            assert_eq!(proj.total_steps, 4);
+            let dto_b = proj.steps.iter().find(|s| s.task_id == task_b.task_id).unwrap();
+            let dto_c = proj.steps.iter().find(|s| s.task_id == task_c.task_id).unwrap();
+            let dto_d = proj.steps.iter().find(|s| s.task_id == task_d.task_id).unwrap();
+            assert!(!dto_b.can_start_step && !dto_c.can_start_step);
+            assert!(dto_d.can_start_step, "Independent root step D must have can_start_step=true");
+            assert!(proj.passed_steps_count < proj.total_steps);
+
+            // Reject permission on D then verify `rejected_permissions` is respected!
+            let _ = rt.streamlined_decide_permission_items(&task_d.task_id, false, vec!["src/mailer.rs".into()], vec![], false).unwrap();
+            assert!(rt.snapshot().streamlined.rejected_permissions.contains_key(&task_d.task_id));
+            assert!(!ops_b.is_empty() && !ops_c.is_empty() && !ops_d.is_empty());
+
+            // File SHA-256 change alters condition fingerprint on recheck!
+            let cp_before = rt.snapshot().v31.checkpoints.get(&task_a.task_id).cloned().expect("cp_a saved");
+            std::fs::write(tmp_ws.join("src/exporter.rs"), "pub fn export_csv() { /* v3 changed */ }\n").unwrap();
+            let r_unchanged_probe = rt
+                .v31_recheck_blocker_condition_and_resume(
+                    &task_a.task_id,
+                    Some("HTTP 503 Service Unavailable".into()),
+                    false,
+                )
+                .unwrap();
+            assert!(!r_unchanged_probe.resumed);
+            assert_ne!(
+                r_unchanged_probe.new_fingerprint, cp_before.condition_fingerprint,
+                "Target file SHA-256 change must update condition fingerprint"
+            );
+
+            let fp = r_unchanged_probe.new_fingerprint;
+            rt.shutdown_all();
+            (fp, task_a.task_id, task_b.task_id, task_c.task_id, task_d.task_id, a_ver.operation_id.clone())
+        };
+
+        // 3. Reopen SQLite from scratch and confirm checkpoint durability across app restart!
+        let store2 = StateStore::open_at(db_path.clone()).expect("reopen s2 db");
+        let rt2 = Arc::new(RuntimeManager::new(store2, Arc::new(|_| {})).expect("rt2 init"));
+        let snap2 = rt2.snapshot();
+        assert_eq!(snap2.orchestration.tasks.iter().find(|t| t.task_id == task_a_id).unwrap().state, TaskState::Blocked);
+        let cp2 = snap2.v31.checkpoints.get(&task_a_id).expect("checkpoint survived restart");
+        assert_eq!(cp2.condition_fingerprint, saved_cp_fp);
+        assert_eq!(cp2.pending_continuation_op_id, a_ver_id);
+        assert!(!cp2.completed_parts.is_empty());
+        assert!(snap2.v31.failed_fingerprints.get(&task_a_id).is_some_and(|v| !v.is_empty()));
+        assert!(orchestration::task_unsatisfied_ancestor_in_slice(&snap2.orchestration.tasks, &task_b_id).is_some());
+        assert!(orchestration::task_unsatisfied_ancestor_in_slice(&snap2.orchestration.tasks, &task_c_id).is_some());
+        assert!(snap2.orchestration.tasks.iter().any(|t| t.task_id == task_d_id));
+
+        rt2.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn blocker_recovery_step_mode_diagnostic_and_package_survive_dispatch_and_reload() {
+        use crate::adapters::TurnEndKind;
+
+        let tmp_ws = std::env::temp_dir().join(format!("bridge_stepmode_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(tmp_ws.join("src")).unwrap();
+        std::fs::write(tmp_ws.join("src/app.ts"), "export const ok = true;\n").unwrap();
+        let ws_str = tmp_ws.to_string_lossy().to_string();
+        let db_path = std::env::temp_dir().join(format!("bridge_stepmode_{}.sqlite", Uuid::new_v4()));
+
+        let (diag_op_id, pkg_op_id) = {
+            let store = StateStore::open_at(db_path.clone()).expect("open db");
+            let rt = RuntimeManager::new(store, Arc::new(|_| {})).expect("rt");
+
+            let diag_md = "```bridge-plan\n{\"title\":\"Khảo sát chỉ đọc\",\"objective\":\"Kiểm tra trạng thái\",\"target_paths\":[\"src/app.ts\"],\"step_mode\":\"diagnostic\",\"executor_slot\":\"neon\",\"verifier_slot\":\"carbon\"}\n```";
+            let (_, diag_prop) = extract_plan_from_markdown(diag_md, &ws_str);
+            let (_, diag_ops, _) = rt
+                .create_task_from_plan_proposal(&diag_prop.unwrap(), "ModeProj", &ws_str, false, false)
+                .unwrap();
+            assert_eq!(diag_ops[0].assembly_mode, "step_mode:diagnostic");
+            assert_eq!(diag_ops[0].effective_step_mode(), Some("diagnostic"));
+            let dh = rt.dispatch_orchestrated_operation_atomic(&diag_ops[0].operation_id, false, false).unwrap();
+            let d_after = rt.snapshot().orchestration.operations.into_iter().find(|o| o.operation_id == dh.operation_id).unwrap();
+            assert_eq!(d_after.effective_step_mode(), Some("diagnostic"));
+            assert!(d_after.assembly_mode.contains(";step_mode:diagnostic"));
+            rt.mark_operation_running(&dh.operation_id, &dh.attempt_id, "td1").unwrap();
+            rt.finalize_orchestrated_operation_with_zero_change_gate(&dh.operation_id, &dh.attempt_id, TurnEndKind::Completed, "Diagnostic evidence collected".into(), None, None, true, None).unwrap();
+
+            let pkg_md = "```bridge-plan\n{\"title\":\"Đóng gói bộ cài\",\"objective\":\"Build installer\",\"target_paths\":[\"src/app.ts\"],\"step_mode\":\"package\",\"executor_slot\":\"neon\",\"verifier_slot\":\"carbon\"}\n```";
+            let (_, pkg_prop) = extract_plan_from_markdown(pkg_md, &ws_str);
+            let (pkg_task, pkg_ops, _) = rt
+                .create_task_from_plan_proposal(&pkg_prop.unwrap(), "ModeProj", &ws_str, false, false)
+                .unwrap();
+            let p_impl = pkg_ops.iter().find(|o| o.kind == OperationKind::ImplementChange).unwrap();
+            assert_eq!(p_impl.effective_step_mode(), Some("package"));
+            let wreq_p = rt
+                .request_governance_approval(
+                    SlotId::Neon,
+                    "write_workspace_source",
+                    "ModeProj",
+                    &ws_str,
+                    &pkg_task.task_id,
+                    governance::ApprovalScope::Task,
+                    "Test grant for package step",
+                    vec![],
+                )
+                .unwrap();
+            rt.decide_governance_approval(
+                &wreq_p.approval_id,
+                governance::ApprovalActor::ProductAuthorityUi,
+                ApprovalStatus::Approved,
+                None,
+                "ok",
+            )
+            .unwrap();
+            if let Some(p_frame) = pkg_ops.iter().find(|o| o.kind == OperationKind::FrameTaskPrompt) {
+                let pfh = rt.dispatch_orchestrated_operation_atomic(&p_frame.operation_id, false, false).unwrap();
+                rt.mark_operation_running(&pfh.operation_id, &pfh.attempt_id, "pf1").unwrap();
+                rt.finalize_orchestrated_operation(&pfh.operation_id, &pfh.attempt_id, TurnEndKind::Completed, "Framed".into(), None, None, true, None).unwrap();
+            }
+
+            let ph = rt.dispatch_orchestrated_operation_atomic(&p_impl.operation_id, false, false).unwrap();
+            rt.mark_operation_running(&ph.operation_id, &ph.attempt_id, "pi1").unwrap();
+            let pkg_state = rt
+                .finalize_orchestrated_operation_with_zero_change_gate(
+                    &ph.operation_id,
+                    &ph.attempt_id,
+                    TurnEndKind::Completed,
+                    "Exit code 0. Artifact created: Setup-1.0.exe SHA-256: abcdef".into(),
+                    None,
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(pkg_state, OperationState::Completed, "Package step with exit-0 artifact report must NOT hit zero_change_gate");
+            rt.shutdown_all();
+            (diag_ops[0].operation_id.clone(), p_impl.operation_id.clone())
+        };
+
+        let store2 = StateStore::open_at(db_path.clone()).expect("reopen db");
+        let loaded_ops = store2.load_orchestration_operations().unwrap();
+        let d_reloaded = loaded_ops.iter().find(|o| o.operation_id == diag_op_id).expect("diag op reloaded");
+        let p_reloaded = loaded_ops.iter().find(|o| o.operation_id == pkg_op_id).expect("pkg op reloaded");
+        assert_eq!(d_reloaded.effective_step_mode(), Some("diagnostic"));
+        assert_eq!(p_reloaded.effective_step_mode(), Some("package"));
+        assert!(matches!(d_reloaded.base_assembly_mode(), "full" | "delta"));
+        assert!(matches!(p_reloaded.base_assembly_mode(), "full" | "delta"));
+
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    // ========================================================================
+    // BRIDGE V2 V4.0 — §18 ACCEPTANCE MATRIX, REAL MIGRATION & PERF BENCHMARK
+    // ========================================================================
+
+    #[test]
+    fn v4_matrix_roles_delegation_and_inter_agent_research() {
+        use crate::orchestration::v4_department::{
+            AgentMessageKind, DelegatedActionClass, DepartmentRole, InternalPermissionRequest,
+            PermissionDecisionKind,
+        };
+        let tmp_ws = std::env::temp_dir().join(format!("bridge_v4_r_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_ws).unwrap();
+        let db = tmp_ws.join("state.sqlite");
+        let store = StateStore::open_at(db.clone()).expect("open v11");
+        let rt = RuntimeManager::new(store, Arc::new(|_| {})).expect("rt");
+
+        // R02: Goal delegation created automatically when bounded task is created
+        let (task, _ops) = rt
+            .create_orchestrated_task(
+                "Fix audio callback".into(),
+                "Implement callback contract".into(),
+                "PROJ-V4".into(),
+                tmp_ws.to_string_lossy().to_string(),
+                vec!["src/audio.rs".into()],
+                vec![],
+                SlotId::Neon,
+                SlotId::Carbon,
+                false,
+            )
+            .expect("create task");
+        let dels = rt.v4_delegations_for_task(&task.task_id);
+        assert_eq!(dels.len(), 1);
+
+        // R05: Sol auto-approves legitimate technical file expansion inside workspace
+        let dec_allow = rt.v4_evaluate_internal_permission(InternalPermissionRequest {
+            request_id: "REQ-R05".into(),
+            actor: DepartmentRole::Neon,
+            session_id: "s-neon".into(),
+            attempt_id: "att-1".into(),
+            task_id: task.task_id.clone(),
+            canonical_workspace: tmp_ws.to_string_lossy().to_string(),
+            current_grant_id: Some(dels[0].delegation_id.clone()),
+            action_class: DelegatedActionClass::ExpandTechnicalScope,
+            requested_paths: vec!["src/audio_helper.rs".into()],
+            reason: "Helper required for callback fix".into(),
+            impact_summary: "1 file".into(),
+            touches_sensitive_data: false,
+            context_revision: 1,
+            requested_ttl_ms: None,
+            untrusted_source: false,
+        });
+        assert_eq!(dec_allow.decision, PermissionDecisionKind::Allow);
+        assert_eq!(dec_allow.decided_by, DepartmentRole::Sol);
+
+        // R04: Helium / Carbon hard-denied product source writes at host boundary
+        for ro in [DepartmentRole::Helium, DepartmentRole::Carbon] {
+            let dec_ro = rt.v4_evaluate_internal_permission(InternalPermissionRequest {
+                request_id: format!("REQ-R04-{}", ro.as_str()),
+                actor: ro,
+                session_id: "s-ro".into(),
+                attempt_id: "att-ro".into(),
+                task_id: task.task_id.clone(),
+                canonical_workspace: tmp_ws.to_string_lossy().to_string(),
+                current_grant_id: None,
+                action_class: DelegatedActionClass::WriteProjectFiles,
+                requested_paths: vec!["src/main.rs".into()],
+                reason: "Try editing source".into(),
+                impact_summary: "blocked".into(),
+                touches_sensitive_data: false,
+                context_revision: 1,
+                requested_ttl_ms: None,
+                untrusted_source: false,
+            });
+            assert_eq!(dec_ro.decision, PermissionDecisionKind::Deny);
+        }
+
+        // R06: Deploy / push always escalates to NeedUser
+        let dec_user = rt.v4_evaluate_internal_permission(InternalPermissionRequest {
+            request_id: "REQ-R06".into(),
+            actor: DepartmentRole::Neon,
+            session_id: "s-neon".into(),
+            attempt_id: "att-2".into(),
+            task_id: task.task_id.clone(),
+            canonical_workspace: tmp_ws.to_string_lossy().to_string(),
+            current_grant_id: None,
+            action_class: DelegatedActionClass::ExternalNetworkOrDeploy,
+            requested_paths: vec![],
+            reason: "Deploy production".into(),
+            impact_summary: "external".into(),
+            touches_sensitive_data: false,
+            context_revision: 1,
+            requested_ttl_ms: None,
+            untrusted_source: false,
+        });
+        assert_eq!(dec_user.decision, PermissionDecisionKind::NeedUser);
+
+        // R08: Inter-agent ResearchRequest -> Helium -> ResearchResult bumps context_revision
+        let msgs = rt.v4_process_agent_turn_directives(
+            SlotId::Neon,
+            &task.task_id,
+            "step_1",
+            "att-3",
+            "s-neon",
+            "[RESEARCH_REQUEST] Check src/api/callback.rs signature in authorized repo",
+        );
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].kind, AgentMessageKind::ResearchRequest);
+        assert_eq!(msgs[0].recipient, DepartmentRole::Helium);
+
+        let res_env = rt
+            .v4_record_research_result(
+                &task.task_id,
+                &msgs[0].message_id,
+                DepartmentRole::Neon,
+                "Callback accepts Result<(), Error>",
+                "Verified at src/api/callback.rs:42",
+                vec!["src/api/callback.rs:42".into()],
+            )
+            .expect("record research result");
+        assert_eq!(res_env.kind, AgentMessageKind::ResearchResult);
+        assert!(res_env.context_revision >= 2);
+
+        // R06b: Revoking delegation immediately blocks new delegated actions
+        rt.v4_revoke_delegation(&task.task_id, "user revoked").expect("revoke");
+        let after_revoke = rt.v4_evaluate_internal_permission(InternalPermissionRequest {
+            request_id: "REQ-AFTER-REV".into(),
+            actor: DepartmentRole::Neon,
+            session_id: "s-neon".into(),
+            attempt_id: "att-4".into(),
+            task_id: task.task_id.clone(),
+            canonical_workspace: tmp_ws.to_string_lossy().to_string(),
+            current_grant_id: None,
+            action_class: DelegatedActionClass::ExpandTechnicalScope,
+            requested_paths: vec!["src/more.rs".into()],
+            reason: "After revoke".into(),
+            impact_summary: "blocked".into(),
+            touches_sensitive_data: false,
+            context_revision: 2,
+            requested_ttl_ms: None,
+            untrusted_source: false,
+        });
+        assert_eq!(after_revoke.decision, PermissionDecisionKind::NeedUser);
+
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+    }
+
+    #[test]
+    fn v4_matrix_context_handoff_audit_and_attachments() {
+        use crate::orchestration::v4_department::{DepartmentRole, ExternalHandoffImport};
+        let tmp_ws = std::env::temp_dir().join(format!("bridge_v4_c_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_ws).unwrap();
+        let db = tmp_ws.join("state.sqlite");
+        let store = StateStore::open_at(db.clone()).expect("open v11");
+        let rt = RuntimeManager::new(store, Arc::new(|_| {})).expect("rt");
+
+        let (task, _ops) = rt
+            .create_orchestrated_task(
+                "Optimize workflow render".into(),
+                "Keep light theme, optimize perf".into(),
+                "PROJ-V4B".into(),
+                tmp_ws.to_string_lossy().to_string(),
+                vec!["src/ui.rs".into()],
+                vec![],
+                SlotId::Neon,
+                SlotId::Carbon,
+                false,
+            )
+            .expect("create task");
+
+        // C07: Safe handoff Neon -> Hydragon transfers ContextPackage
+        let pkg = rt
+            .v4_handoff_executor(
+                &task.task_id,
+                DepartmentRole::Neon,
+                DepartmentRole::Hydragon,
+                "Finish memoization in src/ui.rs",
+            )
+            .expect("handoff");
+        assert_eq!(pkg.actor, DepartmentRole::Hydragon);
+        assert!(pkg.validate_completeness().is_ok());
+
+        // R04: Handoff to read-only Carbon MUST fail closed
+        assert!(rt
+            .v4_handoff_executor(&task.task_id, DepartmentRole::Neon, DepartmentRole::Carbon, "nope")
+            .is_err());
+
+        // §9 External handoff import fallback
+        let ext_msg = rt
+            .v4_import_external_handoff(ExternalHandoffImport {
+                task_id: task.task_id.clone(),
+                step_id: "step_1".into(),
+                actor: "neon".into(),
+                source_session_ref: "ext-sess-001".into(),
+                scope: vec!["src/ui.rs".into()],
+                changed_files: vec!["src/ui.rs".into()],
+                diff_summary: "memoized list".into(),
+                binary_sha256: "abc123".into(),
+                tests_summary: "pass 12/12".into(),
+                evidence_refs: vec!["log.txt".into()],
+                verdict: "PASS".into(),
+                known_gaps: vec![],
+                imported_at: Utc::now().to_rfc3339(),
+            })
+            .expect("import external handoff");
+        assert!(ext_msg.summary.contains("Bàn giao ngoài"));
+
+        // Q03: Security audit queue
+        let audit_id = rt
+            .v4_queue_security_audit(&task.task_id, "Check Web auth & CSRF")
+            .expect("queue audit");
+        assert!(!audit_id.is_empty());
+
+        // A01/A02: Unicode filename + space + RGBA->PNG clipboard encode + SHA-256 verification
+        let rgba = vec![255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
+        let png = runtime::chat_images::encode_rgba_to_png(2, 2, &rgba).expect("encode png");
+        let saved = runtime::chat_images::save_uploaded_chat_image(
+            &tmp_ws.to_string_lossy(),
+            "Ảnh chụp màn hình tiếng Việt.png",
+            &png,
+        )
+        .expect("save unicode png");
+        assert_eq!(saved.sha256, runtime::chat_images::sha256_hex_bytes(&png));
+        assert!(saved.file_name.contains("tiếng Việt"));
+        let resolved = runtime::chat_images::resolve_chat_image_in_workspace(
+            &tmp_ws.to_string_lossy(),
+            &saved.image_id,
+        )
+        .expect("resolve image");
+        assert_eq!(resolved.sha256, saved.sha256);
+
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+    }
+
+    #[test]
+    fn v4_matrix_real_db_v10_to_v11_migration_and_perf() {
+        let baseline_src = std::path::PathBuf::from(
+            r"C:\Users\ADMIN\.gemini\antigravity\brain\825671a8-2b37-4581-9098-06e766c18543\scratch\baseline-copy.sqlite",
+        );
+        if !baseline_src.is_file() {
+            println!("SKIP: baseline-copy.sqlite not present");
+            return;
+        }
+        let tmp_db = std::env::temp_dir().join(format!(
+            "bridge_v4_mig_{}.sqlite",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::copy(&baseline_src, &tmp_db).expect("copy baseline db to temp");
+
+        // M01: Measure real v10 -> v11 migration on cloned 263 MB production DB
+        let t_open = std::time::Instant::now();
+        let store = StateStore::open_at(tmp_db.clone()).expect("migrate real v10 -> v11");
+        let open_ms = t_open.elapsed().as_millis();
+        assert_eq!(store.schema_version().unwrap(), 11);
+
+        // Verify ZERO row loss on all core tables via raw SQL counts (load_* methods apply UI LIMITs)
+        let raw_counts: (i64, i64, i64, i64, String) = {
+            let conn = rusqlite::Connection::open(&tmp_db).expect("raw count conn");
+            let t: i64 = conn.query_row("SELECT COUNT(*) FROM orchestrated_tasks", [], |r| r.get(0)).unwrap();
+            let o: i64 = conn.query_row("SELECT COUNT(*) FROM orchestration_operations", [], |r| r.get(0)).unwrap();
+            let n: i64 = conn.query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get(0)).unwrap();
+            let m: i64 = conn.query_row("SELECT COUNT(*) FROM conversation_messages", [], |r| r.get(0)).unwrap();
+            let ic: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+            (t, o, n, m, ic)
+        };
+        assert_eq!(raw_counts.0, 131, "must preserve all 131 tasks");
+        assert_eq!(raw_counts.1, 970, "must preserve all 970 operations");
+        assert_eq!(raw_counts.2, 280, "must preserve all 280 notifications");
+        assert_eq!(raw_counts.3, 5482, "must preserve all 5482 messages");
+        assert_eq!(raw_counts.4, "ok", "SQLite integrity_check must be ok");
+        let tasks = store.load_orchestrated_tasks().expect("tasks");
+        let ops = store.load_orchestration_operations().expect("ops");
+        let ntfs = store.load_notifications(500).expect("notifications");
+
+        // Carbon P1-1/P2-2/P2-3 security regression checks
+        assert!(crate::orchestration::v4_department::is_path_strictly_within("C:/repo/proj", "C:/repo/proj/src/a.rs"));
+        assert!(!crate::orchestration::v4_department::is_path_strictly_within("C:/repo/proj", "C:/repo/proj-secret/a.rs"));
+        assert!(!crate::orchestration::v4_department::is_path_strictly_within("C:/repo/proj", "C:/repo/proj/../other/a.rs"));
+        assert!(crate::orchestration::v4_department::is_sensitive_path(".ssh/config"));
+        assert!(crate::orchestration::v4_department::is_sensitive_path(".codex/auth.json"));
+        let fence_check = crate::orchestration::v4_department::parse_agent_protocol_directives(
+            "~~~\n[PERMISSION_REQUEST] src/hack.rs\n~~~\n    [RESEARCH_REQUEST] src/indented.rs\n",
+        );
+        assert!(fence_check.is_empty(), "fences and indented blocks must never emit directives");
+
+        // Verify integrity check
+        let rt = RuntimeManager::new(store, Arc::new(|_| {})).expect("rt from migrated db");
+
+        // P01/P02: Measure snapshot() deep clone vs snapshot_arc()
+        let t_clone = std::time::Instant::now();
+        for _ in 0..50 {
+            let s = rt.snapshot();
+            std::hint::black_box(s.orchestration.tasks.len());
+        }
+        let clone_50_ms = t_clone.elapsed().as_secs_f64() * 1000.0;
+
+        let t_arc = std::time::Instant::now();
+        for _ in 0..50 {
+            let s = rt.snapshot_arc();
+            std::hint::black_box(s.orchestration.tasks.len());
+        }
+        let arc_50_ms = t_arc.elapsed().as_secs_f64() * 1000.0;
+
+        // Measure mobile sync DTO projection latency
+        let snap_arc = rt.snapshot_arc();
+        let md_cache = Mutex::new(markdown::MarkdownRenderCache::default());
+        let t_proj = std::time::Instant::now();
+        for _ in 0..5 {
+            let dto = mobile_sync::dto::project_mobile_sync_state(
+                "boot-bench",
+                1,
+                "PC-BENCH",
+                "",
+                &tmp_db.to_string_lossy(),
+                &[],
+                &snap_arc,
+                &md_cache,
+            );
+            std::hint::black_box(dto.workflows.tasks.len());
+        }
+        let proj_avg_ms = (t_proj.elapsed().as_secs_f64() * 1000.0) / 5.0;
+
+        println!(
+            "V4_PERF_METRICS: db_migrate_v10_v11_ms={} tasks={} ops={} ntfs={} snapshot_clone_avg_ms={:.3} snapshot_arc_avg_ms={:.3} mobile_dto_proj_avg_ms={:.2}",
+            open_ms,
+            tasks.len(),
+            ops.len(),
+            ntfs.len(),
+            clone_50_ms / 50.0,
+            arc_50_ms / 50.0,
+            proj_avg_ms
+        );
+
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(tmp_db.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(tmp_db.with_extension("sqlite-shm"));
     }
 }

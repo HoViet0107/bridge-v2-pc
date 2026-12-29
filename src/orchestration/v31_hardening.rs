@@ -192,7 +192,7 @@ pub struct WorkflowStageRecord {
     pub step_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResumeCheckpoint {
     pub workflow_id: String,
     pub stage_id: String,
@@ -202,6 +202,40 @@ pub struct ResumeCheckpoint {
     pub recovery_session_id: String,
     pub completed_parts: Vec<String>,
     pub saved_at_ms: i64,
+    #[serde(default)]
+    pub blocker_category: Option<BlockerCategory>,
+    #[serde(default)]
+    pub condition_fingerprint: String,
+    #[serde(default)]
+    pub canonical_error_code: String,
+    #[serde(default)]
+    pub no_progress_count: u32,
+    #[serde(default)]
+    pub failed_fingerprints: Vec<String>,
+    #[serde(default)]
+    pub pending_continuation_op_id: String,
+    #[serde(default)]
+    pub pending_continuation_kind: String,
+    #[serde(default)]
+    pub last_probe_digest: String,
+    #[serde(default)]
+    pub last_probe_summary: String,
+    #[serde(default)]
+    pub cause_vi: String,
+    #[serde(default)]
+    pub evidence_vi: String,
+    #[serde(default)]
+    pub impact_vi: String,
+    #[serde(default)]
+    pub recommendation_vi: String,
+    #[serde(default)]
+    pub required_decision_or_perm_vi: String,
+    #[serde(default)]
+    pub resume_condition_vi: String,
+    #[serde(default)]
+    pub halted_immediately: bool,
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -766,6 +800,8 @@ pub enum BlockerCategory {
     MissingEvidence,
     ProductPolicy,
     ToolRuntimeError,
+    TransientConnectionError,
+    ExternalServiceIncompatible,
     Disconnected,
     WriteConflict,
     NoSubstantiveProgress,
@@ -775,13 +811,39 @@ pub enum BlockerCategory {
 
 impl BlockerCategory {
     /// Only actual failed fix/verify iterations count toward `MAX_NO_PROGRESS_ATTEMPTS = 3`.
-    /// Waiting for permissions, product decisions, tool/runtime recovery, disconnects, conflicts,
-    /// or unknown root causes NEVER count as failed code-fix attempts.
+    /// Waiting for permissions, product decisions, tool/runtime recovery, external service
+    /// incompatibility, transient network drops, disconnects, conflicts, or unknown root causes
+    /// NEVER count as failed code-fix attempts.
     pub fn counts_as_failed_attempt(self) -> bool {
         matches!(
             self,
             Self::CodeError | Self::SecurityBug | Self::MissingEvidence
         )
+    }
+
+    /// True when repeating a code-fix turn under unchanged conditions cannot resolve the blocker
+    /// and auto-revision loops MUST halt immediately.
+    pub fn is_deterministic_non_code_halt(self) -> bool {
+        matches!(
+            self,
+            Self::ExternalServiceIncompatible
+                | Self::WaitingPermission
+                | Self::OutOfScope
+                | Self::ProductPolicy
+                | Self::Disconnected
+                | Self::WriteConflict
+                | Self::ToolGapGui
+                | Self::MissingVerificationEnv
+                | Self::NoSubstantiveProgress
+                | Self::Cancelled
+                | Self::Unknown
+        )
+    }
+
+    /// True when the failure is eligible for bounded transport retry on the same operation
+    /// (never enqueueing a fake code-edit revision cycle).
+    pub fn allows_bounded_transport_retry(self) -> bool {
+        matches!(self, Self::TransientConnectionError)
     }
 
     pub fn as_key(self) -> &'static str {
@@ -796,6 +858,8 @@ impl BlockerCategory {
             Self::MissingEvidence => "missing_evidence",
             Self::ProductPolicy => "product_policy",
             Self::ToolRuntimeError => "tool_runtime_error",
+            Self::TransientConnectionError => "transient_connection_error",
+            Self::ExternalServiceIncompatible => "external_service_incompatible",
             Self::Disconnected => "disconnected",
             Self::WriteConflict => "write_conflict",
             Self::NoSubstantiveProgress => "no_substantive_progress",
@@ -816,6 +880,8 @@ impl BlockerCategory {
             Self::MissingEvidence => "Thiếu bằng chứng kiểm chứng",
             Self::ProductPolicy => "Cần quyết định sản phẩm",
             Self::ToolRuntimeError => "Lỗi công cụ hoặc môi trường chạy",
+            Self::TransientConnectionError => "Lỗi kết nối tạm thời",
+            Self::ExternalServiceIncompatible => "Dịch vụ ngoài từ chối thao tác / không tương thích",
             Self::Disconnected => "Mất kết nối",
             Self::WriteConflict => "Xung đột với công việc khác",
             Self::NoSubstantiveProgress => "Không có tiến triển sau 3 lượt liên tiếp",
@@ -825,7 +891,106 @@ impl BlockerCategory {
     }
 }
 
-/// Pure, non-fabricating blocker classifier used by Codex before routing any next step.
+/// Structured, domain-agnostic diagnosis attached to blocked Flowcards and `ResumeCheckpoint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredBlockerDiagnosis {
+    pub category: BlockerCategory,
+    pub is_hypothesis: bool,
+    pub canonical_error_code: String,
+    pub cause_vi: String,
+    pub evidence_vi: String,
+    pub impact_vi: String,
+    pub recommendation_vi: String,
+    pub required_decision_or_perm_vi: String,
+    pub resume_condition_vi: String,
+    pub proposed_diagnostic_check_vi: String,
+    pub missing_data_vi: String,
+    pub deterministic_stop: bool,
+}
+
+pub(crate) fn contains_http_status(low: &str, code: &str) -> bool {
+    let bytes = low.as_bytes();
+    let needle = code.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = low[start..].find(code) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_idx = idx + needle.len();
+        let after_ok = after_idx == bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + needle.len();
+    }
+    false
+}
+
+pub(crate) fn has_explicit_remote_operation_rejection(low: &str) -> bool {
+    low.contains("unknown-operation")
+        || low.contains("unknown_operation")
+        || low.contains("unsupported operation")
+        || low.contains("unsupported_operation")
+        || low.contains("invalid operation")
+        || low.contains("invalid_operation")
+        || low.contains("operation not supported")
+        || low.contains("method not allowed")
+        || contains_http_status(low, "405")
+        || contains_http_status(low, "501")
+        || low.contains("not implemented")
+        || low.contains("pgrst202")
+        || (low.contains("function ") && low.contains("does not exist"))
+        || low.contains("schema mismatch")
+        || low.contains("không tương thích phiên bản")
+        || low.contains("từ chối thao tác")
+}
+
+pub(crate) fn has_transient_network_signal(low: &str) -> bool {
+    low.contains("econnreset")
+        || low.contains("econnrefused")
+        || low.contains("etimedout")
+        || low.contains("enotfound")
+        || low.contains("ehostunreach")
+        || low.contains("socket hang up")
+        || low.contains("connection reset")
+        || low.contains("connection refused")
+        || low.contains("network timeout")
+        || low.contains("gateway timeout")
+        || low.contains("service unavailable")
+        || low.contains("bad gateway")
+        || low.contains("too many requests")
+        || low.contains("rate limit")
+        || low.contains("dns lookup")
+        || low.contains("mất mạng tạm thời")
+        || low.contains("lỗi kết nối tạm thời")
+        || contains_http_status(low, "502")
+        || contains_http_status(low, "503")
+        || contains_http_status(low, "504")
+        || contains_http_status(low, "429")
+}
+
+fn excerpt_clean_evidence(report_text: &str) -> String {
+    let compact: Vec<&str> = report_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(4)
+        .collect();
+    let joined = compact.join(" | ");
+    if joined.len() <= 360 {
+        joined
+    } else {
+        let mut end = 360;
+        while !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &joined[..end])
+    }
+}
+
+/// Pure, non-fabricating blocker classifier used by Coordinator before routing any next step.
 /// Returns `(category, is_hypothesis)`. Never invents a concrete root cause when evidence is absent.
 #[allow(clippy::too_many_arguments)]
 pub fn classify_blocker_from_signals(
@@ -899,8 +1064,33 @@ pub fn classify_blocker_from_signals(
         || low.contains("thiếu quyền")
         || low.contains("permission denied")
         || low.contains("chưa cấp quyền")
+        || low.contains("chờ phê duyệt vận hành")
     {
         return (BlockerCategory::WaitingPermission, false);
+    }
+    // Check explicit external service rejection / incompatibility BEFORE generic CodeError/ToolRuntimeError!
+    let has_404 = contains_http_status(&low, "404") || low.contains("not found");
+    let has_401 = contains_http_status(&low, "401") || low.contains("unauthorized");
+    let has_403 = contains_http_status(&low, "403");
+    if has_explicit_remote_operation_rejection(&low) {
+        return (BlockerCategory::ExternalServiceIncompatible, false);
+    }
+    // Transient network / gateway drops (bounded retry eligible, never fake code edits)
+    if has_transient_network_signal(&low) {
+        return (BlockerCategory::TransientConnectionError, false);
+    }
+    // Bare HTTP 404 WITHOUT operation-rejection proof: DO NOT assume missing deploy!
+    if has_404 && !has_401 && !has_403 {
+        return (BlockerCategory::Unknown, true);
+    }
+    if has_404 && (has_401 || has_403) {
+        // Sibling endpoint reachable and demanding auth while target endpoint returns 404:
+        // treat as hypothesis requiring version/route comparison instead of blindly declaring code bug.
+        return (BlockerCategory::Unknown, true);
+    }
+    if has_401 {
+        // HTTP 401 alone only proves endpoint exists and requires authentication.
+        return (BlockerCategory::MissingEvidence, true);
     }
     if low.contains("runtime error")
         || low.contains("crash")
@@ -916,6 +1106,7 @@ pub fn classify_blocker_from_signals(
         || low.contains("missing evidence")
         || low.contains("chưa có ảnh")
         || low.contains("chưa kiểm chứng")
+        || low.contains("đang kiểm tra")
     {
         return (BlockerCategory::MissingEvidence, false);
     }
@@ -930,6 +1121,310 @@ pub fn classify_blocker_from_signals(
         return (BlockerCategory::CodeError, false);
     }
     (BlockerCategory::Unknown, true)
+}
+
+/// Produces a normalized, general-purpose `StructuredBlockerDiagnosis` for any workflow or project.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_blocker_structured(
+    report_text: &str,
+    disconnected: bool,
+    has_write_conflict: bool,
+    has_scope_request: bool,
+    has_pending_perm: bool,
+    has_security_defect: bool,
+    has_missing_evidence: bool,
+    has_product_question: bool,
+) -> StructuredBlockerDiagnosis {
+    let (category, is_hypothesis) = classify_blocker_from_signals(
+        report_text,
+        disconnected,
+        has_write_conflict,
+        has_scope_request,
+        has_pending_perm,
+        has_security_defect,
+        has_missing_evidence,
+        has_product_question,
+    );
+    let low = report_text.to_lowercase();
+    let has_401 = contains_http_status(&low, "401") || low.contains("unauthorized");
+    let has_404 = contains_http_status(&low, "404") || low.contains("not found");
+    let excerpt = excerpt_clean_evidence(report_text);
+    let auth_401_note = if has_401 {
+        " Lưu ý: HTTP 401 chỉ chứng minh endpoint tồn tại và yêu cầu đăng nhập, chưa phải kết quả xác thực phiên thành công."
+    } else {
+        ""
+    };
+
+    let canonical_error_code = match category {
+        BlockerCategory::ExternalServiceIncompatible => {
+            if low.contains("unknown-operation") || low.contains("unknown_operation") {
+                if has_404 {
+                    "ext_op_rejected:404:unknown_operation".to_string()
+                } else {
+                    "ext_op_rejected:unknown_operation".to_string()
+                }
+            } else if low.contains("pgrst202") || low.contains("does not exist") {
+                "ext_op_rejected:missing_remote_rpc".to_string()
+            } else if contains_http_status(&low, "405") {
+                "ext_op_rejected:405:method_not_allowed".to_string()
+            } else if contains_http_status(&low, "501") {
+                "ext_op_rejected:501:not_implemented".to_string()
+            } else {
+                "ext_op_rejected:contract_mismatch".to_string()
+            }
+        }
+        BlockerCategory::TransientConnectionError => {
+            if low.contains("econnreset") || low.contains("connection reset") {
+                "transient_net:econnreset".to_string()
+            } else if low.contains("etimedout") || low.contains("timeout") {
+                "transient_net:timeout".to_string()
+            } else if contains_http_status(&low, "503") {
+                "transient_net:http_503".to_string()
+            } else if contains_http_status(&low, "502") {
+                "transient_net:http_502".to_string()
+            } else if contains_http_status(&low, "504") {
+                "transient_net:http_504".to_string()
+            } else if contains_http_status(&low, "429") {
+                "transient_net:http_429".to_string()
+            } else {
+                "transient_net:connection_drop".to_string()
+            }
+        }
+        BlockerCategory::WaitingPermission => "perm_missing".to_string(),
+        BlockerCategory::OutOfScope => "scope_expansion_required".to_string(),
+        BlockerCategory::Disconnected => "slot_disconnected".to_string(),
+        BlockerCategory::WriteConflict => "workspace_write_conflict".to_string(),
+        BlockerCategory::ProductPolicy => "product_decision_required".to_string(),
+        BlockerCategory::SecurityBug => "security_defect".to_string(),
+        BlockerCategory::ToolGapGui => "gui_tool_gap".to_string(),
+        BlockerCategory::MissingVerificationEnv => "missing_verification_env".to_string(),
+        BlockerCategory::MissingEvidence => {
+            if has_401 {
+                "missing_evidence:auth_401_only".to_string()
+            } else {
+                "missing_evidence".to_string()
+            }
+        }
+        BlockerCategory::ToolRuntimeError => "tool_runtime_error".to_string(),
+        BlockerCategory::CodeError => {
+            let short = excerpt
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
+                .take(48)
+                .collect::<String>();
+            if short.is_empty() {
+                "code_error:unspecified".to_string()
+            } else {
+                format!("code_error:{}", short)
+            }
+        }
+        BlockerCategory::Unknown => {
+            if has_404 {
+                "http_404_ambiguous".to_string()
+            } else {
+                "unknown_blocker".to_string()
+            }
+        }
+        BlockerCategory::NoSubstantiveProgress => "no_substantive_progress".to_string(),
+        BlockerCategory::Cancelled => "cancelled".to_string(),
+        BlockerCategory::None => "none".to_string(),
+    };
+
+    let (
+        cause_vi,
+        impact_vi,
+        recommendation_vi,
+        required_decision_or_perm_vi,
+        resume_condition_vi,
+        proposed_diagnostic_check_vi,
+        missing_data_vi,
+        deterministic_stop,
+    ) = match category {
+        BlockerCategory::ExternalServiceIncompatible => (
+            format!(
+                "Máy chủ / dịch vụ ngoài từ chối thao tác được yêu cầu (không tương thích phiên bản hoặc hợp đồng API).{}",
+                auth_401_note
+            ),
+            "Lặp lại lệnh hoặc sửa mã nguồn cục bộ trong khi máy chủ vẫn từ chối thao tác sẽ không giải quyết được lỗi. Các bước phụ thuộc trực tiếp và gián tiếp được giữ chặn; bước độc lập đủ điều kiện vẫn có thể chạy.".to_string(),
+            "Đối chiếu phiên bản triển khai hiện tại trên máy chủ với hợp đồng thao tác mà client đang gọi. Không tự chuyển về giao thức cũ, không yêu cầu kích hoạt lại thiết bị và không tự triển khai.".to_string(),
+            "Xác nhận hoặc cập nhật phía dịch vụ ngoài / phiên bản triển khai, hoặc quyết định điều chỉnh kế hoạch.".to_string(),
+            "Bấm 'Kiểm tra lại điều kiện & Tiếp tục' khi phản hồi từ dịch vụ ngoài đã thay đổi.".to_string(),
+            "Gửi yêu cầu kiểm tra chỉ đọc đối chiếu mã lỗi trả về và phiên bản dịch vụ đang phục vụ.".to_string(),
+            "Phiên bản build/triển khai thực tế của dịch vụ ngoài và danh sách thao tác được hỗ trợ.".to_string(),
+            true,
+        ),
+        BlockerCategory::TransientConnectionError => (
+            "Gặp lỗi kết nối hoặc dịch vụ tạm thời gián đoạn.".to_string(),
+            "Tạm dừng lượt hiện tại và cho phép thử lại có giới hạn (tối đa 3 lần) mà không tính vào lỗi mã nguồn.".to_string(),
+            "Chờ thử lại có giới hạn; nếu vượt quá 3 lần không tiến triển sẽ dừng hẳn để bạn kiểm tra mạng/dịch vụ.".to_string(),
+            "Không cần cấp thêm quyền; nếu vẫn lỗi sau giới hạn thử lại thì cần kiểm tra kết nối bên ngoài.".to_string(),
+            "Kết nối / dịch vụ phản hồi ổn định trở lại.".to_string(),
+            "Kiểm tra khả năng kết nối tới endpoint đích trước khi tiếp tục.".to_string(),
+            String::new(),
+            false,
+        ),
+        BlockerCategory::WaitingPermission => (
+            "Bước đang dừng vì thiếu quyền thực thi cần thiết hoặc đang chờ phê duyệt vận hành.".to_string(),
+            "Quy trình giữ nguyên hiện trạng và không tự gọi lặp cùng yêu cầu quyền khi điều kiện chưa đổi.".to_string(),
+            "Xem yêu cầu quyền ngay trên Flowcard rồi chọn Phê duyệt, Từ chối hoặc Tạm dừng.".to_string(),
+            "Quyết định cấp/từ chối quyền của người dùng (DA3).".to_string(),
+            "Người dùng cấp quyền hợp lệ hoặc điều chỉnh kế hoạch không cần quyền đó.".to_string(),
+            String::new(),
+            String::new(),
+            true,
+        ),
+        BlockerCategory::OutOfScope => (
+            "Cần thao tác trên tệp nằm ngoài phạm vi đã duyệt của bước.".to_string(),
+            "Không ghi ngoài phạm vi để bảo vệ các tệp không liên quan.".to_string(),
+            "Xem danh sách tệp đề xuất trên Flowcard và duyệt mở rộng phạm vi nếu hợp lý.".to_string(),
+            "Phê duyệt mở rộng phạm vi tệp của người dùng (DA3).".to_string(),
+            "Phạm vi tệp được cập nhật và lưu.".to_string(),
+            String::new(),
+            String::new(),
+            true,
+        ),
+        BlockerCategory::Disconnected => (
+            "Đặc vụ phụ trách đang mất kết nối hoặc hết hạn mức.".to_string(),
+            "Bước dừng an toàn, không làm hỏng khóa ghi hoặc lịch sử đã hoàn tất.".to_string(),
+            "Kết nối lại đặc vụ hoặc chờ hạn mức hồi rồi tiếp tục đúng điểm dừng.".to_string(),
+            "Khôi phục kết nối hoặc chọn đặc vụ thay thế.".to_string(),
+            "Đặc vụ ở trạng thái Sẵn sàng và đã đối soát phiên.".to_string(),
+            String::new(),
+            String::new(),
+            true,
+        ),
+        BlockerCategory::ProductPolicy => (
+            "Cần quyết định sản phẩm trước khi tiếp tục triển khai.".to_string(),
+            "Tạm giữ bước này và các bước phụ thuộc cho đến khi bạn chốt phương án.".to_string(),
+            "Chọn một phương án sản phẩm hoặc điều chỉnh kế hoạch.".to_string(),
+            "Quyết định sản phẩm của người dùng (DA3).".to_string(),
+            "Người dùng chốt phương án rõ ràng.".to_string(),
+            String::new(),
+            String::new(),
+            true,
+        ),
+        BlockerCategory::MissingEvidence => (
+            format!(
+                "Chưa có đủ bằng chứng xác minh để kết luận đạt cho lượt hiện tại.{}",
+                auth_401_note
+            ),
+            "Không tự động đánh dấu Đạt hoặc chuyển sang duyệt kỹ thuật khi thiếu bằng chứng kết luận.".to_string(),
+            "Thu thập đúng bằng chứng còn thiếu (hoặc đăng nhập/chuẩn bị điều kiện kiểm thử thật) rồi kiểm tra lại.".to_string(),
+            "Bổ sung bằng chứng kiểm chứng đúng lượt hiện tại.".to_string(),
+            "Có kết quả kiểm chứng hợp lệ kèm dấu hiệu PASS/APPROVE hoặc lỗi cụ thể.".to_string(),
+            "Chạy kiểm tra chỉ đọc để thu bằng chứng cụ thể còn thiếu của lượt này.".to_string(),
+            "Kết luận kiểm chứng rõ ràng hoặc bằng chứng xác thực thực tế (không chỉ HTTP 401 khi chưa đăng nhập).".to_string(),
+            true,
+        ),
+        BlockerCategory::ToolGapGui => (
+            "Thiếu khả năng hoặc quyền thao tác giao diện để thu thập bằng chứng trực tiếp.".to_string(),
+            "Không sửa mã nguồn khi mới chỉ thiếu bằng chứng giao diện.".to_string(),
+            "Cấp quyền công cụ kiểm chứng phù hợp (nếu được phép) hoặc bổ sung ảnh/log thủ công.".to_string(),
+            "Quyền thao tác giao diện có thời hạn hoặc bằng chứng từ người dùng.".to_string(),
+            "Có đủ bằng chứng giao diện hợp lệ.".to_string(),
+            String::new(),
+            "Ảnh chụp/log runtime thực tế của thao tác cần xác minh.".to_string(),
+            true,
+        ),
+        BlockerCategory::Unknown => {
+            if has_404 {
+                (
+                    "Nhận phản hồi HTTP 404 nhưng chưa đủ bằng chứng để kết luận do thiếu triển khai hay sai đường dẫn/ID.".to_string(),
+                    "Dừng lặp sửa mã nguồn để tránh đoán mò nguyên nhân; các bước phụ thuộc được giữ chờ.".to_string(),
+                    "Thực hiện phép kiểm tra chỉ đọc đối chiếu URL gọi, mã phản hồi đầy đủ và cấu hình route trước khi sửa hoặc triển khai.".to_string(),
+                    "Xác minh dữ liệu còn thiếu hoặc quyết định hướng kiểm tra tiếp theo.".to_string(),
+                    "Bổ sung bằng chứng chẩn đoán hoặc điều kiện đích thay đổi.".to_string(),
+                    "Kiểm tra chỉ đọc URL/route thực tế, nội dung body/header của phản hồi 404 và so khớp định tuyến phía máy chủ.".to_string(),
+                    "URL đầy đủ đã gọi, nội dung body/header của phản hồi 404 và mã phiên bản build máy chủ.".to_string(),
+                    true,
+                )
+            } else {
+                (
+                    "Chưa đủ bằng chứng để xác định nguyên nhân gốc — không suy đoán tùy tiện.".to_string(),
+                    "Dừng lặp tự động để tránh tốn token và tránh sửa nhầm mã nguồn.".to_string(),
+                    "Thực hiện kiểm tra chỉ đọc thu đúng dữ liệu còn thiếu rồi cập nhật lại kết quả.".to_string(),
+                    "Bổ sung log/bằng chứng còn thiếu hoặc xác nhận hướng xử lý.".to_string(),
+                    "Có dữ liệu mới làm rõ nguyên nhân hoặc thay đổi điều kiện chặn.".to_string(),
+                    "Thu thập log chi tiết, mã lỗi nguyên văn và trạng thái thực tế của thành phần bị lỗi.".to_string(),
+                    "Nội dung lỗi đầy đủ và trạng thái môi trường tại thời điểm phát sinh.".to_string(),
+                    true,
+                )
+            }
+        }
+        BlockerCategory::CodeError => (
+            "Phát hiện lỗi mã nguồn hoặc logic trong phạm vi tệp của bước.".to_string(),
+            "Chỉ cho phép sửa lặp có giới hạn (tối đa 3 lượt không tiến triển) trong đúng phạm vi tệp đã duyệt.".to_string(),
+            "Sửa đúng nguyên nhân lỗi trong mã nguồn rồi tái kiểm chứng độc lập.".to_string(),
+            "Không cần cấp thêm quyền nếu lỗi nằm gọn trong phạm vi tệp hiện tại.".to_string(),
+            "Tệp nguồn thay đổi tạo mã băm mới và vượt qua kiểm chứng.".to_string(),
+            String::new(),
+            String::new(),
+            false,
+        ),
+        _ => (
+            category.label_vi().to_string(),
+            "Tạm dừng tại điểm chặn để bảo toàn lịch sử và các phần đã hoàn tất.".to_string(),
+            "Kiểm tra bằng chứng hiện tại và chọn hướng tiếp tục phù hợp.".to_string(),
+            "Xác nhận từ người dùng khi cần.".to_string(),
+            "Điều kiện gây chặn đã thay đổi.".to_string(),
+            String::new(),
+            String::new(),
+            category.is_deterministic_non_code_halt(),
+        ),
+    };
+
+    let evidence_vi = if excerpt.is_empty() {
+        "Chưa ghi nhận trích đoạn bằng chứng chi tiết.".to_string()
+    } else if has_401 && !excerpt.to_lowercase().contains("chỉ chứng minh") {
+        format!("{} (HTTP 401 chỉ xác nhận endpoint yêu cầu đăng nhập)", excerpt)
+    } else {
+        excerpt
+    };
+
+    StructuredBlockerDiagnosis {
+        category,
+        is_hypothesis,
+        canonical_error_code,
+        cause_vi,
+        evidence_vi,
+        impact_vi,
+        recommendation_vi,
+        required_decision_or_perm_vi,
+        resume_condition_vi,
+        proposed_diagnostic_check_vi,
+        missing_data_vi,
+        deterministic_stop,
+    }
+}
+
+/// Computes a canonical condition fingerprint to prevent duplicate retries, permission re-asks,
+/// DA2 analyses, and duplicate notifications when nothing substantive has changed.
+/// Deliberately excludes timestamps, `operation_id`, `attempt_id`, and reworded prose!
+#[allow(clippy::too_many_arguments)]
+pub fn compute_blocker_condition_fingerprint(
+    task_id: &str,
+    op_kind_family: &str,
+    category: BlockerCategory,
+    canonical_error_code: &str,
+    target_digests_json: &str,
+    active_grants_digest: &str,
+    external_probe_digest: &str,
+    plan_version: u32,
+) -> String {
+    let payload = format!(
+        "v1|task={}|fam={}|cat={}|err={}|tree={}|grants={}|probe={}|pv={}",
+        task_id.trim(),
+        op_kind_family.trim(),
+        category.as_key(),
+        canonical_error_code.trim(),
+        target_digests_json.trim(),
+        active_grants_digest.trim(),
+        external_probe_digest.trim(),
+        plan_version,
+    );
+    let hex = crate::orchestration::workspace::sha256_bytes(payload.as_bytes());
+    hex.chars().take(24).collect()
 }
 
 // ---------------------------------------------------------------------------

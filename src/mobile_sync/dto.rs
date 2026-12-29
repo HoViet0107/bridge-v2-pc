@@ -1016,6 +1016,13 @@ pub struct MobileSyncStateDto {
     pub v31_survey_target: String,
     #[serde(default)]
     pub group_history_has_more: bool,
+    // V4.0 additive fields (backward-compatible with older iOS Codable decoders!)
+    #[serde(default)]
+    pub v4_capabilities: crate::orchestration::v4_department::HostCapabilityCatalog,
+    #[serde(default)]
+    pub v4_agent_messages: Vec<crate::orchestration::v4_department::AgentMessageEnvelope>,
+    #[serde(default)]
+    pub v4_delegations: Vec<crate::orchestration::v4_department::TaskDelegationRecord>,
 }
 
 fn default_v31_survey_target() -> String {
@@ -1588,6 +1595,51 @@ pub fn collect_viewed_plan_tasks<'a>(
     }
 
     if component.len() > 1 {
+        // If this is a multi-root `[1/N]..[N/N]` workflow (e.g. an independent root `[4/4]` with
+        // empty `depends_on` in the exact same `created_at` second), union the contiguous `[1/N]..[N/N]`
+        // slice so all steps stay grouped together on the canvas and for independent DAG progression.
+        if let (Some((act_k, total_n)), _) = strip_bracket_step_prefix(&active_task.title) {
+            if total_n > 1 && act_k >= 1 && act_k <= total_n && component.len() < total_n {
+                if let Some(act_pos) = base_ordered
+                    .iter()
+                    .position(|t| t.task_id == active_task.task_id)
+                {
+                    if let Some(start_idx) = act_pos.checked_sub(act_k - 1) {
+                        if start_idx + total_n <= base_ordered.len() {
+                            let slice = &base_ordered[start_idx..start_idx + total_n];
+                            let act_sec = active_task.created_at.get(..19).unwrap_or("");
+                            let act_dt =
+                                chrono::DateTime::parse_from_rfc3339(&active_task.created_at).ok();
+                            let slice_ids: HashSet<&str> =
+                                slice.iter().map(|t| t.task_id.as_str()).collect();
+                            let valid_slice = slice.iter().enumerate().all(|(offset, t)| {
+                                let (brk, _) = strip_bracket_step_prefix(&t.title);
+                                let same_batch_time = match (
+                                    act_dt,
+                                    chrono::DateTime::parse_from_rfc3339(&t.created_at).ok(),
+                                ) {
+                                    (Some(a), Some(b)) => (a - b).num_seconds().abs() <= 5,
+                                    _ => {
+                                        !act_sec.is_empty()
+                                            && t.created_at.get(..19).unwrap_or("") == act_sec
+                                    }
+                                };
+                                brk == Some((offset + 1, total_n))
+                                    && same_batch_time
+                                    && t.depends_on
+                                        .iter()
+                                        .all(|d| slice_ids.contains(d.as_str()))
+                            });
+                            if valid_slice {
+                                for t in slice {
+                                    component.insert(t.task_id.as_str());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let comp_vec: Vec<&'a OrchestratedTask> = base_ordered
             .into_iter()
             .filter(|t| component.contains(t.task_id.as_str()))
@@ -4788,8 +4840,57 @@ fn project_shared_workflow_group_uncached(
             )
         };
 
+        let active_cp = snap.v31.checkpoints.get(&task.task_id);
         let (issue_headline, issue_detail, impact_summary, action_needed) =
-            if !counts_as_passed
+            if let Some(cp) = active_cp.filter(|c| !counts_as_passed && status_kind != "running" && !c.cause_vi.trim().is_empty()) {
+                let mut detail_parts = Vec::new();
+                if !cp.evidence_vi.trim().is_empty() {
+                    detail_parts.push(format!(
+                        "{}: {}",
+                        if vi { "Bằng chứng" } else { "Evidence" },
+                        cp.evidence_vi.trim()
+                    ));
+                }
+                if !cp.last_probe_summary.trim().is_empty() {
+                    detail_parts.push(cp.last_probe_summary.trim().to_string());
+                }
+                let mut act_parts = Vec::new();
+                if !cp.recommendation_vi.trim().is_empty() {
+                    act_parts.push(format!(
+                        "{}: {}",
+                        if vi { "Khuyến nghị" } else { "Recommended" },
+                        cp.recommendation_vi.trim()
+                    ));
+                }
+                if !cp.required_decision_or_perm_vi.trim().is_empty() {
+                    act_parts.push(format!(
+                        "{}: {}",
+                        if vi { "Quyền/Quyết định cần thiết" } else { "Required decision/permission" },
+                        cp.required_decision_or_perm_vi.trim()
+                    ));
+                }
+                if !cp.resume_condition_vi.trim().is_empty() {
+                    act_parts.push(format!(
+                        "{}: {}",
+                        if vi { "Điều kiện tiếp tục" } else { "Resume condition" },
+                        cp.resume_condition_vi.trim()
+                    ));
+                }
+                (
+                    cp.cause_vi.clone(),
+                    detail_parts.join("\n"),
+                    if cp.impact_vi.trim().is_empty() {
+                        impact_summary
+                    } else {
+                        format!(
+                            "{}: {}",
+                            if vi { "Ảnh hưởng" } else { "Impact" },
+                            cp.impact_vi.trim()
+                        )
+                    },
+                    act_parts.join("\n"),
+                )
+            } else if !counts_as_passed
                 && status_kind != "running"
                 && !has_pending_scope_modal
                 && !pending_delete_paths.is_empty()
@@ -5053,6 +5154,12 @@ fn project_shared_workflow_group_uncached(
                         "disconnected".to_string()
                     } else if has_pending_perm {
                         "permission".to_string()
+                    } else if active_cp.is_some_and(|c| {
+                        c.halted_immediately
+                            && c.blocker_category
+                                != Some(crate::orchestration::v31_hardening::BlockerCategory::Disconnected)
+                    }) {
+                        "condition_blocked".to_string()
                     } else if req_slot_disconnected && (needs_attention || status_kind == "turn_finished") {
                         "disconnected".to_string()
                     } else if needs_attention || needs_reverify {
@@ -5254,22 +5361,21 @@ fn project_shared_workflow_group_uncached(
                 })
         })
         .collect();
+    let has_explicit_dag = viewed_tasks.iter().any(|t| !t.depends_on.is_empty());
     for idx in 0..projected_steps.len() {
         let Some(task_ref) = viewed_tasks.get(idx) else {
             continue;
         };
-        let preceding_all_passed = step_done_flags[..idx].iter().all(|&done| done);
-        let deps_satisfied = task_ref.depends_on.iter().all(|dep_id| {
-            snap.orchestration
-                .tasks
-                .iter()
-                .find(|t| &t.task_id == dep_id)
-                .is_none_or(|dep| {
-                    matches!(dep.state, TaskState::Completed | TaskState::Accepted)
-                        || dep.user_accepted
-                        || dep.technical_accepted
-                })
-        });
+        let preceding_all_passed = if has_explicit_dag {
+            true
+        } else {
+            step_done_flags[..idx].iter().all(|&done| done)
+        };
+        let deps_satisfied = crate::orchestration::task_unsatisfied_ancestor_in_slice(
+            &snap.orchestration.tasks,
+            &task_ref.task_id,
+        )
+        .is_none();
         let ps = &mut projected_steps[idx];
         let is_plain_pending = !ps.counts_as_passed
             && ps.blocker_case.is_empty()
@@ -8704,6 +8810,9 @@ pub fn project_mobile_sync_state(
             snap.v31.survey_target.clone()
         },
         group_history_has_more,
+        v4_capabilities: snap.v4_capabilities.clone(),
+        v4_agent_messages: snap.v4_agent_messages.iter().take(60).cloned().collect(),
+        v4_delegations: snap.v4_delegations.iter().take(30).cloned().collect(),
     }
 }
 

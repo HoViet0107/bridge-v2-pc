@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use uuid::Uuid;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 10;
+pub const CURRENT_SCHEMA_VERSION: i64 = 11;
 pub const DEFAULT_MAX_RETAINED_JOURNAL_ROWS: usize = 2000;
 #[allow(dead_code)]
 pub const MAX_RETAINED_JOURNAL_ROWS: usize = DEFAULT_MAX_RETAINED_JOURNAL_ROWS;
@@ -1257,6 +1257,104 @@ impl StateStore {
                 acked_seq INTEGER NOT NULL DEFAULT 0,
                 updated_at_ms INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS v31_blocker_checkpoints (
+                workflow_id TEXT PRIMARY KEY,
+                checkpoint_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            -- ================================================================
+            -- V4.0 Autonomous IT Department (Additive Schema v11)
+            -- ================================================================
+            CREATE TABLE IF NOT EXISTS v4_delegations (
+                delegation_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 1,
+                payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_v4_delegations_task
+                ON v4_delegations(task_id, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS v4_requirements (
+                req_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                workflow_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_v4_requirements_wf_ver
+                ON v4_requirements(workflow_id, version DESC);
+
+            CREATE TABLE IF NOT EXISTS v4_context_packages (
+                context_id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                context_revision INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_v4_ctx_pkg_wf_actor_rev
+                ON v4_context_packages(workflow_id, actor, context_revision DESC);
+
+            CREATE TABLE IF NOT EXISTS v4_context_acks (
+                ack_key TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                acked_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS v4_context_conflicts (
+                conflict_id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS v4_agent_messages (
+                message_id TEXT PRIMARY KEY,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                project_id TEXT NOT NULL,
+                task_id TEXT NOT NULL DEFAULT '',
+                step_id TEXT NOT NULL DEFAULT '',
+                sender TEXT NOT NULL,
+                recipient TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                delivery_state TEXT NOT NULL,
+                context_revision INTEGER NOT NULL DEFAULT 0,
+                payload_json TEXT NOT NULL,
+                sent_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_v4_agent_msg_task_time
+                ON v4_agent_messages(task_id, sent_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_v4_agent_msg_recipient_state
+                ON v4_agent_messages(recipient, delivery_state, sent_at ASC);
+
+            CREATE TABLE IF NOT EXISTS v4_attachment_manifests (
+                attachment_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL DEFAULT '',
+                sha256 TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_v4_attach_task
+                ON v4_attachment_manifests(task_id, created_at DESC);
+
+            -- Performance indexes on hot tables (non-destructive, additive)
+            CREATE INDEX IF NOT EXISTS idx_conv_msg_slot_id
+                ON conversation_messages(slot_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_orch_ops_task_idx
+                ON orchestration_operations(task_id, sequence_order);
+            CREATE INDEX IF NOT EXISTS idx_orch_attempts_op_start
+                ON orchestration_attempts(operation_id, started_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_notif_created
+                ON notifications(created_at DESC);
             ",
         )
         .map_err(|e| format!("Failed initializing Bridge V2 SQLite schema: {}", e))?;
@@ -1452,14 +1550,14 @@ impl StateStore {
         // Seed persistent Agent Slots (5 workflow slots + Agent 6 ad-hoc Hydrogen) if missing
         let now = Utc::now().to_rfc3339();
         let default_slots = [
-            ("codex", "codex", "", "", "Idle (Chief Supervisor)"),
-            ("hydrogen", "agy", "gemini-4-hydrogen", "high", "Idle (Research & Impl)"),
-            ("neon", "agy", "gemini-4-neon", "medium", "Idle (Architecture & Complex)"),
-            ("carbon", "agy", "gemini-4-carbon", "low", "Idle (Independent Review)"),
-            ("flexible", "agy", "gemini-4-neon", "", "Idle (Mandatory Clear Policy)"),
-            ("agent6", "agy", "gemini-helium", "medium", "Idle (Survey & Helper)"),
-            ("neon_orchestrator", "agy", "gemini-pro-orchestrator-neon", "", "Sẵn sàng phục hồi môi trường/build/triển khai"),
-            ("carbon_orchestrator", "agy", "gemini-pro-orchestrator", "", "Sẵn sàng kiểm chứng thực tế GUI/WAV/bằng chứng"),
+            ("codex", "codex", "gpt-6.2-sol", "low", "Điều phối viên chính (GPT-6.2 Sol)"),
+            ("hydrogen", "agy", "gemini-4-hydrogen", "high", "Thực thi & Sửa lỗi (Hydragon)"),
+            ("neon", "agy", "gemini-4-neon", "medium", "Thực thi & Kiến trúc chính (Neon)"),
+            ("carbon", "agy", "gemini-4-carbon", "low", "Kiểm chứng QA/QC độc lập (Carbon)"),
+            ("flexible", "agy", "gemini-4-neon", "", "Linh hoạt (xóa ngữ cảnh khi đổi vai)"),
+            ("agent6", "agy", "gemini-helium", "medium", "Khảo sát & Nghiên cứu chỉ đọc (Helium)"),
+            ("neon_orchestrator", "agy", "gemini-pro-orchestrator-neon", "", "Phục hồi môi trường/build/triển khai"),
+            ("carbon_orchestrator", "agy", "gemini-pro-orchestrator", "", "Kiểm chứng thực tế GUI/WAV/bằng chứng"),
         ];
         for (slot_id, provider, req_model, req_effort, assignment) in default_slots {
             tx.execute(
@@ -6943,6 +7041,356 @@ impl StateStore {
         }
         Ok(map)
     }
+
+    pub fn upsert_v31_blocker_checkpoint(
+        &self,
+        cp: &crate::orchestration::v31_hardening::ResumeCheckpoint,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        let json = serde_json::to_string(cp)
+            .map_err(|e| format!("Failed serializing v31_blocker_checkpoint: {}", e))?;
+        let updated_at = if cp.updated_at.trim().is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            cp.updated_at.clone()
+        };
+        conn.execute(
+            "INSERT INTO v31_blocker_checkpoints (workflow_id, checkpoint_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(workflow_id) DO UPDATE SET
+               checkpoint_json = excluded.checkpoint_json,
+               updated_at = excluded.updated_at",
+            params![cp.workflow_id, json, updated_at],
+        )
+        .map_err(|e| format!("Failed upserting v31_blocker_checkpoint '{}': {}", cp.workflow_id, e))?;
+        Ok(())
+    }
+
+    pub fn delete_v31_blocker_checkpoint(&self, workflow_id: &str) -> Result<(), String> {
+        let conn = self.connect()?;
+        conn.execute(
+            "DELETE FROM v31_blocker_checkpoints WHERE workflow_id = ?1",
+            params![workflow_id],
+        )
+        .map_err(|e| format!("Failed deleting v31_blocker_checkpoint '{}': {}", workflow_id, e))?;
+        Ok(())
+    }
+
+    pub fn load_v31_blocker_checkpoints(
+        &self,
+    ) -> Result<Vec<crate::orchestration::v31_hardening::ResumeCheckpoint>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT checkpoint_json FROM v31_blocker_checkpoints")
+            .map_err(|e| format!("Failed querying v31_blocker_checkpoints: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed mapping v31_blocker_checkpoints: {}", e))?;
+        let mut out = Vec::new();
+        for raw in rows.filter_map(Result::ok) {
+            if let Ok(cp) = serde_json::from_str::<crate::orchestration::v31_hardening::ResumeCheckpoint>(&raw) {
+                out.push(cp);
+            }
+        }
+        Ok(out)
+    }
+
+    // ========================================================================
+    // V4.0 Autonomous IT Department Persistence (Schema v11)
+    // ========================================================================
+
+    pub fn upsert_v4_delegation(
+        &self,
+        rec: &crate::orchestration::v4_department::TaskDelegationRecord,
+    ) -> Result<(), String> {
+        let json = serde_json::to_string(rec)
+            .map_err(|e| format!("Failed serializing v4 delegation: {}", e))?;
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO v4_delegations (delegation_id, task_id, project_id, status, revision, payload_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(delegation_id) DO UPDATE SET
+                status = excluded.status,
+                revision = excluded.revision,
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at",
+            params![
+                rec.delegation_id,
+                rec.task_id,
+                rec.project_id,
+                serde_json::to_string(&rec.status).unwrap_or_default().trim_matches('"'),
+                rec.revision as i64,
+                json,
+                rec.updated_at
+            ],
+        )
+        .map_err(|e| format!("Failed upserting v4 delegation: {}", e))?;
+        Ok(())
+    }
+
+    pub fn load_v4_delegations(
+        &self,
+    ) -> Result<Vec<crate::orchestration::v4_department::TaskDelegationRecord>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM v4_delegations ORDER BY updated_at DESC")
+            .map_err(|e| format!("Failed querying v4_delegations: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed mapping v4_delegations: {}", e))?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter_map(|raw| serde_json::from_str(&raw).ok())
+            .collect())
+    }
+
+    pub fn upsert_v4_requirement(
+        &self,
+        rec: &crate::orchestration::v4_department::RequirementVersionRecord,
+    ) -> Result<(), String> {
+        let json = serde_json::to_string(rec)
+            .map_err(|e| format!("Failed serializing v4 requirement: {}", e))?;
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO v4_requirements (req_id, project_id, workflow_id, version, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(req_id) DO UPDATE SET payload_json = excluded.payload_json",
+            params![
+                rec.req_id,
+                rec.project_id,
+                rec.workflow_id,
+                rec.version as i64,
+                json,
+                rec.created_at
+            ],
+        )
+        .map_err(|e| format!("Failed upserting v4 requirement: {}", e))?;
+        Ok(())
+    }
+
+    pub fn load_v4_requirements(
+        &self,
+    ) -> Result<Vec<crate::orchestration::v4_department::RequirementVersionRecord>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM v4_requirements ORDER BY version ASC, created_at ASC")
+            .map_err(|e| format!("Failed querying v4_requirements: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed mapping v4_requirements: {}", e))?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter_map(|raw| serde_json::from_str(&raw).ok())
+            .collect())
+    }
+
+    pub fn save_v4_context_package(
+        &self,
+        pkg: &crate::orchestration::v4_department::ContextPackage,
+    ) -> Result<(), String> {
+        let json = serde_json::to_string(pkg)
+            .map_err(|e| format!("Failed serializing v4 context package: {}", e))?;
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO v4_context_packages (context_id, workflow_id, actor, context_revision, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                pkg.context_id,
+                pkg.workflow_id,
+                pkg.actor.as_str(),
+                pkg.context_revision as i64,
+                json,
+                pkg.created_at
+            ],
+        )
+        .map_err(|e| format!("Failed saving v4 context package: {}", e))?;
+        Ok(())
+    }
+
+    pub fn load_v4_context_packages(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::orchestration::v4_department::ContextPackage>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM v4_context_packages ORDER BY context_revision DESC, created_at DESC LIMIT ?1")
+            .map_err(|e| format!("Failed querying v4_context_packages: {}", e))?;
+        let rows = stmt
+            .query_map(params![limit.max(1) as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed mapping v4_context_packages: {}", e))?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter_map(|raw| serde_json::from_str(&raw).ok())
+            .collect())
+    }
+
+    pub fn upsert_v4_context_ack(
+        &self,
+        ack: &crate::orchestration::v4_department::ContextAckRecord,
+    ) -> Result<(), String> {
+        let key = format!("{}|{}|{}", ack.workflow_id, ack.actor.as_str(), ack.session_id);
+        let json = serde_json::to_string(ack)
+            .map_err(|e| format!("Failed serializing v4 context ack: {}", e))?;
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO v4_context_acks (ack_key, workflow_id, actor, payload_json, acked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(ack_key) DO UPDATE SET payload_json = excluded.payload_json, acked_at = excluded.acked_at",
+            params![key, ack.workflow_id, ack.actor.as_str(), json, ack.acked_at],
+        )
+        .map_err(|e| format!("Failed upserting v4 context ack: {}", e))?;
+        Ok(())
+    }
+
+    pub fn load_v4_context_acks(
+        &self,
+    ) -> Result<Vec<crate::orchestration::v4_department::ContextAckRecord>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM v4_context_acks")
+            .map_err(|e| format!("Failed querying v4_context_acks: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed mapping v4_context_acks: {}", e))?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter_map(|raw| serde_json::from_str(&raw).ok())
+            .collect())
+    }
+
+    pub fn upsert_v4_context_conflict(
+        &self,
+        rec: &crate::orchestration::v4_department::ContextConflictRecord,
+    ) -> Result<(), String> {
+        let json = serde_json::to_string(rec)
+            .map_err(|e| format!("Failed serializing v4 conflict: {}", e))?;
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO v4_context_conflicts (conflict_id, workflow_id, resolved, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(conflict_id) DO UPDATE SET resolved = excluded.resolved, payload_json = excluded.payload_json",
+            params![
+                rec.conflict_id,
+                rec.workflow_id,
+                if rec.resolved { 1 } else { 0 },
+                json,
+                rec.created_at
+            ],
+        )
+        .map_err(|e| format!("Failed upserting v4 conflict: {}", e))?;
+        Ok(())
+    }
+
+    pub fn load_v4_context_conflicts(
+        &self,
+    ) -> Result<Vec<crate::orchestration::v4_department::ContextConflictRecord>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM v4_context_conflicts ORDER BY created_at DESC")
+            .map_err(|e| format!("Failed querying v4_context_conflicts: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed mapping v4_context_conflicts: {}", e))?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter_map(|raw| serde_json::from_str(&raw).ok())
+            .collect())
+    }
+
+    /// Inserts an inter-agent message idempotently by `idempotency_key`.
+    /// Returns `Ok(true)` if newly inserted, `Ok(false)` if deduplicated.
+    pub fn insert_v4_agent_message_idempotent(
+        &self,
+        msg: &crate::orchestration::v4_department::AgentMessageEnvelope,
+    ) -> Result<bool, String> {
+        let json = serde_json::to_string(msg)
+            .map_err(|e| format!("Failed serializing v4 agent message: {}", e))?;
+        let conn = self.connect()?;
+        let rows = conn
+            .execute(
+                "INSERT OR IGNORE INTO v4_agent_messages
+                 (message_id, idempotency_key, project_id, task_id, step_id, sender, recipient, kind, delivery_state, context_revision, payload_json, sent_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    msg.message_id,
+                    msg.idempotency_key,
+                    msg.project_id,
+                    msg.task_id,
+                    msg.step_id,
+                    msg.sender.as_str(),
+                    msg.recipient.as_str(),
+                    msg.kind.as_str(),
+                    msg.delivery_state.as_str(),
+                    msg.context_revision as i64,
+                    json,
+                    msg.sent_at
+                ],
+            )
+            .map_err(|e| format!("Failed inserting v4 agent message: {}", e))?;
+        Ok(rows > 0)
+    }
+
+    pub fn update_v4_agent_message(
+        &self,
+        msg: &crate::orchestration::v4_department::AgentMessageEnvelope,
+    ) -> Result<(), String> {
+        let json = serde_json::to_string(msg)
+            .map_err(|e| format!("Failed serializing v4 agent message update: {}", e))?;
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE v4_agent_messages SET delivery_state = ?1, payload_json = ?2 WHERE message_id = ?3",
+            params![msg.delivery_state.as_str(), json, msg.message_id],
+        )
+        .map_err(|e| format!("Failed updating v4 agent message: {}", e))?;
+        Ok(())
+    }
+
+    pub fn load_v4_agent_messages(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::orchestration::v4_department::AgentMessageEnvelope>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM v4_agent_messages ORDER BY sent_at DESC LIMIT ?1")
+            .map_err(|e| format!("Failed querying v4_agent_messages: {}", e))?;
+        let rows = stmt
+            .query_map(params![limit.max(1) as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed mapping v4_agent_messages: {}", e))?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter_map(|raw| serde_json::from_str(&raw).ok())
+            .collect())
+    }
+
+    pub fn upsert_v4_attachment_manifest_json(
+        &self,
+        attachment_id: &str,
+        task_id: &str,
+        sha256: &str,
+        payload_json: &str,
+        created_at: &str,
+    ) -> Result<(), String> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO v4_attachment_manifests (attachment_id, task_id, sha256, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(attachment_id) DO UPDATE SET task_id = excluded.task_id, payload_json = excluded.payload_json",
+            params![attachment_id, task_id, sha256, payload_json, created_at],
+        )
+        .map_err(|e| format!("Failed upserting v4 attachment manifest: {}", e))?;
+        Ok(())
+    }
+
+    pub fn load_v4_attachment_manifest_jsons(&self, limit: usize) -> Result<Vec<String>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM v4_attachment_manifests ORDER BY created_at DESC LIMIT ?1")
+            .map_err(|e| format!("Failed querying v4_attachment_manifests: {}", e))?;
+        let rows = stmt
+            .query_map(params![limit.max(1) as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed mapping v4_attachment_manifests: {}", e))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
 }
 
 #[cfg(test)]
@@ -7755,8 +8203,8 @@ mod tests {
             )
             .expect("seed v9");
         }
-        let store = StateStore::open_at(db.clone()).expect("migrate v9->v10");
-        assert_eq!(store.schema_version().unwrap(), 10);
+        let store = StateStore::open_at(db.clone()).expect("migrate v9->v11");
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         let ntfs = store.load_notifications(10).unwrap();
         assert_eq!(ntfs.len(), 1);
         assert_eq!(ntfs[0].id, "ntf-keep");

@@ -1495,6 +1495,144 @@ pub fn response_requests_revision(text: &str) -> Option<String> {
     None
 }
 
+/// Detects an explicit structured blocker verdict/report emitted by an executor, survey, or
+/// verifier turn so Bridge immediately parks the step instead of falsely advancing it or
+/// ping-ponging into revision loops.
+/// Avoids false positives on historical prose (e.g. "fixed the previously blocked bug").
+pub fn response_reports_explicit_blocker(text: &str) -> Option<String> {
+    let trimmed_all = text.trim();
+    if trimmed_all.is_empty() {
+        return None;
+    }
+    for raw_line in trimmed_all.lines() {
+        let cleaned = raw_line
+            .trim()
+            .trim_matches('*')
+            .trim_matches('`')
+            .trim_matches('#')
+            .trim_start_matches('-')
+            .trim_start_matches('•')
+            .trim();
+        let upper = cleaned.to_ascii_uppercase();
+        let lower = cleaned.to_lowercase();
+
+        // Explicit verdict/status marker lines
+        for prefix in [
+            "VERDICT: BLOCKED",
+            "TRẠNG THÁI: BLOCKED",
+            "TRANG THAI: BLOCKED",
+            "STATUS: BLOCKED",
+            "KẾT LUẬN: BLOCKED",
+            "KET LUAN: BLOCKED",
+            "[BLOCKED]",
+            "BLOCKED —",
+            "BLOCKED -",
+            "BLOCKED:",
+        ] {
+            if upper.starts_with(prefix) {
+                return Some(cleaned.to_string());
+            }
+        }
+        if let Some(idx) = upper.find("VERDICT:") {
+            let after = cleaned[idx + "VERDICT:".len()..]
+                .trim()
+                .trim_matches('*')
+                .trim_matches('`')
+                .trim();
+            let first = after
+                .split(|c: char| c.is_whitespace() || c == '—' || c == '-' || c == ':' || c == ',')
+                .next()
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if matches!(first.as_str(), "BLOCKED" | "WAITING_USER" | "WAITING_APPROVAL" | "INCONCLUSIVE") {
+                return Some(cleaned.to_string());
+            }
+        }
+        // Explicit remote operation rejection or unmet DA3 operational precondition lines
+        if (lower.contains("unknown-operation")
+            || lower.contains("unknown_operation")
+            || lower.contains("unsupported_operation")
+            || lower.contains("chờ phê duyệt vận hành")
+            || lower.contains("precondition unmet")
+            || lower.contains("điều kiện tiên quyết chưa đạt"))
+            && !lower.contains("đã sửa")
+            && !lower.contains("resolved")
+            && !lower.contains("fixed ")
+        {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
+/// Checks whether a live `IndependentVerification` response lacks an explicit positive pass
+/// verdict (or explicitly states verification is still in progress / inconclusive).
+/// Prevents inconclusive turns (e.g. "Đang kiểm tra hồ sơ bằng chứng...") from falsely
+/// auto-approving `TechnicalReview`.
+pub fn verification_turn_lacks_pass_verdict(text: &str, require_explicit_pass: bool) -> Option<String> {
+    let trimmed_all = text.trim();
+    if trimmed_all.is_empty() {
+        return if require_explicit_pass {
+            Some("Lượt kiểm chứng kết thúc nhưng không có báo cáo kết luận.".to_string())
+        } else {
+            None
+        };
+    }
+    if let Some(blk) = response_reports_explicit_blocker(trimmed_all) {
+        return Some(blk);
+    }
+    let low = trimmed_all.to_lowercase();
+    let has_explicit_pass = trimmed_all.lines().any(|raw_line| {
+        let cleaned = raw_line
+            .trim()
+            .trim_matches('*')
+            .trim_matches('`')
+            .trim_matches('#')
+            .trim();
+        let upper = cleaned.to_ascii_uppercase();
+        if let Some(idx) = upper.find("VERDICT:") {
+            let after = cleaned[idx + "VERDICT:".len()..]
+                .trim()
+                .trim_matches('*')
+                .trim_matches('`')
+                .trim();
+            let first = after
+                .split(|c: char| c.is_whitespace() || c == '—' || c == '-' || c == ':' || c == ',')
+                .next()
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            return matches!(first.as_str(), "PASS" | "PASSED" | "APPROVE" | "APPROVED" | "ACCEPT" | "ACCEPTED");
+        }
+        false
+    }) || low.contains("đạt kiểm tra")
+        || low.contains("kiểm chứng đạt");
+
+    if has_explicit_pass {
+        return None;
+    }
+
+    // Even when `require_explicit_pass` is false (unit tests with short mock prose like "Verified clean."),
+    // reject clearly incomplete mid-flight text!
+    let looks_in_progress = (low.contains("đang kiểm tra") && low.contains("trước khi kết luận"))
+        || low.contains("chưa thể kết luận")
+        || low.contains("chưa kết luận")
+        || low.contains("inconclusive")
+        || low.contains("still checking before concluding");
+    if looks_in_progress {
+        return Some(
+            "Lượt kiểm chứng chưa hoàn tất kết luận (mới dừng ở bước thu thập bằng chứng)."
+                .to_string(),
+        );
+    }
+    if require_explicit_pass {
+        return Some(
+            "Lượt kiểm chứng không có dấu hiệu kết luận ĐẠT rõ ràng (VERDICT: PASS/APPROVE)."
+                .to_string(),
+        );
+    }
+    None
+}
+
 /// Strips leading machine verdict prefixes (`VERDICT:`, `REVISE —`, `FAIL:`, etc.) from a raw
 /// verdict detail string so human-facing banners and Inspector cards display a clean explanation (`Stage 3.9 §2.1.3`).
 pub fn extract_clean_verdict_reason(raw: &str) -> String {

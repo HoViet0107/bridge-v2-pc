@@ -2605,13 +2605,13 @@ impl RuntimeManager {
                         dg.extra_approved_write_paths.push(p.clone());
                     }
                 }
-                for cg in approved_cmd_grants {
+                for cg in &approved_cmd_grants {
                     if !dg
                         .approved_command_patterns
                         .iter()
                         .any(|x| x.normalized_command == cg.normalized_command)
                     {
-                        dg.approved_command_patterns.push(cg);
+                        dg.approved_command_patterns.push(cg.clone());
                     }
                 }
             }
@@ -2721,6 +2721,31 @@ impl RuntimeManager {
             ));
         }
 
+            let has_pending_any =
+                !scope_ap_ids.is_empty() || !write_ap_ids.is_empty() || !v31_req_ids.is_empty();
+            let has_halted_cp = self
+                .inner
+                .lock()
+                .unwrap()
+                .snapshot
+                .v31
+                .checkpoints
+                .get(&target_tid)
+                .is_some_and(|cp| cp.halted_immediately);
+            if !has_pending_any
+                && approved_delete_paths.is_empty()
+                && approved_extra_write_paths.is_empty()
+                && approved_cmd_grants.is_empty()
+                && has_halted_cp
+            {
+                let recheck = self.v31_recheck_blocker_condition_and_resume(
+                    &target_tid,
+                    None,
+                    spawn_live_turn,
+                )?;
+                return Ok(recheck.message_vi);
+            }
+
         // If a blocked/failed head operation exists on `target_tid`, requeue it cleanly and dispatch
         self.requeue_halted_or_enqueue_revision_for_task(&target_tid)?;
         if spawn_live_turn {
@@ -2731,6 +2756,18 @@ impl RuntimeManager {
             self.emit();
             Ok("Đã cấp quyền và mở khóa bước sẵn sàng chạy tiếp.".into())
         }
+    }
+
+    /// Condition Recheck & Exact-Point Resume (`Kiểm tra lại điều kiện & Tiếp tục`):
+    /// Delegates to `v31_recheck_blocker_condition_and_resume`, ensuring 0 wasted agent turns
+    /// when external/workspace/grant conditions remain unchanged.
+    pub fn streamlined_recheck_condition_and_continue(
+        self: &Arc<Self>,
+        task_id: &str,
+        probe_override: Option<String>,
+        spawn_live_turn: bool,
+    ) -> Result<super::v31_ops::ConditionRecheckResult, String> {
+        self.v31_recheck_blocker_condition_and_resume(task_id, probe_override, spawn_live_turn)
     }
 
     /// Shared Button 3: `Tạm dừng` — cleanly pauses at the current step without noisy retries.
@@ -5947,6 +5984,28 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
                 || t.technical_accepted
                 || matches!(t.state, TaskState::Completed | TaskState::Accepted)
         };
+
+        // Phase 0 (V4.0 §11): Fail closed if Codex runtime was probed and `gpt-6-luna` (`low`) is missing.
+        {
+            let g = self.inner.lock().unwrap();
+            if let Some(avail) = g.snapshot.codex_env.availability.as_ref() {
+                let has_luna = avail.available
+                    && avail.available_models.iter().any(|m| {
+                        let id_l = m.id.trim().to_ascii_lowercase();
+                        let is_luna = id_l == crate::orchestration::v4_department::LUNA_COMMIT_MODEL_ID;
+                        let low_ok = m.supported_efforts.is_empty()
+                            || m.supported_efforts
+                                .iter()
+                                .any(|e| e.eq_ignore_ascii_case("low"));
+                        is_luna && low_ok
+                    });
+                if !has_luna {
+                    drop(g);
+                    let msg = "Chờ lưu phiên bản: runtime hiện chưa có model bắt buộc 'gpt-6-luna' (effort: low). Không tự chuyển sang model khác.";
+                    return Err(msg.to_string());
+                }
+            }
+        }
 
         // Phase 1: Brief state read under `self.inner`, then DROP lock before ANY error recording or Git I/O!
         let phase1: Result<(String, String, Vec<String>, String, Vec<String>), String> = {

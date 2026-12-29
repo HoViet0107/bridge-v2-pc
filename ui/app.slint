@@ -181,6 +181,7 @@ export component MainWindow inherits Window {
     in-out property <int> interaction-staged-image-count: 0;
     in-out property <string> interaction-staged-image-summary: "";
     callback pick-chat-images();
+    callback paste-chat-image();
     callback clear-chat-images();
     in-out property <bool> interaction-metadata-collapsed: false;
     in-out property <bool> interaction-ask-plan-mode: false;
@@ -367,6 +368,8 @@ export component MainWindow inherits Window {
     in-out property <string> streamlined-rejected-perm-summary: "";
     in-out property <StreamlinedAnalysisUiModel> streamlined-step-analysis;
     in-out property <WorkflowAcceptanceUiModel> workflow-acceptance;
+    in-out property <string> v4-team-activity-text: "";
+    in-out property <string> v4-tech-details-text: "";
     in-out property <bool> streamlined-replan-composer-open: false;
     in-out property <string> streamlined-replan-input: "";
     callback streamlined-start-step();
@@ -374,6 +377,7 @@ export component MainWindow inherits Window {
     callback streamlined-approve-and-continue();
     callback streamlined-pause-step();
     callback streamlined-change-approach();
+    callback streamlined-recheck-condition();
     callback streamlined-force-pass();
     callback streamlined-reconnect-continue();
     callback streamlined-propose-replan();
@@ -990,6 +994,7 @@ export component MainWindow inherits Window {
                         staged-image-count: root.interaction-staged-image-count;
                         staged-image-summary: root.interaction-staged-image-summary;
                         pick-chat-images => { root.pick-chat-images(); }
+                paste-chat-image => { root.paste-chat-image(); }
                         clear-chat-images => { root.clear-chat-images(); }
                         select-target-slot(idx) => { root.select-target-slot(idx); }
                         select-target-slot-option(idx, id) => { root.select-target-slot-option(idx, id); }
@@ -1384,6 +1389,8 @@ export component MainWindow inherits Window {
                 v31-commit-warning: root.v31-commit-warning;
                 v31-commit-hunks: root.v31-commit-hunks;
                 v31-ask-codex-step(q) => { root.v31-ask-codex-step(q); }
+                v4-team-activity-text: root.v4-team-activity-text;
+                v4-tech-details-text: root.v4-tech-details-text;
                 v31-recheck-step => { root.v31-recheck-step(); }
                 v31-analyze-rca => { root.v31-analyze-rca(); }
                 v31-grant-approve(op, ttl) => { root.v31-grant-approve(op, ttl); }
@@ -1450,6 +1457,7 @@ export component MainWindow inherits Window {
                 streamlined-approve-and-continue => { root.streamlined-approve-and-continue(); }
                 streamlined-pause-step => { root.streamlined-pause-step(); }
                 streamlined-change-approach => { root.streamlined-change-approach(); }
+            streamlined-recheck-condition => { root.streamlined-recheck-condition(); }
                 streamlined-force-pass => { root.streamlined-force-pass(); }
                 streamlined-reconnect-continue => { root.streamlined-reconnect-continue(); }
                 streamlined-propose-replan => { root.streamlined-propose-replan(); }

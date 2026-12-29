@@ -9,8 +9,10 @@ use crate::adapters::agy::NativeTurnPermissionPolicy;
 use crate::adapters::{SlotConnectionState, SlotOperationState, TurnEndKind, TurnEvent, TurnOutcome};
 use crate::orchestration::v31_hardening::{
     authorize_transition, check_agent_write_sod, check_grant_usable, classify_auto_mode_step,
-    classify_blocker_from_signals, evaluate_evidence_validity, evaluate_quality_report_validity,
-    evaluate_step_recheck, evaluate_substantive_progress, is_writable_chat_channel,
+    classify_blocker_from_signals, compute_blocker_condition_fingerprint, contains_http_status,
+    diagnose_blocker_structured, evaluate_evidence_validity, evaluate_quality_report_validity,
+    evaluate_step_recheck, evaluate_substantive_progress, has_explicit_remote_operation_rejection,
+    has_transient_network_signal, is_writable_chat_channel,
     suggested_mode_switch_for_text, validate_plan_patch_origin, verify_independent_verifier,
     AcceptanceHistoryRecord, AttemptMetrics, AutoModeOutcome, BlockerCategory, BusinessStatus,
     CodePreservationStatus, CodexProposalRecord, EvidenceLedgerRecord, EvidenceValidity,
@@ -19,8 +21,8 @@ use crate::orchestration::v31_hardening::{
     PlanPatchRequest, PlanVersionRecord, ProductDecisionOption, ProjectContextEntry,
     QualityCheckCategory,
     QualityCheckScope, QualityCheckVerdict, QualityFinding, QualityReportRecord, ResumeCheckpoint,
-    TransitionAuthContext, WorkflowStageRecord, WorkspaceLockTable, WriteFileCategory,
-    LUNA_EFFORT, LUNA_MODEL_ID,
+    StructuredBlockerDiagnosis, TransitionAuthContext, WorkflowStageRecord, WorkspaceLockTable,
+    WriteFileCategory, LUNA_EFFORT, LUNA_MODEL_ID,
 };
 use crate::orchestration::workspace::sha256_bytes;
 use crate::orchestration::TaskState;
@@ -371,6 +373,26 @@ impl V31RuntimeState {
                 } else {
                     s.context_watermarks.insert(k, v);
                 }
+            }
+        }
+        if let Ok(cps) = store.load_v31_blocker_checkpoints() {
+            for cp in cps {
+                let wf = cp.workflow_id.clone();
+                if cp.no_progress_count > 0 {
+                    s.no_progress_counts
+                        .entry(wf.clone())
+                        .and_modify(|c| *c = (*c).max(cp.no_progress_count))
+                        .or_insert(cp.no_progress_count);
+                }
+                if !cp.failed_fingerprints.is_empty() {
+                    let entry = s.failed_fingerprints.entry(wf.clone()).or_default();
+                    for fp in &cp.failed_fingerprints {
+                        if !entry.contains(fp) {
+                            entry.push(fp.clone());
+                        }
+                    }
+                }
+                s.checkpoints.insert(wf, cp);
             }
         }
         s
@@ -2366,6 +2388,9 @@ Nếu người dùng yêu cầu lập kế hoạch (```bridge-plan ...```), luô
                 recovery_session_id: String::new(),
                 completed_parts: vec!["pre_blocker_state".to_string()],
                 saved_at_ms: now_ms,
+                blocker_category: Some(category),
+                updated_at: Utc::now().to_rfc3339(),
+                ..Default::default()
             };
             g.snapshot
                 .v31
@@ -2501,6 +2526,7 @@ Nếu người dùng yêu cầu lập kế hoạch (```bridge-plan ...```), luô
         if let Some(ref prm) = created_perm_opt {
             let _ = self.store.v31_upsert_permission_request(prm);
         }
+        let _ = self.store.upsert_v31_blocker_checkpoint(&cp);
         self.emit();
         cp
     }
@@ -2695,6 +2721,7 @@ Nếu người dùng yêu cầu lập kế hoạch (```bridge-plan ...```), luô
                     recovery_session_id: rs_id.clone(),
                     completed_parts: Vec::new(),
                     saved_at_ms: now_ms,
+                    ..Default::default()
                 });
             cp.recovery_session_id = rs_id.clone();
 
@@ -3913,6 +3940,44 @@ Nếu người dùng yêu cầu lập kế hoạch (```bridge-plan ...```), luô
                 "Hoàn tất phục hồi runtime và xác nhận môi trường sẵn sàng.".to_string(),
                 "pending".to_string(),
             ),
+            BlockerCategory::TransientConnectionError => (
+                if !combined_text.trim().is_empty() {
+                    combined_text.trim().to_string()
+                } else {
+                    "Gặp lỗi kết nối hoặc dịch vụ tạm thời gián đoạn.".to_string()
+                },
+                "Cho phép thử lại có giới hạn (tối đa 3 lần) mà không sửa mã nguồn hay tính vào ngân sách lỗi code.".to_string(),
+                "Lỗi mạng tạm thời không nên chuyển thành vòng lặp sửa mã nguồn.".to_string(),
+                "Bridge Runtime".to_string(),
+                vec![],
+                "Thử lại đúng thao tác đang chờ khi kết nối ổn định trở lại.".to_string(),
+                "Khôi phục kiểm chứng/thực thi đúng điểm dừng mà không mất phần đã xong.".to_string(),
+                "Kết nối / dịch vụ phản hồi ổn định trở lại.".to_string(),
+                "pending".to_string(),
+            ),
+            BlockerCategory::ExternalServiceIncompatible => {
+                let diag = diagnose_blocker_structured(
+                    &combined_text,
+                    disconnected,
+                    has_conflict,
+                    has_scope_req,
+                    has_pending_perm,
+                    has_sec_defect,
+                    has_missing_ev,
+                    !product_options.is_empty(),
+                );
+                (
+                    diag.cause_vi,
+                    diag.recommendation_vi,
+                    "Lặp lại lệnh khi dịch vụ ngoài đang từ chối thao tác sẽ không thể thành công — dừng vòng lặp ngay.".to_string(),
+                    "Chờ cập nhật dịch vụ ngoài hoặc quyết định điều chỉnh kế hoạch".to_string(),
+                    vec![diag.required_decision_or_perm_vi],
+                    diag.impact_vi,
+                    "Sau khi phản hồi dịch vụ thay đổi, kiểm tra lại điều kiện sẽ tiếp tục đúng phần chưa xong.".to_string(),
+                    diag.resume_condition_vi,
+                    "pending".to_string(),
+                )
+            }
             BlockerCategory::Disconnected => (
                 "Phiên thực thi bị mất kết nối trong lúc đang hoạt động.".to_string(),
                 "Đối soát trạng thái phiên cũ, xác nhận đã dừng hẳn rồi mới khôi phục tại điểm dừng.".to_string(),
@@ -3997,8 +4062,23 @@ Nếu người dùng yêu cầu lập kế hoạch (```bridge-plan ...```), luô
             Vec::new()
         };
 
+        let reuse_prop_id = {
+            let g = self.inner.lock().unwrap();
+            g.snapshot
+                .v31
+                .codex_proposals
+                .iter()
+                .find(|p| {
+                    p.workflow_id == workflow_id
+                        && p.category == category
+                        && (p.status == "pending" || p.status == "needs_survey")
+                })
+                .map(|p| p.proposal_id.clone())
+        };
         let prop = CodexProposalRecord {
-            proposal_id: format!("PROP-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase()),
+            proposal_id: reuse_prop_id.unwrap_or_else(|| {
+                format!("PROP-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase())
+            }),
             workflow_id: workflow_id.to_string(),
             stage_id: stage_id.to_string(),
             step_id: step_id.to_string(),
@@ -4022,10 +4102,12 @@ Nếu người dùng yêu cầu lập kế hoạch (```bridge-plan ...```), luô
         self.store.v31_upsert_codex_proposal(&prop)?;
         {
             let mut g = self.inner.lock().unwrap();
-            g.snapshot
-                .v31
-                .codex_proposals
-                .retain(|p| !(p.workflow_id == workflow_id && p.step_id == step_id && p.status == "pending"));
+            g.snapshot.v31.codex_proposals.retain(|p| {
+                !(p.proposal_id == prop.proposal_id
+                    || (p.workflow_id == workflow_id
+                        && p.step_id == step_id
+                        && (p.status == "pending" || p.status == "needs_survey")))
+            });
             g.snapshot.v31.codex_proposals.insert(0, prop.clone());
             if category == BlockerCategory::ProductPolicy {
                 let att_no = *g
@@ -5378,7 +5460,679 @@ pub(super) fn v31_evaluate_auto_mode_locked(
         .v31
         .last_auto_outcome
         .insert(workflow_id.to_string(), outcome.clone());
+    if let Some(cp) = g.snapshot.v31.checkpoints.get_mut(workflow_id) {
+        cp.no_progress_count = no_prog;
+        if let Some(fps) = g.snapshot.v31.failed_fingerprints.get(workflow_id) {
+            cp.failed_fingerprints = fps.clone();
+        }
+        cp.updated_at = Utc::now().to_rfc3339();
+    }
     outcome
+}
+
+/// Computes a deterministic digest of currently active, non-expired grants and rejections for `task_id`.
+/// Expired grants (`!g.is_valid_at(now_ms)`) are excluded so TTL expiry cleanly invalidates the digest.
+pub(super) fn active_grants_digest_for_task_locked(
+    g: &super::RuntimeInner,
+    task_id: &str,
+    now_ms: i64,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for gr in &g.snapshot.v31.grants {
+        if gr.workflow_id == task_id
+            && matches!(gr.status, GrantStatus::Active)
+            && gr.expires_at_ms > now_ms
+        {
+            let mut scope = gr.file_scope.clone();
+            scope.sort();
+            let mut ops = gr.allowed_operations.clone();
+            ops.sort();
+            parts.push(format!("v31:{}:{}:{}", gr.grant_id, ops.join(","), scope.join(",")));
+        }
+    }
+    for ap in g.governance.snapshot().approvals {
+        if ap.task_id == task_id && ap.status == crate::governance::ApprovalStatus::Approved {
+            parts.push(format!("gov:{}:{}", ap.approval_id, ap.action_kind));
+        }
+    }
+    if let Some(d_arc) = g.task_dynamic_grants.get(task_id) {
+        if let Ok(dg) = d_arc.lock() {
+            let mut ep = dg.extra_approved_write_paths.clone();
+            ep.sort();
+            let mut cmds: Vec<String> = dg
+                .approved_command_patterns
+                .iter()
+                .map(|c| c.normalized_command.clone())
+                .collect();
+            cmds.sort();
+            let mut dels = dg.approved_delete_paths.clone();
+            dels.sort();
+            if !ep.is_empty() || !cmds.is_empty() || !dels.is_empty() {
+                parts.push(format!("dyn:w={}|c={}|d={}", ep.join(","), cmds.join(","), dels.join(",")));
+            }
+        }
+    }
+    if let Some(rp) = g.snapshot.streamlined.rejected_permissions.get(task_id) {
+        parts.push(format!("rej:{}", rp.rejected_items_summary.trim()));
+    }
+    parts.sort();
+    let hex = crate::orchestration::workspace::sha256_bytes(parts.join(";").as_bytes());
+    hex.chars().take(16).collect()
+}
+
+/// Builds and records a structured, durable `ResumeCheckpoint` + deduplicated `CodexProposalRecord`
+/// inside `g` when a step deterministically halts (external incompatibility, explicit `BLOCKED`,
+/// missing verification verdict, or `no_progress >= 3`). Caller MUST persist the returned values
+/// outside `self.inner.lock()`!
+pub(super) fn v31_record_step_blocker_checkpoint_locked(
+    g: &mut super::RuntimeInner,
+    task_id: &str,
+    op_id: &str,
+    op_kind: crate::orchestration::OperationKind,
+    diag: &StructuredBlockerDiagnosis,
+    tree_sha: &str,
+    probe_summary: &str,
+    halted_immediately: bool,
+) -> (ResumeCheckpoint, CodexProposalRecord) {
+    let now = Utc::now();
+    let now_ms = now.timestamp_millis();
+    let now_iso = now.to_rfc3339();
+    let plan_version = g
+        .snapshot
+        .v31
+        .plan_versions
+        .get(task_id)
+        .and_then(|v| v.last())
+        .map(|p| p.version)
+        .unwrap_or(1);
+    let grants_digest = active_grants_digest_for_task_locked(g, task_id, now_ms);
+    let probe_digest = crate::orchestration::workspace::sha256_bytes(probe_summary.trim().as_bytes())
+        .chars()
+        .take(16)
+        .collect::<String>();
+    let op_family = if op_kind == crate::orchestration::OperationKind::IndependentVerification {
+        "verify"
+    } else if op_kind == crate::orchestration::OperationKind::SurveyOrResearch {
+        "survey"
+    } else {
+        "exec"
+    };
+    let cond_fp = compute_blocker_condition_fingerprint(
+        task_id,
+        op_family,
+        diag.category,
+        &diag.canonical_error_code,
+        tree_sha,
+        &grants_digest,
+        &diag.canonical_error_code,
+        plan_version,
+    );
+    let completed_parts: Vec<String> = g
+        .orchestration
+        .operations
+        .iter()
+        .filter(|o| {
+            o.task_id == task_id
+                && o.operation_id != op_id
+                && o.state == crate::orchestration::OperationState::Completed
+        })
+        .map(|o| o.operation_id.clone())
+        .collect();
+    let no_prog = *g.snapshot.v31.no_progress_counts.get(task_id).unwrap_or(&0);
+    let mut fps = g
+        .snapshot
+        .v31
+        .failed_fingerprints
+        .get(task_id)
+        .cloned()
+        .unwrap_or_default();
+    if !fps.contains(&cond_fp) {
+        fps.push(cond_fp.clone());
+    }
+    g.snapshot
+        .v31
+        .failed_fingerprints
+        .insert(task_id.to_string(), fps.clone());
+
+    let cp = ResumeCheckpoint {
+        workflow_id: task_id.to_string(),
+        stage_id: format!("STG-{}-01", task_id),
+        step_id: op_id.to_string(),
+        operation_id: op_id.to_string(),
+        attempt_no: no_prog.max(1),
+        recovery_session_id: g
+            .snapshot
+            .v31
+            .checkpoints
+            .get(task_id)
+            .map(|c| c.recovery_session_id.clone())
+            .unwrap_or_default(),
+        completed_parts,
+        saved_at_ms: now_ms,
+        blocker_category: Some(diag.category),
+        condition_fingerprint: cond_fp.clone(),
+        canonical_error_code: diag.canonical_error_code.clone(),
+        no_progress_count: no_prog,
+        failed_fingerprints: fps,
+        pending_continuation_op_id: op_id.to_string(),
+        pending_continuation_kind: op_kind.as_str().to_string(),
+        last_probe_digest: probe_digest,
+        last_probe_summary: probe_summary.trim().to_string(),
+        cause_vi: diag.cause_vi.clone(),
+        evidence_vi: diag.evidence_vi.clone(),
+        impact_vi: diag.impact_vi.clone(),
+        recommendation_vi: diag.recommendation_vi.clone(),
+        required_decision_or_perm_vi: diag.required_decision_or_perm_vi.clone(),
+        resume_condition_vi: diag.resume_condition_vi.clone(),
+        halted_immediately,
+        updated_at: now_iso,
+    };
+    g.snapshot
+        .v31
+        .checkpoints
+        .insert(task_id.to_string(), cp.clone());
+    g.snapshot
+        .v31
+        .business_status
+        .insert(task_id.to_string(), BusinessStatus::WaitingAction);
+
+    // Deduplicate active CodexProposalRecord by `(workflow_id, category)` so unchanged blockers
+    // never spam duplicate proposal records!
+    let existing_prop_id = g
+        .snapshot
+        .v31
+        .codex_proposals
+        .iter()
+        .find(|p| {
+            p.workflow_id == task_id
+                && p.category == diag.category
+                && (p.status == "pending" || p.status == "needs_survey")
+        })
+        .map(|p| p.proposal_id.clone());
+    let prop = CodexProposalRecord {
+        proposal_id: existing_prop_id.unwrap_or_else(|| {
+            format!("PROP-{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase())
+        }),
+        workflow_id: task_id.to_string(),
+        stage_id: cp.stage_id.clone(),
+        step_id: op_id.to_string(),
+        category: diag.category,
+        is_hypothesis: diag.is_hypothesis,
+        root_cause_or_hypothesis: diag.cause_vi.clone(),
+        recommended_option: diag.recommendation_vi.clone(),
+        rationale: if !diag.proposed_diagnostic_check_vi.is_empty() {
+            diag.proposed_diagnostic_check_vi.clone()
+        } else {
+            diag.impact_vi.clone()
+        },
+        recommended_agent: if diag.category == BlockerCategory::Unknown {
+            "Codex (Khảo sát chỉ đọc)".to_string()
+        } else if diag.category == BlockerCategory::ExternalServiceIncompatible {
+            "Chờ dịch vụ ngoài / điều chỉnh kế hoạch".to_string()
+        } else {
+            "Bridge Runtime".to_string()
+        },
+        required_permissions: if diag.required_decision_or_perm_vi.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![diag.required_decision_or_perm_vi.clone()]
+        },
+        proposed_files: Vec::new(),
+        impact: diag.impact_vi.clone(),
+        expected_outcome: if !diag.missing_data_vi.is_empty() {
+            format!("Cần bổ sung: {}", diag.missing_data_vi)
+        } else {
+            "Tiếp tục đúng bước chưa hoàn tất sau khi điều kiện thay đổi.".to_string()
+        },
+        resume_condition: diag.resume_condition_vi.clone(),
+        product_options: Vec::new(),
+        selected_option_id: String::new(),
+        status: if diag.category == BlockerCategory::Unknown {
+            "needs_survey".to_string()
+        } else {
+            "pending".to_string()
+        },
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    };
+    g.snapshot.v31.codex_proposals.retain(|p| {
+        !(p.proposal_id == prop.proposal_id
+            || (p.workflow_id == task_id
+                && p.category == diag.category
+                && (p.status == "pending" || p.status == "needs_survey")))
+    });
+    g.snapshot.v31.codex_proposals.insert(0, prop.clone());
+    (cp, prop)
+}
+
+/// Result returned by `v31_recheck_blocker_condition_and_resume`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConditionRecheckResult {
+    pub resumed: bool,
+    pub dispatched_op_id: Option<String>,
+    pub message_vi: String,
+    pub new_category: Option<BlockerCategory>,
+    pub new_fingerprint: String,
+}
+
+impl RuntimeManager {
+    /// Rechecks external/workspace/grant conditions for a blocked task WITHOUT burning agent loops
+    /// while conditions remain unchanged.
+    /// - When still blocked: updates `ResumeCheckpoint` in-place, persists to SQLite, dispatches 0 turns.
+    /// - When condition resolved: preserves `completed_parts` intact, requeues strictly
+    ///   `pending_continuation_op_id`, and dispatches only if allowed by control state & `spawn_live_turn`.
+    pub fn v31_recheck_blocker_condition_and_resume(
+        self: &Arc<Self>,
+        task_id: &str,
+        probe_override: Option<String>,
+        spawn_live_turn: bool,
+    ) -> Result<ConditionRecheckResult, String> {
+        // Resolve task, workspace & checkpoint snapshot without holding lock across disk/probe I/O.
+        let (tid, ws_path, targets, cp_opt, manual_pause, ctrl_state, has_unknown) = {
+            let g = self.inner.lock().unwrap();
+            let tid = if task_id.trim().is_empty() {
+                g.orchestration.control.active_task_id.clone()
+            } else {
+                task_id.trim().to_string()
+            };
+            let task = g
+                .orchestration
+                .task(&tid)
+                .cloned()
+                .ok_or_else(|| format!("Không tìm thấy bước '{}'.", tid))?;
+            let cp = g.snapshot.v31.checkpoints.get(&tid).cloned();
+            let unknown = g.orchestration.operations.iter().any(|o| {
+                o.task_id == tid
+                    && (o.state == crate::orchestration::OperationState::Unknown
+                        || (o.state == crate::orchestration::OperationState::Interrupting
+                            && !o.stop_confirmed))
+            });
+            (
+                tid,
+                task.workspace_path,
+                task.target_paths,
+                cp,
+                g.orchestration.control.manual_pause_active,
+                g.orchestration.control.control_state,
+                unknown,
+            )
+        };
+
+        if has_unknown {
+            return Ok(ConditionRecheckResult {
+                resumed: false,
+                dispatched_op_id: None,
+                message_vi:
+                    "Bước đang có lượt Unknown chưa xác nhận dừng — cần đối soát trước khi kiểm tra lại điều kiện."
+                        .to_string(),
+                new_category: Some(BlockerCategory::Disconnected),
+                new_fingerprint: cp_opt
+                    .as_ref()
+                    .map(|c| c.condition_fingerprint.clone())
+                    .unwrap_or_default(),
+            });
+        }
+        if matches!(
+            ctrl_state,
+            crate::orchestration::OrchestrationControlState::Cancelled
+                | crate::orchestration::OrchestrationControlState::CancelRequested
+        ) {
+            return Ok(ConditionRecheckResult {
+                resumed: false,
+                dispatched_op_id: None,
+                message_vi: "Quy trình đã hủy — không tự tiếp tục bước bị chặn.".to_string(),
+                new_category: Some(BlockerCategory::Cancelled),
+                new_fingerprint: cp_opt
+                    .as_ref()
+                    .map(|c| c.condition_fingerprint.clone())
+                    .unwrap_or_default(),
+            });
+        }
+
+        // Compute live target file SHA-256 manifest outside lock!
+        let live_tree_sha = if targets.is_empty() {
+            String::new()
+        } else {
+            super::compute_target_files_digest_manifest(&ws_path, &targets)
+                .ok()
+                .and_then(|m| serde_json::to_string(&m).ok())
+                .unwrap_or_default()
+        };
+
+        // Call optional test/runtime probe hook outside lock!
+        let probe_text = if let Some(ov) = probe_override {
+            ov
+        } else {
+            #[cfg(test)]
+            {
+                if let Some(probe_fn) = self.test_condition_probe_fn.lock().unwrap().clone() {
+                    probe_fn(&tid, &ws_path)
+                } else {
+                    String::new()
+                }
+            }
+            #[cfg(not(test))]
+            {
+                String::new()
+            }
+        };
+
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let now_iso = now.to_rfc3339();
+        let probe_low = probe_text.to_lowercase();
+        let probe_has_401_only = (probe_low.contains("401") || probe_low.contains("unauthorized"))
+            && !probe_low.contains("session_valid\":true")
+            && !probe_low.contains("session_valid\": true")
+            && !probe_low.contains("verdict: pass")
+            && !probe_low.contains("verdict: approve");
+        let probe_reports_blocker =
+            crate::orchestration::plan::response_reports_explicit_blocker(&probe_text).is_some()
+                || has_explicit_remote_operation_rejection(&probe_low)
+                || has_transient_network_signal(&probe_low)
+                || (contains_http_status(&probe_low, "404") && !probe_low.contains("resolved"))
+                || probe_has_401_only;
+
+        let (
+            persist_cp,
+            delete_cp_tid,
+            task_to_save,
+            op_to_save,
+            ctrl_to_save,
+            result,
+        ) = {
+            let mut g = self.inner.lock().unwrap();
+            let Some(cp) = g.snapshot.v31.checkpoints.get(&tid).cloned() else {
+                return Ok(ConditionRecheckResult {
+                    resumed: false,
+                    dispatched_op_id: None,
+                    message_vi: "Không có điểm dừng điều kiện nào đang chờ kiểm tra lại."
+                        .to_string(),
+                    new_category: None,
+                    new_fingerprint: String::new(),
+                });
+            };
+
+            let has_rejected_perm = g
+                .snapshot
+                .streamlined
+                .rejected_permissions
+                .contains_key(&tid);
+            let grants_digest = active_grants_digest_for_task_locked(&g, &tid, now_ms);
+            let plan_version = g
+                .snapshot
+                .v31
+                .plan_versions
+                .get(&tid)
+                .and_then(|v| v.last())
+                .map(|p| p.version)
+                .unwrap_or(1);
+            let probe_digest = if probe_text.trim().is_empty() {
+                cp.last_probe_digest.clone()
+            } else {
+                crate::orchestration::workspace::sha256_bytes(probe_text.trim().as_bytes())
+                    .chars()
+                    .take(16)
+                    .collect()
+            };
+
+            // Respect rejected permissions strictly: never silently clear & resume without new approval!
+            if has_rejected_perm && cp.blocker_category == Some(BlockerCategory::WaitingPermission) {
+                let mut upd = cp.clone();
+                upd.last_probe_summary = if probe_text.trim().is_empty() {
+                    "Quyền đã bị người dùng từ chối — không tự động hỏi lại hoặc tiếp tục."
+                        .to_string()
+                } else {
+                    probe_text.trim().to_string()
+                };
+                upd.updated_at = now_iso;
+                g.snapshot.v31.checkpoints.insert(tid.clone(), upd.clone());
+                return Ok(ConditionRecheckResult {
+                    resumed: false,
+                    dispatched_op_id: None,
+                    message_vi: upd.last_probe_summary.clone(),
+                    new_category: Some(BlockerCategory::WaitingPermission),
+                    new_fingerprint: upd.condition_fingerprint.clone(),
+                });
+            }
+
+            // If probe returned a blocker OR no new probe/digest/grant evidence arrived: stay parked!
+            let recomputed_fp = compute_blocker_condition_fingerprint(
+                &tid,
+                match cp.pending_continuation_kind.as_str() {
+                    "independent_verification" => "verify",
+                    "survey_or_research" => "survey",
+                    _ => "exec",
+                },
+                cp.blocker_category.unwrap_or(BlockerCategory::Unknown),
+                &cp.canonical_error_code,
+                &live_tree_sha,
+                &grants_digest,
+                &cp.canonical_error_code,
+                plan_version,
+            );
+            let nothing_changed = probe_text.trim().is_empty()
+                && probe_digest == cp.last_probe_digest
+                && recomputed_fp == cp.condition_fingerprint;
+
+            if probe_reports_blocker || nothing_changed {
+                let diag = if !probe_text.trim().is_empty() {
+                    diagnose_blocker_structured(
+                        &probe_text,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        probe_has_401_only,
+                        false,
+                    )
+                } else {
+                    StructuredBlockerDiagnosis {
+                        category: cp.blocker_category.unwrap_or(BlockerCategory::Unknown),
+                        is_hypothesis: cp.blocker_category == Some(BlockerCategory::Unknown),
+                        canonical_error_code: cp.canonical_error_code.clone(),
+                        cause_vi: cp.cause_vi.clone(),
+                        evidence_vi: cp.evidence_vi.clone(),
+                        impact_vi: cp.impact_vi.clone(),
+                        recommendation_vi: cp.recommendation_vi.clone(),
+                        required_decision_or_perm_vi: cp.required_decision_or_perm_vi.clone(),
+                        resume_condition_vi: cp.resume_condition_vi.clone(),
+                        proposed_diagnostic_check_vi: String::new(),
+                        missing_data_vi: String::new(),
+                        deterministic_stop: true,
+                    }
+                };
+                let new_fp = compute_blocker_condition_fingerprint(
+                    &tid,
+                    match cp.pending_continuation_kind.as_str() {
+                        "independent_verification" => "verify",
+                        "survey_or_research" => "survey",
+                        _ => "exec",
+                    },
+                    diag.category,
+                    &diag.canonical_error_code,
+                    &live_tree_sha,
+                    &grants_digest,
+                    &diag.canonical_error_code,
+                    plan_version,
+                );
+                let mut upd = cp.clone();
+                upd.blocker_category = Some(diag.category);
+                upd.condition_fingerprint = new_fp.clone();
+                upd.canonical_error_code = diag.canonical_error_code.clone();
+                upd.last_probe_digest = probe_digest;
+                upd.last_probe_summary = if probe_text.trim().is_empty() {
+                    "Điều kiện chưa thay đổi — giữ nguyên điểm dừng (0 lượt agent mới)."
+                        .to_string()
+                } else {
+                    format!("Kiểm tra lại: {}", diag.evidence_vi)
+                };
+                upd.cause_vi = diag.cause_vi.clone();
+                upd.evidence_vi = diag.evidence_vi.clone();
+                upd.impact_vi = diag.impact_vi.clone();
+                upd.recommendation_vi = diag.recommendation_vi.clone();
+                upd.required_decision_or_perm_vi = diag.required_decision_or_perm_vi.clone();
+                upd.resume_condition_vi = diag.resume_condition_vi.clone();
+                upd.updated_at = now_iso;
+                g.snapshot.v31.checkpoints.insert(tid.clone(), upd.clone());
+                let msg = if probe_has_401_only {
+                    "Kiểm tra lại nhận HTTP 401 — chỉ chứng minh endpoint tồn tại và yêu cầu đăng nhập, chưa phải xác thực thành công. Giữ nguyên điểm dừng.".to_string()
+                } else if nothing_changed {
+                    "Điều kiện chặn chưa thay đổi — cập nhật tại chỗ, không gọi lặp agent."
+                        .to_string()
+                } else {
+                    format!("Điều kiện vẫn đang chặn ({}). Đã cập nhật tại chỗ.", diag.cause_vi)
+                };
+                g.sync_orchestration_snapshot();
+                (
+                    Some(upd),
+                    None,
+                    None,
+                    None,
+                    None,
+                    ConditionRecheckResult {
+                        resumed: false,
+                        dispatched_op_id: None,
+                        message_vi: msg,
+                        new_category: Some(diag.category),
+                        new_fingerprint: new_fp,
+                    },
+                )
+            } else {
+                // Condition genuinely changed / resolved! Preserve `completed_parts` and requeue
+                // strictly `pending_continuation_op_id`!
+                let cont_id = if !cp.pending_continuation_op_id.is_empty() {
+                    cp.pending_continuation_op_id.clone()
+                } else {
+                    cp.operation_id.clone()
+                };
+                let is_upstream_completed_part = cp.completed_parts.iter().any(|p| p == &cont_id);
+                let op_saved = if let Some(op_m) = g.orchestration.operation_mut(&cont_id) {
+                    if !is_upstream_completed_part
+                        && op_m.state != crate::orchestration::OperationState::Unknown
+                    {
+                        op_m.state = crate::orchestration::OperationState::Queued;
+                        op_m.waiting_reason = None;
+                        op_m.blocker_reason.clear();
+                        let completed_note = if cp.completed_parts.is_empty() {
+                            "không có".to_string()
+                        } else {
+                            cp.completed_parts.join(", ")
+                        };
+                        let probe_note = if probe_text.trim().is_empty() {
+                            "Tệp nguồn/quyền đã thay đổi".to_string()
+                        } else {
+                            probe_text.trim().to_string()
+                        };
+                        let marker = format!(
+                            "[CẬP NHẬT ĐIỀU KIỆN ĐÃ THAY ĐỔI]: {}. Chỉ tiếp tục phần chưa hoàn tất (KHÔNG chạy lại các phần đã hoàn thành: [{}]).",
+                            probe_note, completed_note
+                        );
+                        if !op_m.step_objective.contains("[CẬP NHẬT ĐIỀU KIỆN ĐÃ THAY ĐỔI]") {
+                            op_m.step_objective = format!("{}\n{}", op_m.step_objective.trim(), marker);
+                        }
+                        op_m.updated_at = now_iso.clone();
+                        Some(op_m.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let task_saved = if let Some(t_m) = g.orchestration.task_mut(&tid) {
+                    if matches!(
+                        t_m.state,
+                        crate::orchestration::TaskState::Blocked
+                            | crate::orchestration::TaskState::Failed
+                    ) {
+                        t_m.state = crate::orchestration::TaskState::InProgress;
+                    }
+                    t_m.blocker_reason.clear();
+                    t_m.reassessment_required = false;
+                    t_m.reassessment_completed = true;
+                    t_m.updated_at = now_iso.clone();
+                    Some(t_m.clone())
+                } else {
+                    None
+                };
+                g.snapshot.v31.checkpoints.remove(&tid);
+                g.snapshot.v31.no_progress_counts.insert(tid.clone(), 0);
+                g.snapshot.v31.business_status.insert(
+                    tid.clone(),
+                    if manual_pause {
+                        BusinessStatus::WaitingAction
+                    } else {
+                        BusinessStatus::Running
+                    },
+                );
+                let ctrl_saved = if !manual_pause
+                    && !matches!(
+                        ctrl_state,
+                        crate::orchestration::OrchestrationControlState::Paused
+                            | crate::orchestration::OrchestrationControlState::PauseRequested
+                    )
+                {
+                    g.orchestration.control.active_task_id = tid.clone();
+                    g.orchestration.control.control_state =
+                        crate::orchestration::OrchestrationControlState::Idle;
+                    g.orchestration.control.last_feedback =
+                        "Điều kiện đã thay đổi — sẵn sàng tiếp tục đúng phần chưa hoàn tất."
+                            .to_string();
+                    g.orchestration.control.updated_at = now_iso;
+                    Some(g.orchestration.control.clone())
+                } else {
+                    None
+                };
+                g.sync_orchestration_snapshot();
+                (
+                    None,
+                    Some(tid.clone()),
+                    task_saved,
+                    op_saved,
+                    ctrl_saved,
+                    ConditionRecheckResult {
+                        resumed: true,
+                        dispatched_op_id: None,
+                        message_vi:
+                            "Điều kiện đã thay đổi — đã mở khóa đúng bước chưa hoàn tất (giữ nguyên các phần đã xong)."
+                                .to_string(),
+                        new_category: None,
+                        new_fingerprint: probe_digest,
+                    },
+                )
+            }
+        };
+
+        if let Some(ref cp) = persist_cp {
+            let _ = self.store.upsert_v31_blocker_checkpoint(cp);
+        }
+        if let Some(ref del_tid) = delete_cp_tid {
+            let _ = self.store.delete_v31_blocker_checkpoint(del_tid);
+        }
+        if let Some(ref t) = task_to_save {
+            let _ = self.store.upsert_orchestrated_task(t);
+        }
+        if let Some(ref o) = op_to_save {
+            let _ = self.store.upsert_orchestration_operation(o);
+        }
+        if let Some(ref c) = ctrl_to_save {
+            let _ = self.store.save_orchestration_control(c);
+        }
+
+        let mut final_res = result;
+        if final_res.resumed
+            && spawn_live_turn
+            && !manual_pause
+            && !ctrl_state.blocks_new_dispatch()
+        {
+            if let Ok(dispatched) = self.step_next_orchestration(&ws_path) {
+                final_res.dispatched_op_id = Some(dispatched);
+            }
+        }
+        self.emit();
+        Ok(final_res)
+    }
 }
 
 /// Single authoritative 14-state Flowcard & 7-question plain-Vietnamese projection (Sections 4 & 5).

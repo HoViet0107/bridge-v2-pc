@@ -2,8 +2,9 @@ pub mod bridge_docs;
 pub mod chat_images;
 pub mod commit_luna;
 pub mod streamlined_wf;
-pub mod v31_ops;
 pub mod translator;
+pub mod v31_ops;
+pub mod v4_router;
 
 #[cfg(not(test))]
 use crate::adapters::agy::read_agy_usage_quota;
@@ -131,8 +132,8 @@ impl SlotId {
     #[allow(dead_code)]
     pub fn from_id_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "codex" => Some(SlotId::Codex),
-            "hydrogen" => Some(SlotId::Hydrogen),
+            "codex" | "sol" | "gpt-6.2-sol" => Some(SlotId::Codex),
+            "hydrogen" | "hydragon" => Some(SlotId::Hydrogen),
             "neon" => Some(SlotId::Neon),
             "carbon" => Some(SlotId::Carbon),
             "flexible" => Some(SlotId::Flexible),
@@ -599,6 +600,10 @@ pub struct RuntimeSnapshot {
     pub cached_fs: CachedWorkspaceFsInfo,
     pub v31: v31_ops::V31RuntimeState,
     pub streamlined: streamlined_wf::StreamlinedRuntimeState,
+    pub v4_capabilities: crate::orchestration::v4_department::HostCapabilityCatalog,
+    pub v4_agent_messages: Vec<crate::orchestration::v4_department::AgentMessageEnvelope>,
+    pub v4_delegations: Vec<crate::orchestration::v4_department::TaskDelegationRecord>,
+    pub v4_context_packages: Vec<crate::orchestration::v4_department::ContextPackage>,
 }
 
 impl RuntimeSnapshot {
@@ -861,6 +866,7 @@ struct RuntimeInner {
     auto_da2_postblock_attempts: HashMap<String, u32>,
     delegation_pending_ops: HashSet<String>,
     dispatched_delegation_keys: HashSet<String>,
+    v4: v4_router::V4DepartmentState,
 }
 
 impl RuntimeInner {
@@ -1001,6 +1007,12 @@ impl RuntimeInner {
             &orchestration_snapshot.tasks,
         );
 
+        let v4_state = v4_router::V4DepartmentState::from_store(store);
+        let initial_v4_caps = v4_state.capabilities.clone();
+        let initial_v4_msgs = v4_state.agent_messages.clone();
+        let initial_v4_dels = v4_state.delegations.clone();
+        let initial_v4_pkgs = v4_state.context_packages.clone();
+
         Self {
             snapshot: RuntimeSnapshot {
                 snapshot_rev: 1,
@@ -1036,6 +1048,10 @@ impl RuntimeInner {
                 cached_fs: initial_cached_fs,
                 v31: v31_ops::V31RuntimeState::from_store(store),
                 streamlined: streamlined_wf::StreamlinedRuntimeState::default(),
+                v4_capabilities: initial_v4_caps,
+                v4_agent_messages: initial_v4_msgs,
+                v4_delegations: initial_v4_dels,
+                v4_context_packages: initial_v4_pkgs,
             },
             cached_snapshot_arc: None,
             governance,
@@ -1054,6 +1070,7 @@ impl RuntimeInner {
             auto_da2_postblock_attempts: HashMap::new(),
             delegation_pending_ops: HashSet::new(),
             dispatched_delegation_keys: HashSet::new(),
+            v4: v4_state,
         }
     }
 
@@ -1095,12 +1112,20 @@ impl RuntimeInner {
         }
     }
 
+    fn sync_v4_snapshot(&mut self) {
+        self.snapshot.v4_capabilities = self.v4.capabilities.clone();
+        self.snapshot.v4_agent_messages = self.v4.agent_messages.iter().take(120).cloned().collect();
+        self.snapshot.v4_delegations = self.v4.delegations.iter().take(60).cloned().collect();
+        self.snapshot.v4_context_packages = self.v4.context_packages.iter().take(60).cloned().collect();
+    }
+
     fn sync_governance_snapshot(&mut self) {
         self.snapshot.governance = self.governance.snapshot();
     }
 
     fn sync_orchestration_snapshot(&mut self) {
         self.snapshot.orchestration = self.orchestration.snapshot();
+        self.sync_v4_snapshot();
     }
 
     fn upsert_artifact_in_memory(&mut self, rec: ArtifactRegistryRecord) {
@@ -1596,6 +1621,9 @@ pub type TestLiveTurnFn = Arc<
 #[cfg(test)]
 pub type TestCodexDa2Fn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
+#[cfg(test)]
+pub type TestConditionProbeFn = Arc<dyn Fn(&str, &str) -> String + Send + Sync>;
+
 /// Lightweight cloneable handle to runtime internals for unified live & deterministic
 /// orchestration dispatch, running-state persistence, finalization, and `APM03`/`APM04` progression (`DEF-P5-01`).
 #[derive(Clone)]
@@ -1612,6 +1640,9 @@ struct OrchestrationRuntimeCtx {
     test_enforce_live_zero_change_gate: Arc<AtomicBool>,
     #[cfg(test)]
     test_codex_da2_fn: Arc<Mutex<Option<TestCodexDa2Fn>>>,
+    #[cfg(test)]
+    #[allow(dead_code)]
+    test_condition_probe_fn: Arc<Mutex<Option<TestConditionProbeFn>>>,
 }
 
 /// Owns the Tokio runtime, SQLite persistence store, 5 independent lazy Agent Slot handles,
@@ -1630,6 +1661,9 @@ pub struct RuntimeManager {
     test_enforce_live_zero_change_gate: Arc<AtomicBool>,
     #[cfg(test)]
     test_codex_da2_fn: Arc<Mutex<Option<TestCodexDa2Fn>>>,
+    #[cfg(test)]
+    #[allow(dead_code)]
+    test_condition_probe_fn: Arc<Mutex<Option<TestConditionProbeFn>>>,
 }
 
 impl RuntimeManager {
@@ -1735,6 +1769,8 @@ impl RuntimeManager {
             test_enforce_live_zero_change_gate: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             test_codex_da2_fn: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_condition_probe_fn: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -1771,6 +1807,20 @@ impl RuntimeManager {
     #[cfg(test)]
     pub fn set_test_codex_da2_fn(&self, f: TestCodexDa2Fn) {
         *self.test_codex_da2_fn.lock().unwrap() = Some(f);
+    }
+
+    #[cfg(test)]
+    pub fn set_test_condition_probe_fn(&self, f: TestConditionProbeFn) {
+        *self.test_condition_probe_fn.lock().unwrap() = Some(f);
+    }
+
+    #[cfg(test)]
+    pub fn select_independent_group_task_when_blocked_for_test(&self, tid: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .orchestration
+            .select_independent_group_task_when_blocked(tid)
     }
 
     #[cfg(test)]
@@ -1831,6 +1881,8 @@ impl RuntimeManager {
             test_enforce_live_zero_change_gate: Arc::clone(&self.test_enforce_live_zero_change_gate),
             #[cfg(test)]
             test_codex_da2_fn: Arc::clone(&self.test_codex_da2_fn),
+            #[cfg(test)]
+            test_condition_probe_fn: Arc::clone(&self.test_condition_probe_fn),
         }
     }
 
@@ -2478,7 +2530,11 @@ impl RuntimeManager {
     }
 
     fn emit(&self) {
-        let snap = self.inner.lock().unwrap().snapshot.clone();
+        let snap = {
+            let mut g = self.inner.lock().unwrap();
+            g.sync_v4_snapshot();
+            g.snapshot.clone()
+        };
         (self.on_update)(snap);
     }
 
@@ -2610,6 +2666,57 @@ impl RuntimeManager {
                 g.snapshot.agy_env.enum_summary = format!("{} AGY sessions", a_count);
                 if agy_probe.quota.is_some() {
                     g.snapshot.agy_env.quota_snapshot = agy_probe.quota;
+                }
+
+                // V4.0: Update real HostCapabilityCatalog from live probes (never fakes unavailable models!)
+                let codex_model_ids: Vec<String> = g
+                    .snapshot
+                    .codex_env
+                    .availability
+                    .as_ref()
+                    .map(|a| a.available_models.iter().map(|m| m.id.clone()).collect())
+                    .unwrap_or_default();
+                let codex_ver = g
+                    .snapshot
+                    .codex_env
+                    .availability
+                    .as_ref()
+                    .and_then(|a| a.version.clone())
+                    .unwrap_or_default();
+                let agy_model_ids: Vec<String> = g
+                    .snapshot
+                    .agy_env
+                    .availability
+                    .as_ref()
+                    .map(|a| a.available_models.iter().map(|m| m.id.clone()).collect())
+                    .unwrap_or_default();
+                let agy_ver = g
+                    .snapshot
+                    .agy_env
+                    .availability
+                    .as_ref()
+                    .and_then(|a| a.version.clone())
+                    .unwrap_or_default();
+                g.v4.update_capabilities_from_probes(
+                    c_ok,
+                    &codex_ver,
+                    &codex_model_ids,
+                    a_ok,
+                    &agy_ver,
+                    &agy_model_ids,
+                );
+                g.snapshot.v4_capabilities = g.v4.capabilities.clone();
+                // Upgrade empty Codex slot model to verified `gpt-6.2-sol` / `low` ONLY when live probe confirms it.
+                if g.v4.capabilities.codex_sol_available {
+                    let codex_slot = g.snapshot.slot_mut(SlotId::Codex);
+                    if codex_slot.requested_model.trim().is_empty() {
+                        codex_slot.requested_model =
+                            crate::orchestration::v4_department::SOL_MODEL_ID.to_string();
+                        if codex_slot.requested_effort.trim().is_empty() {
+                            codex_slot.requested_effort =
+                                crate::orchestration::v4_department::SOL_DEFAULT_EFFORT.to_string();
+                        }
+                    }
                 }
 
                 let mut updated_slots = Vec::new();
@@ -8830,6 +8937,18 @@ impl RuntimeManager {
                 include_survey,
             )?;
             let ctrl = g.orchestration.control.clone();
+            let _ = v4_router::create_delegation_and_initial_context_locked(
+                &mut g,
+                &self.store,
+                &task.project_id,
+                &task.workspace_path,
+                &task.task_id,
+                &task.objective,
+                &task.title,
+                vec![],
+                true,
+                vec![],
+            );
             g.sync_orchestration_snapshot();
             g.push_event(
                 "ORCH-TASK",
@@ -9995,7 +10114,11 @@ impl RuntimeManager {
 
 impl OrchestrationRuntimeCtx {
     fn emit(&self) {
-        let snap = self.inner.lock().unwrap().snapshot.clone();
+        let snap = {
+            let mut g = self.inner.lock().unwrap();
+            g.sync_v4_snapshot();
+            g.snapshot.clone()
+        };
         (self.on_update)(snap);
     }
 
@@ -10395,7 +10518,10 @@ impl OrchestrationRuntimeCtx {
                 if !pre_snapshot_json.is_empty() {
                     op_m.pre_snapshot_json = pre_snapshot_json.clone();
                 }
-                op_m.assembly_mode = assembly_mode.as_str().to_string();
+                op_m.assembly_mode = match op_m.effective_step_mode() {
+                    Some(sm) => format!("{};step_mode:{}", assembly_mode.as_str(), sm),
+                    None => assembly_mode.as_str().to_string(),
+                };
                 op_m.dispatched_prompt = prompt_text.clone();
                 if !dispatch_candidate_json.is_empty() {
                     op_m.candidate_fingerprint_json = dispatch_candidate_json.clone();
@@ -10642,6 +10768,28 @@ impl OrchestrationRuntimeCtx {
         budget_reservation_id: Option<&str>,
         enforce_zero_change_implement_gate: bool,
     ) -> Result<OperationState, String> {
+        // V4.0 §8.2: Route authenticated inter-agent directives (`[RESEARCH_REQUEST]`, `[PERMISSION_REQUEST]`, etc.)
+        if confirmed_stop && end_kind == TurnEndKind::Completed && !evidence_summary.trim().is_empty() {
+            let dir_meta = {
+                let g = self.inner.lock().unwrap();
+                g.orchestration
+                    .operation(op_id)
+                    .map(|o| (o.slot_id, o.task_id.clone(), o.operation_id.clone()))
+            };
+            if let Some((slot_id, tid, step_ref)) = dir_meta {
+                let _ = v4_router::process_agent_turn_directives_shared(
+                    &self.inner,
+                    &self.store,
+                    &self.on_update,
+                    slot_id,
+                    &tid,
+                    &step_ref,
+                    attempt_id,
+                    "",
+                    &evidence_summary,
+                );
+            }
+        }
         // Capture read-only machine-observed post-operation workspace snapshot + candidate SHA-256 digests outside mutex (`KL-P4-06`)
         let (post_target, finalize_digest_target) = {
             let g = self.inner.lock().unwrap();
@@ -10709,11 +10857,15 @@ impl OrchestrationRuntimeCtx {
             created_scope_approval,
             superseded_task_for_store,
             artifact_for_store,
+            checkpoint_for_store,
+            proposal_for_store,
             slot_id_for_persist,
             ws_for_persist,
         ) = {
             let mut g = self.inner.lock().unwrap();
             let now = Utc::now().to_rfc3339();
+            let mut checkpoint_for_store: Option<crate::orchestration::v31_hardening::ResumeCheckpoint> = None;
+            let mut proposal_for_store: Option<crate::orchestration::v31_hardening::CodexProposalRecord> = None;
             let op_before = g
                 .orchestration
                 .operation(op_id)
@@ -10758,33 +10910,78 @@ impl OrchestrationRuntimeCtx {
             let has_real_turn_report = !ev_trimmed_for_gate.is_empty()
                 && !(ev_trimmed_for_gate.starts_with(&op_before.operation_id)
                     && ev_trimmed_for_gate.contains(" ended with "));
-            let is_package_step = op_before.assembly_mode.trim() == "step_mode:package";
+            let is_package_step = op_before.has_step_mode("package");
+            let is_diagnostic_step = op_before.has_step_mode("diagnostic");
             let zero_change_implement_blocked = enforce_zero_change_implement_gate
                 && confirmed_stop
                 && parked_user_escalation_reason.is_none()
                 && end_kind == TurnEndKind::Completed
-                && op_before.kind == OperationKind::ImplementChange
+                && matches!(
+                    op_before.kind,
+                    OperationKind::ImplementChange | OperationKind::ReviseImplementation
+                )
+                && !is_diagnostic_step
                 && !(is_package_step && has_real_turn_report)
                 && !op_before.pre_snapshot_json.is_empty()
                 && !post_snapshot_json.is_empty()
                 && changed_target_files.is_empty();
+            // Explicit blocker report on executor/survey turns MUST halt immediately instead of
+            // falsely completing and ping-ponging into Carbon verification!
+            let explicit_exec_blocker_reason = if confirmed_stop
+                && parked_user_escalation_reason.is_none()
+                && end_kind == TurnEndKind::Completed
+                && matches!(
+                    op_before.kind,
+                    OperationKind::ImplementChange
+                        | OperationKind::ReviseImplementation
+                        | OperationKind::SurveyOrResearch
+                )
+            {
+                crate::orchestration::plan::response_reports_explicit_blocker(&evidence_summary)
+            } else {
+                None
+            };
+            // Guard `IndependentVerification` against inconclusive / mid-check turns falsely
+            // auto-approving `TechnicalReview` (`VERDICT: PASS` / `APPROVE` required on live turns).
+            let incomplete_verify_reason = if confirmed_stop
+                && parked_user_escalation_reason.is_none()
+                && end_kind == TurnEndKind::Completed
+                && op_before.kind == OperationKind::IndependentVerification
+                && response_requests_revision(&evidence_summary).is_none()
+            {
+                crate::orchestration::plan::verification_turn_lacks_pass_verdict(
+                    &evidence_summary,
+                    enforce_zero_change_implement_gate,
+                )
+            } else {
+                None
+            };
+            let explicit_blocker_msg = explicit_exec_blocker_reason
+                .clone()
+                .or_else(|| incomplete_verify_reason.clone());
             let zero_change_msg = if zero_change_implement_blocked {
                 let t_list = target_paths_for_msg.join(", ");
                 if lang_vi_outer {
                     format!(
-                        "Chưa ghi nhận thay đổi nào trên tệp mục tiêu ({}) sau lượt Thực thi",
-                        t_list
+                        "Chưa ghi nhận thay đổi nào trên tệp mục tiêu ({}) sau lượt {}",
+                        t_list,
+                        if op_before.kind == OperationKind::ReviseImplementation {
+                            "Sửa đổi"
+                        } else {
+                            "Thực thi"
+                        }
                     )
                 } else {
                     format!(
-                        "No modifications detected on target file(s) ({}) after Implement step",
-                        t_list
+                        "No modifications detected on target file(s) ({}) after {} step",
+                        t_list,
+                        op_before.kind.short_label()
                     )
                 }
             } else {
                 String::new()
             };
-            if zero_change_implement_blocked {
+            if zero_change_implement_blocked && explicit_blocker_msg.is_none() {
                 g.record_blocked_tool_request(
                     op_id,
                     BlockedToolRequestRecord {
@@ -10799,12 +10996,39 @@ impl OrchestrationRuntimeCtx {
                     },
                 );
             }
+            if let Some(ref blk_txt) = explicit_blocker_msg {
+                let diag = crate::orchestration::v31_hardening::diagnose_blocker_structured(
+                    &format!("{}\n{}", blk_txt, evidence_summary),
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    incomplete_verify_reason.is_some(),
+                    false,
+                );
+                let (cp, prop) = v31_ops::v31_record_step_blocker_checkpoint_locked(
+                    &mut g,
+                    &task_id,
+                    op_id,
+                    op_before.kind,
+                    &diag,
+                    &finalized_candidate_json,
+                    blk_txt,
+                    diag.deterministic_stop,
+                );
+                checkpoint_for_store = Some(cp);
+                proposal_for_store = Some(prop);
+            }
 
             // Determine honest final OperationState based on confirmed_stop & TurnEndKind
             let (new_op_state, new_waiting_reason, release_owners) = if !confirmed_stop {
                 // KL-P4-06: Unconfirmed stop / disconnect -> Unknown + retain ExclusiveWriter as Uncertain!
                 (OperationState::Unknown, None, false)
-            } else if parked_user_escalation_reason.is_some() || zero_change_implement_blocked {
+            } else if parked_user_escalation_reason.is_some()
+                || zero_change_implement_blocked
+                || explicit_blocker_msg.is_some()
+            {
                 (OperationState::Blocked, None, true)
             } else {
                 match end_kind {
@@ -10985,6 +11209,8 @@ impl OrchestrationRuntimeCtx {
                             }
                         } else if let Some(err) = &error_detail {
                             op.blocker_reason = err.clone();
+                        } else if let Some(ref cp) = checkpoint_for_store {
+                            op.blocker_reason = cp.cause_vi.clone();
                         } else if zero_change_implement_blocked {
                             op.blocker_reason = zero_change_msg.clone();
                             if op.evidence_summary.trim().is_empty() {
@@ -11339,49 +11565,231 @@ impl OrchestrationRuntimeCtx {
                 if let Some(paused_task) = scope_pause_handled {
                     Some(paused_task)
                 } else if let Some(ref verdict_reason) = revision_verdict {
-                    let updated_task = g.orchestration.record_revision_failure_with_threshold(
-                        &task_id,
-                        &format!("{} requested revision: {}", op_rec.kind.short_label(), verdict_reason),
-                        reassess_threshold,
+                    let combined_verdict_text = format!("{}\n{}", verdict_reason, evidence_summary);
+                    let diag = crate::orchestration::v31_hardening::diagnose_blocker_structured(
+                        &combined_verdict_text,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
                     );
-                    // P1-7: Feed real no-progress AttemptMetrics into Auto Mode evaluator on revision verdict too
-                    let rev_metrics = crate::orchestration::v31_hardening::AttemptMetrics {
-                        tests_passed: 0,
-                        tests_failed: 1,
-                        tree_sha: finalized_candidate_json.clone(),
-                        error_code: verdict_reason.clone(),
-                    };
-                    let _ = v31_ops::v31_evaluate_auto_mode_locked(
-                        &mut g,
-                        &task_id,
-                        Some(rev_metrics),
-                        true,
-                        true,
-                        "failed",
-                    );
-                    if let Ok(enqueued) = g
-                        .orchestration
-                        .enqueue_bounded_revision_cycle(&task_id, op_id)
+                    let now_ms_v = Utc::now().timestamp_millis();
+                    let grants_digest_v =
+                        v31_ops::active_grants_digest_for_task_locked(&g, &task_id, now_ms_v);
+                    let plan_ver_v = g
+                        .snapshot
+                        .v31
+                        .plan_versions
+                        .get(&task_id)
+                        .and_then(|v| v.last())
+                        .map(|p| p.version)
+                        .unwrap_or(1);
+                    let rev_error_key = if diag.category
+                        == crate::orchestration::v31_hardening::BlockerCategory::Unknown
+                        && diag.canonical_error_code == "unknown_blocker"
                     {
-                        revision_cycle_ops = enqueued;
-                    }
-                    g.supersede_candidate_artifacts_in_memory(&task_id, &now);
-                    superseded_task_for_store = Some(task_id.clone());
-                    if let Some(task) = g.orchestration.task_mut(&task_id) {
-                        if !task.reassessment_required {
-                            task.state = TaskState::InProgress;
-                            task.blocker_reason = format!(
-                                "Revision requested by {} ({}) — bounded revision cycle queued.",
-                                op_rec.slot_id.display_name(),
-                                verdict_reason
-                            );
-                        }
-                        task.technical_accepted = false;
-                        task.verified_digest_json.clear();
-                        task.updated_at = now.clone();
-                        Some(task.clone())
+                        let slug: String = verdict_reason
+                            .to_lowercase()
+                            .chars()
+                            .filter(|c| c.is_alphanumeric())
+                            .take(48)
+                            .collect();
+                        format!("rev_unknown:{}", slug)
                     } else {
-                        updated_task
+                        diag.canonical_error_code.clone()
+                    };
+                    let cond_fp = crate::orchestration::v31_hardening::compute_blocker_condition_fingerprint(
+                        &task_id,
+                        "verify",
+                        diag.category,
+                        &rev_error_key,
+                        &finalized_candidate_json,
+                        &grants_digest_v,
+                        &rev_error_key,
+                        plan_ver_v,
+                    );
+                    let prev_fp_seen = g
+                        .snapshot
+                        .v31
+                        .failed_fingerprints
+                        .get(&task_id)
+                        .is_some_and(|fps| fps.contains(&cond_fp));
+
+                    let verdict_blocks_revision = diag.deterministic_stop
+                        && (diag.category
+                            != crate::orchestration::v31_hardening::BlockerCategory::Unknown
+                            || diag.canonical_error_code == "http_404_ambiguous");
+                    if verdict_blocks_revision {
+                        // Deterministic non-code blocker (e.g. external service incompatible / rejected op,
+                        // missing permission, product policy, unknown ambiguity): HALT IMMEDIATELY!
+                        // Zero `ReviseImplementation` loops, zero bogus code-fix failure counting!
+                        let (cp, prop) = v31_ops::v31_record_step_blocker_checkpoint_locked(
+                            &mut g,
+                            &task_id,
+                            op_id,
+                            op_rec.kind,
+                            &diag,
+                            &finalized_candidate_json,
+                            verdict_reason,
+                            true,
+                        );
+                        checkpoint_for_store = Some(cp);
+                        proposal_for_store = Some(prop);
+                        g.supersede_candidate_artifacts_in_memory(&task_id, &now);
+                        superseded_task_for_store = Some(task_id.clone());
+                        if let Some(task) = g.orchestration.task_mut(&task_id) {
+                            task.state = TaskState::Blocked;
+                            task.technical_accepted = false;
+                            task.verified_digest_json.clear();
+                            task.blocker_reason = diag.cause_vi.clone();
+                            task.updated_at = now.clone();
+                            Some(task.clone())
+                        } else {
+                            None
+                        }
+                    } else if diag.category.allows_bounded_transport_retry() {
+                        // Transient network error: bounded retry on SAME operation without fake code-edit revision!
+                        let can_retry = op_before.transport_retries_used < op_before.transport_retry_limit;
+                        if can_retry {
+                            if let Some(op_m) = g.orchestration.operation_mut(op_id) {
+                                op_m.transport_retries_used += 1;
+                                op_m.state = OperationState::Queued;
+                                op_m.blocker_reason = format!(
+                                    "Lỗi kết nối tạm thời — tự thử lại ({}/{})",
+                                    op_m.transport_retries_used, op_m.transport_retry_limit
+                                );
+                                op_m.updated_at = now.clone();
+                                revision_cycle_ops.push(op_m.clone());
+                            }
+                            if let Some(task) = g.orchestration.task_mut(&task_id) {
+                                task.state = TaskState::InProgress;
+                                task.blocker_reason = "Lỗi kết nối tạm thời — đang thử lại có giới hạn.".to_string();
+                                task.updated_at = now.clone();
+                                Some(task.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            let (cp, prop) = v31_ops::v31_record_step_blocker_checkpoint_locked(
+                                &mut g,
+                                &task_id,
+                                op_id,
+                                op_rec.kind,
+                                &diag,
+                                &finalized_candidate_json,
+                                verdict_reason,
+                                true,
+                            );
+                            checkpoint_for_store = Some(cp);
+                            proposal_for_store = Some(prop);
+                            if let Some(task) = g.orchestration.task_mut(&task_id) {
+                                task.state = TaskState::Blocked;
+                                task.blocker_reason = format!(
+                                    "Đã vượt giới hạn thử lại kết nối ({}/{}).",
+                                    op_before.transport_retries_used, op_before.transport_retry_limit
+                                );
+                                task.updated_at = now.clone();
+                                Some(task.clone())
+                            } else {
+                                None
+                            }
+                        }
+                    } else {
+                        let updated_task = g.orchestration.record_revision_failure_with_threshold(
+                            &task_id,
+                            &format!("{} requested revision: {}", op_rec.kind.short_label(), verdict_reason),
+                            reassess_threshold,
+                        );
+                        // P1-7: Feed real no-progress AttemptMetrics into Auto Mode evaluator and HONOR halted_gate!
+                        let rev_metrics = crate::orchestration::v31_hardening::AttemptMetrics {
+                            tests_passed: 0,
+                            tests_failed: 1,
+                            tree_sha: finalized_candidate_json.clone(),
+                            error_code: diag.canonical_error_code.clone(),
+                        };
+                        let auto_outcome = v31_ops::v31_evaluate_auto_mode_locked(
+                            &mut g,
+                            &task_id,
+                            Some(rev_metrics),
+                            true,
+                            true,
+                            "failed",
+                        );
+                        let halt_no_progress = auto_outcome.action == "stopped_cancelled"
+                            || (auto_outcome.action == "halted_gate"
+                                && auto_outcome.reason
+                                    != crate::orchestration::v31_hardening::BlockerCategory::CodeError)
+                            || prev_fp_seen;
+                        if halt_no_progress {
+                            let mut halt_diag = diag.clone();
+                            halt_diag.category =
+                                crate::orchestration::v31_hardening::BlockerCategory::NoSubstantiveProgress;
+                            halt_diag.cause_vi =
+                                "Không có tiến triển thực chất (cùng trạng thái mã nguồn hoặc lỗi lặp lại) — đã dừng vòng sửa tự động."
+                                    .to_string();
+                            halt_diag.deterministic_stop = true;
+                            let (cp, prop) = v31_ops::v31_record_step_blocker_checkpoint_locked(
+                                &mut g,
+                                &task_id,
+                                op_id,
+                                op_rec.kind,
+                                &halt_diag,
+                                &finalized_candidate_json,
+                                verdict_reason,
+                                true,
+                            );
+                            checkpoint_for_store = Some(cp);
+                            proposal_for_store = Some(prop);
+                            g.supersede_candidate_artifacts_in_memory(&task_id, &now);
+                            superseded_task_for_store = Some(task_id.clone());
+                            if let Some(task) = g.orchestration.task_mut(&task_id) {
+                                task.state = TaskState::Blocked;
+                                task.technical_accepted = false;
+                                task.verified_digest_json.clear();
+                                task.blocker_reason = halt_diag.cause_vi.clone();
+                                task.updated_at = now.clone();
+                                Some(task.clone())
+                            } else {
+                                updated_task
+                            }
+                        } else {
+                            let fps = g
+                                .snapshot
+                                .v31
+                                .failed_fingerprints
+                                .entry(task_id.clone())
+                                .or_default();
+                            if !fps.contains(&cond_fp) {
+                                fps.push(cond_fp);
+                            }
+                            if let Ok(enqueued) = g
+                                .orchestration
+                                .enqueue_bounded_revision_cycle(&task_id, op_id)
+                            {
+                                revision_cycle_ops = enqueued;
+                            }
+                            g.supersede_candidate_artifacts_in_memory(&task_id, &now);
+                            superseded_task_for_store = Some(task_id.clone());
+                            if let Some(task) = g.orchestration.task_mut(&task_id) {
+                                if !task.reassessment_required {
+                                    task.state = TaskState::InProgress;
+                                    task.blocker_reason = format!(
+                                        "Revision requested by {} ({}) — bounded revision cycle queued.",
+                                        op_rec.slot_id.display_name(),
+                                        verdict_reason
+                                    );
+                                }
+                                task.technical_accepted = false;
+                                task.verified_digest_json.clear();
+                                task.updated_at = now.clone();
+                                Some(task.clone())
+                            } else {
+                                updated_task
+                            }
+                        }
                     }
                 } else if op_rec.state == OperationState::Failed
                     && matches!(
@@ -11642,6 +12050,8 @@ impl OrchestrationRuntimeCtx {
                 created_scope_approval,
                 superseded_task_for_store,
                 artifact_for_store,
+                checkpoint_for_store,
+                proposal_for_store,
                 slot_id,
                 ws_path,
             )
@@ -11668,6 +12078,12 @@ impl OrchestrationRuntimeCtx {
         );
         if let Some(ref ap) = created_scope_approval {
             let _ = self.store.upsert_governance_approval(ap);
+        }
+        if let Some(ref cp) = checkpoint_for_store {
+            let _ = self.store.upsert_v31_blocker_checkpoint(cp);
+        }
+        if let Some(ref prop) = proposal_for_store {
+            let _ = self.store.v31_upsert_codex_proposal(prop);
         }
         if final_state == OperationState::Completed || artifact_for_store.is_some() {
             sync_task_bridge_docs_shared(&self.inner, &self.store, &op_rec.task_id, true);
@@ -12909,123 +13325,44 @@ impl OrchestrationRuntimeCtx {
                     g.orchestration.control.control_state.label()
                 ));
             }
-            // V3.1 P0-01/P0-06: Enforce centralized fail-closed `authorize_transition` gate on active task before dispatch
-            let active_tid_check = g.orchestration.control.active_task_id.clone();
-            if !active_tid_check.is_empty() {
-                let is_auto = g
-                    .orchestration
-                    .control
-                    .execution_mode
-                    .auto_continues_after_operation();
-                let has_blocking_pending = g
-                    .snapshot
-                    .v31
-                    .pending_requests
-                    .iter()
-                    .any(|p| p.workflow_id == active_tid_check && p.blocking);
-                let has_open_defects = g
-                    .snapshot
-                    .v31
-                    .open_defects
-                    .iter()
-                    .any(|d| d.workflow_id == active_tid_check);
-                if has_blocking_pending || has_open_defects {
-                    let host_id = std::env::var("COMPUTERNAME")
-                        .or_else(|_| std::env::var("HOSTNAME"))
-                        .unwrap_or_else(|_| "local-pc".to_string());
-                    let step_id = g
-                        .snapshot
-                        .v31
-                        .pending_requests
-                        .iter()
-                        .find(|p| p.workflow_id == active_tid_check && p.blocking)
-                        .map(|p| p.step_id.as_str())
-                        .unwrap_or("");
-                    if let Err(code) = v31_ops::check_v31_transition_gate(
-                        &g.snapshot,
-                        &active_tid_check,
-                        "",
-                        step_id,
-                        "dispatch_step",
-                        "Runtime",
-                        "dispatch",
-                        &[],
-                        None,
-                        workspace,
-                        &host_id,
-                        "",
-                    ) {
-                        return Err(format!(
-                            "V31_GATE_BLOCKED ({}): Cần xử lý yêu cầu đang chờ hoặc lỗi mở trước khi tiếp tục.",
-                            code
-                        ));
-                    }
-                }
-                if is_auto {
-                    let step_status_str = g
-                        .orchestration
-                        .operations
-                        .iter()
-                        .filter(|o| o.task_id == active_tid_check)
-                        .last()
-                        .map(|o| match o.state {
-                            OperationState::Running => "running",
-                            OperationState::Completed => "completed",
-                            OperationState::Failed => "failed",
-                            OperationState::Cancelled => "cancelled",
-                            _ => "queued",
-                        })
-                        .unwrap_or("queued");
-                    let recovery_ok = !g
-                        .snapshot
-                        .v31
-                        .recovery_sessions
-                        .iter()
-                        .any(|r| r.workflow_id == active_tid_check && r.status == "interrupted");
-                    let outcome = v31_ops::v31_evaluate_auto_mode_locked(
-                        &mut g,
-                        &active_tid_check,
-                        None,
-                        true,
-                        recovery_ok,
-                        step_status_str,
-                    );
-                    if outcome.action == "stopped_cancelled" || outcome.action == "halted_gate" {
-                        return Err(format!(
-                            "AUTO_MODE_STOPPED ({}): {}",
-                            outcome.action,
-                            outcome.reason.label_vi()
-                        ));
-                    }
-                }
-            }
-            let mut scope_task = match g.orchestration.control.execution_mode {
-                ExecutionMode::BoundedAutonomousExecution => None,
-                _ => {
-                    let tid = g.orchestration.control.active_task_id.clone();
-                    if tid.is_empty() {
-                        None
-                    } else {
-                        Some(tid)
-                    }
-                }
-            };
             let mut ctrl_to_save: Option<crate::orchestration::OrchestrationControlRecord> = None;
             let mut grant_to_save: Option<ApprovalRecord> = None;
-            // Multi-task chain auto-advance (`Deliverable 2`):
-            // Under `SelectedTaskExecution` (APM03) or `ManualTaskExecution` (APM02), once
-            // `active_task_id` reaches `Accepted` or `Completed` and the workflow group has a next
-            // uncompleted step with dispatchable operations, advance `active_task_id` cleanly!
+            // Multi-task chain auto-advance & independent DAG sibling bypass BEFORE V3.1 gate check
+            // so a blocked `active_task_id` does not hide an eligible independent sibling branch!
             if matches!(
                 g.orchestration.control.execution_mode,
                 ExecutionMode::SelectedTaskExecution | ExecutionMode::ManualTaskExecution
             ) {
-                if let Some(ref cur_tid) = scope_task.clone() {
+                let cur_tid_opt = {
+                    let tid = g.orchestration.control.active_task_id.clone();
+                    if tid.is_empty() { None } else { Some(tid) }
+                };
+                if let Some(ref cur_tid) = cur_tid_opt {
                     let cur_finished = g
                         .orchestration
                         .task(cur_tid)
                         .is_some_and(|t| matches!(t.state, TaskState::Accepted | TaskState::Completed));
-                    if cur_finished {
+                    let cur_blocked = g
+                        .orchestration
+                        .task(cur_tid)
+                        .is_some_and(|t| matches!(t.state, TaskState::Blocked | TaskState::Failed));
+                    let cur_has_unknown = g.orchestration.operations.iter().any(|o| {
+                        o.task_id == *cur_tid
+                            && (o.state == OperationState::Unknown
+                                || (o.state == OperationState::Interrupting && !o.stop_confirmed))
+                    });
+                    if cur_blocked && !cur_has_unknown {
+                        if let Some(ind_tid) = g
+                            .orchestration
+                            .select_independent_group_task_when_blocked(cur_tid)
+                        {
+                            g.orchestration.control.active_task_id = ind_tid.clone();
+                            g.orchestration.control.updated_at = Utc::now().to_rfc3339();
+                            ctrl_to_save = Some(g.orchestration.control.clone());
+                            grant_to_save =
+                                RuntimeManager::ensure_task_write_grant_locked(&mut g, &ind_tid);
+                        }
+                    } else if cur_finished {
                         if let Some(cur_task) = g.orchestration.task(cur_tid) {
                             let proj_id = cur_task.project_id.clone();
                             let proj_refs: Vec<&OrchestratedTask> = g
@@ -13072,12 +13409,130 @@ impl OrchestrationRuntimeCtx {
                                 // Ensure task-scoped write approval exists BEFORE HG-07 eligibility check.
                                 grant_to_save =
                                     RuntimeManager::ensure_task_write_grant_locked(&mut g, &next_tid);
-                                scope_task = Some(next_tid);
                             }
                         }
                     }
                 }
             }
+            // V3.1 P0-01/P0-06: Enforce centralized fail-closed `authorize_transition` gate on resolved active task before dispatch
+            let active_tid_check = g.orchestration.control.active_task_id.clone();
+            if !active_tid_check.is_empty() {
+                let is_auto = g
+                    .orchestration
+                    .control
+                    .execution_mode
+                    .auto_continues_after_operation();
+                let has_blocking_pending = g
+                    .snapshot
+                    .v31
+                    .pending_requests
+                    .iter()
+                    .any(|p| p.workflow_id == active_tid_check && p.blocking);
+                let has_open_defects = g
+                    .snapshot
+                    .v31
+                    .open_defects
+                    .iter()
+                    .any(|d| d.workflow_id == active_tid_check);
+                if has_blocking_pending || has_open_defects {
+                    let host_id = std::env::var("COMPUTERNAME")
+                        .or_else(|_| std::env::var("HOSTNAME"))
+                        .unwrap_or_else(|_| "local-pc".to_string());
+                    let step_id = g
+                        .snapshot
+                        .v31
+                        .pending_requests
+                        .iter()
+                        .find(|p| p.workflow_id == active_tid_check && p.blocking)
+                        .map(|p| p.step_id.as_str())
+                        .unwrap_or("");
+                    if let Err(code) = v31_ops::check_v31_transition_gate(
+                        &g.snapshot,
+                        &active_tid_check,
+                        "",
+                        step_id,
+                        "dispatch_step",
+                        "Runtime",
+                        "dispatch",
+                        &[],
+                        None,
+                        workspace,
+                        &host_id,
+                        "",
+                    ) {
+                        let err_ctrl = ctrl_to_save;
+                        let err_grant = grant_to_save;
+                        drop(g);
+                        if let Some(ref c) = err_ctrl {
+                            let _ = self.store.save_orchestration_control(c);
+                        }
+                        if let Some(ref ap) = err_grant {
+                            let _ = self.store.upsert_governance_approval(ap);
+                        }
+                        return Err(format!(
+                            "V31_GATE_BLOCKED ({}): Cần xử lý yêu cầu đang chờ hoặc lỗi mở trước khi tiếp tục.",
+                            code
+                        ));
+                    }
+                }
+                if is_auto {
+                    let step_status_str = g
+                        .orchestration
+                        .operations
+                        .iter()
+                        .filter(|o| o.task_id == active_tid_check)
+                        .last()
+                        .map(|o| match o.state {
+                            OperationState::Running => "running",
+                            OperationState::Completed => "completed",
+                            OperationState::Failed => "failed",
+                            OperationState::Cancelled => "cancelled",
+                            _ => "queued",
+                        })
+                        .unwrap_or("queued");
+                    let recovery_ok = !g
+                        .snapshot
+                        .v31
+                        .recovery_sessions
+                        .iter()
+                        .any(|r| r.workflow_id == active_tid_check && r.status == "interrupted");
+                    let outcome = v31_ops::v31_evaluate_auto_mode_locked(
+                        &mut g,
+                        &active_tid_check,
+                        None,
+                        true,
+                        recovery_ok,
+                        step_status_str,
+                    );
+                    if outcome.action == "stopped_cancelled" || outcome.action == "halted_gate" {
+                        let err_ctrl = ctrl_to_save;
+                        let err_grant = grant_to_save;
+                        drop(g);
+                        if let Some(ref c) = err_ctrl {
+                            let _ = self.store.save_orchestration_control(c);
+                        }
+                        if let Some(ref ap) = err_grant {
+                            let _ = self.store.upsert_governance_approval(ap);
+                        }
+                        return Err(format!(
+                            "AUTO_MODE_STOPPED ({}): {}",
+                            outcome.action,
+                            outcome.reason.label_vi()
+                        ));
+                    }
+                }
+            }
+            let scope_task = match g.orchestration.control.execution_mode {
+                ExecutionMode::BoundedAutonomousExecution => None,
+                _ => {
+                    let tid = g.orchestration.control.active_task_id.clone();
+                    if tid.is_empty() {
+                        None
+                    } else {
+                        Some(tid)
+                    }
+                }
+            };
             let slot_states = g.slot_gate_states();
             match g.orchestration.select_next_eligible_operation(
                 &g.governance,
@@ -13830,9 +14285,30 @@ impl OrchestrationRuntimeCtx {
                             .cloned()
                             .unwrap_or_default();
                         let only_hard_da4 = !reqs.is_empty() && reqs.iter().all(|r| r.hard_da4);
+                        let op_tid_for_da2 = g
+                            .orchestration
+                            .operation(&op_id)
+                            .map(|o| o.task_id.clone())
+                            .unwrap_or_default();
+                        let active_cp_for_da2 = g.snapshot.v31.checkpoints.get(&op_tid_for_da2);
+                        let cp_is_deterministic_non_perm = active_cp_for_da2.is_some_and(|cp| {
+                            cp.halted_immediately
+                                && matches!(
+                                    cp.blocker_category,
+                                    Some(
+                                        crate::orchestration::v31_hardening::BlockerCategory::ExternalServiceIncompatible
+                                            | crate::orchestration::v31_hardening::BlockerCategory::ProductPolicy
+                                            | crate::orchestration::v31_hardening::BlockerCategory::Disconnected
+                                            | crate::orchestration::v31_hardening::BlockerCategory::NoSubstantiveProgress
+                                            | crate::orchestration::v31_hardening::BlockerCategory::Unknown
+                                    )
+                                )
+                        });
                         let is_zero_change_only = !reqs.is_empty()
                             && reqs.iter().all(|r| r.action_class == "zero_change_gate");
-                        let arb_key = if is_zero_change_only {
+                        let arb_key = if let Some(cp) = active_cp_for_da2.filter(|c| !c.condition_fingerprint.is_empty()) {
+                            format!("{}:cp:{}", op_tid_for_da2, cp.condition_fingerprint)
+                        } else if is_zero_change_only {
                             format!("{}:zero_change", op_id)
                         } else {
                             op_id.clone()
@@ -13863,6 +14339,7 @@ impl OrchestrationRuntimeCtx {
                             && mode_auto
                             && !was_in_turn_da3_parked
                             && !only_hard_da4
+                            && !cp_is_deterministic_non_perm
                             && prior_attempts < 1
                             && coord_ready
                         {
@@ -13884,6 +14361,40 @@ impl OrchestrationRuntimeCtx {
                         let _ = ctx
                             .arbitrate_post_block_step_with_codex(&arb_task, &arb_op, &workspace, true)
                             .await;
+                    } else if confirmed_stop {
+                        // Even when this task parked deterministically, allow independent eligible
+                        // sibling DAG branches to continue while keeping all direct & transitive dependents held!
+                        let maybe_ind_ws = {
+                            let g = ctx.inner.lock().unwrap();
+                            let op_tid = g
+                                .orchestration
+                                .operation(&op_id)
+                                .map(|o| o.task_id.clone())
+                                .unwrap_or_default();
+                            let can_auto = g
+                                .orchestration
+                                .control
+                                .execution_mode
+                                .auto_continues_after_operation()
+                                && !g.orchestration.control.manual_pause_active
+                                && !g.orchestration.control.control_state.blocks_new_dispatch();
+                            let has_unknown = g.orchestration.operations.iter().any(|o| {
+                                o.task_id == op_tid
+                                    && (o.state == OperationState::Unknown
+                                        || (o.state == OperationState::Interrupting
+                                            && !o.stop_confirmed))
+                            });
+                            if can_auto && !has_unknown && !op_tid.is_empty() {
+                                g.orchestration
+                                    .select_independent_group_task_when_blocked(&op_tid)
+                                    .map(|_| workspace.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(ind_ws) = maybe_ind_ws {
+                            let _ = ctx.step_next_orchestration(&ind_ws);
+                        }
                     }
                     return;
                 }
@@ -14110,18 +14621,26 @@ impl OrchestrationRuntimeCtx {
                         .operation(&op_id)
                         .map(|o| o.task_id.as_str())
                         .unwrap_or("");
+                    let has_ind_branch = st == OperationState::Blocked
+                        && confirmed_stop
+                        && !op_tid.is_empty()
+                        && g.orchestration
+                            .select_independent_group_task_when_blocked(op_tid)
+                            .is_some();
                     confirmed_stop
-                        && matches!(st, OperationState::Completed | OperationState::Queued)
+                        && (matches!(st, OperationState::Completed | OperationState::Queued)
+                            || has_ind_branch)
                         && g.orchestration
                             .control
                             .execution_mode
                             .auto_continues_after_operation()
                         && !g.orchestration.control.manual_pause_active
                         && !g.orchestration.control.control_state.blocks_new_dispatch()
-                        && !OrchestrationEngine::has_pending_scope_expansion_approval(
-                            &g.governance,
-                            op_tid,
-                        )
+                        && (has_ind_branch
+                            || !OrchestrationEngine::has_pending_scope_expansion_approval(
+                                &g.governance,
+                                op_tid,
+                            ))
                 };
                 if should_auto_continue {
                     if st == OperationState::Queued {
@@ -14536,6 +15055,77 @@ impl OrchestrationRuntimeCtx {
                 reason,
                 park_for_user: true,
             };
+        }
+
+        // 1c. V4.0 Goal-Based Delegation Broker: if the task has an active delegation and this is a
+        //     non-sensitive, workspace-contained file/build action by an executor, Sol auto-grants
+        //     with full audit in `v4_agent_messages` — zero DA2/DA3 popup needed!
+        {
+            let now_ms = Utc::now().timestamp_millis();
+            let role = v4_router::slot_to_department_role(acting_slot);
+            let del_opt = {
+                let g = self.inner.lock().unwrap();
+                g.v4.active_delegation_for_task(&task.task_id, now_ms).cloned()
+            };
+            if let Some(del) = del_opt {
+                let action_class = match candidate.action_class.as_str() {
+                    "write_file" | "edit_file" | "write_out_of_scope" => {
+                        crate::orchestration::v4_department::DelegatedActionClass::ExpandTechnicalScope
+                    }
+                    "run_command" | "build" | "test" => {
+                        crate::orchestration::v4_department::DelegatedActionClass::RunBuildAndTests
+                    }
+                    _ => crate::orchestration::v4_department::DelegatedActionClass::ReadAuthorizedSource,
+                };
+                let can_auto_grant_v4 = (action_class == crate::orchestration::v4_department::DelegatedActionClass::ExpandTechnicalScope
+                    || action_class == crate::orchestration::v4_department::DelegatedActionClass::ReadAuthorizedSource)
+                    && !candidate.extracted_paths.is_empty()
+                    || (action_class == crate::orchestration::v4_department::DelegatedActionClass::RunBuildAndTests
+                        && !candidate.command_line.trim().is_empty());
+                if can_auto_grant_v4 {
+                    let ireq = crate::orchestration::v4_department::InternalPermissionRequest {
+                        request_id: format!("LIVE-{}-{}", op_id, now_ms),
+                        actor: role,
+                        session_id: String::new(),
+                        attempt_id: op_id.to_string(),
+                        task_id: task.task_id.clone(),
+                        canonical_workspace: task.workspace_path.clone(),
+                        current_grant_id: Some(del.delegation_id.clone()),
+                        action_class,
+                        requested_paths: candidate.extracted_paths.clone(),
+                        reason: format!("Live tool request: {}", candidate.tool_label),
+                        impact_summary: candidate.extracted_paths.join(", "),
+                        touches_sensitive_data: false,
+                        context_revision: 1,
+                        requested_ttl_ms: None,
+                        untrusted_source: false,
+                    };
+                    let idec = v4_router::evaluate_internal_permission_shared(
+                        &self.inner,
+                        &self.store,
+                        &self.on_update,
+                        ireq,
+                    );
+                    if idec.decision == crate::orchestration::v4_department::PermissionDecisionKind::Allow {
+                        let summary = if vi {
+                            format!(
+                                "[Sol V4.0 Tự cấp trong ủy quyền] Đã mở quyền cho {} ({}): {}",
+                                acting_slot.display_name(),
+                                candidate.tool_label,
+                                idec.granted_paths.join(", ")
+                            )
+                        } else {
+                            format!(
+                                "[Sol V4.0 Delegated] Authorized {} ({}): {}",
+                                acting_slot.display_name(),
+                                candidate.tool_label,
+                                idec.granted_paths.join(", ")
+                            )
+                        };
+                        return LiveEscalationResolution::AllowOnce { summary };
+                    }
+                }
+            }
         }
 
         // 2. If Codex is disconnected / busy / quota-exhausted, fall back cleanly to Tier 3 `ASK_USER`!
@@ -16339,6 +16929,15 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
                     }
                 }
 
+                let grants_digest_before = {
+                    let g = self.inner.lock().unwrap();
+                    v31_ops::active_grants_digest_for_task_locked(
+                        &g,
+                        &task.task_id,
+                        Utc::now().timestamp_millis(),
+                    )
+                };
+
                 // Ensure task-scoped `write_workspace_source` grant exists for `head_op.slot_id` (via CodexBoundedMediation if none exists)
                 self.ensure_codex_or_user_task_write_grant(
                     task,
@@ -16393,6 +16992,71 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
                             dg.approved_command_patterns.push(cg);
                         }
                     }
+                }
+
+                let grants_digest_after = {
+                    let g = self.inner.lock().unwrap();
+                    v31_ops::active_grants_digest_for_task_locked(
+                        &g,
+                        &task.task_id,
+                        Utc::now().timestamp_millis(),
+                    )
+                };
+                // Anti-loop guard: if a deterministic halted checkpoint is active, OR this operation
+                // already executed >= 2 attempts with ZERO new grants/paths/commands, DO NOT re-dispatch!
+                let (prior_attempts_for_op, has_halted_cp) = {
+                    let g = self.inner.lock().unwrap();
+                    let atts = g
+                        .orchestration
+                        .attempts
+                        .iter()
+                        .filter(|a| a.operation_id == head_op.operation_id)
+                        .count();
+                    let hcp = g
+                        .snapshot
+                        .v31
+                        .checkpoints
+                        .get(&task.task_id)
+                        .is_some_and(|c| c.halted_immediately);
+                    (atts, hcp)
+                };
+                if grants_digest_before == grants_digest_after
+                    && extra_paths.is_empty()
+                    && allow_cmds.is_empty()
+                    && (has_halted_cp || prior_attempts_for_op >= 2)
+                {
+                    let diag = crate::orchestration::v31_hardening::diagnose_blocker_structured(
+                        &reason_vi,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                    );
+                    let (cp_saved, prop_saved) = {
+                        let mut g = self.inner.lock().unwrap();
+                        let pair = v31_ops::v31_record_step_blocker_checkpoint_locked(
+                            &mut g,
+                            &task.task_id,
+                            &head_op.operation_id,
+                            head_op.kind,
+                            &diag,
+                            "",
+                            &reason_vi,
+                            true,
+                        );
+                        g.sync_orchestration_snapshot();
+                        pair
+                    };
+                    let _ = self.store.upsert_v31_blocker_checkpoint(&cp_saved);
+                    let _ = self.store.v31_upsert_codex_proposal(&prop_saved);
+                    self.emit();
+                    return Ok(format!(
+                        "Dừng lặp: điều kiện/quyền của '{}' không thay đổi sau đề xuất chạy lại ({}).",
+                        head_op.operation_id, reason_vi
+                    ));
                 }
 
                 self.post_codex_da2_audit_card(
@@ -16512,6 +17176,33 @@ Respond with ONLY a single fenced `json` block matching this exact schema:\n\
                     let _ = self.store.upsert_orchestrated_task(tr);
                 }
                 let _ = self.store.save_orchestration_control(&ctrl_rec);
+                let (cp_saved, prop_saved) = {
+                    let diag = crate::orchestration::v31_hardening::diagnose_blocker_structured(
+                        &reason_vi,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                    );
+                    let mut g = self.inner.lock().unwrap();
+                    let pair = v31_ops::v31_record_step_blocker_checkpoint_locked(
+                        &mut g,
+                        &task.task_id,
+                        &head_op.operation_id,
+                        head_op.kind,
+                        &diag,
+                        "",
+                        &reason_vi,
+                        diag.deterministic_stop,
+                    );
+                    g.sync_orchestration_snapshot();
+                    pair
+                };
+                let _ = self.store.upsert_v31_blocker_checkpoint(&cp_saved);
+                let _ = self.store.v31_upsert_codex_proposal(&prop_saved);
                 self.post_codex_da2_audit_card(
                     &task.task_id,
                     "Escalated to Product Authority (DA3)",

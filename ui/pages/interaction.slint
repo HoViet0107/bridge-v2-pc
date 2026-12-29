@@ -157,6 +157,7 @@ export component InteractionPage inherits Rectangle {
     in property <int> staged-image-count: 0;
     in property <string> staged-image-summary: "";
     callback pick-chat-images();
+    callback paste-chat-image();
     callback clear-chat-images();
     in property <bool> active-channel-is-orchestrator: false;
     in property <string> active-orchestrator-workflow-id: "";
@@ -2209,7 +2210,38 @@ export component InteractionPage inherits Rectangle {
                         }
                     }
 
-                    // 3. Lập kế hoạch (chế độ Kiểm tra chất lượng & Điều chỉnh kế hoạch đã chuyển sang trang Quy trình)
+                    // 2.5 Kiểm tra (V4.0: Carbon + Sol đọc/kiểm tra code, logic & bảo mật — chỉ đọc)
+                    Rectangle {
+                        height: 25px;
+                        border-radius: 12.5px;
+                        border-width: 1px;
+                        border-color: root.chat-mode == "quality_check" ? Theme.accent-blue : Theme.border-strong;
+                        background: root.chat-mode == "quality_check"
+                            ? (mode-qc-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue)
+                            : (mode-qc-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle);
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: I18n.vi ? "Kiểm tra" : "Check";
+                                font-size: 11px;
+                                font-weight: 700;
+                                color: root.chat-mode == "quality_check" ? #ffffff : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        mode-qc-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.chat-mode = "quality_check";
+                                root.ask-plan-mode = false;
+                                root.chat-mode-changed("quality_check");
+                            }
+                        }
+                    }
+
+                    // 3. Lập kế hoạch
                     Rectangle {
                         height: 25px;
                         border-radius: 12.5px;
@@ -2243,6 +2275,37 @@ export component InteractionPage inherits Rectangle {
                                 root.chat-mode = "plan";
                                 root.ask-plan-mode = true;
                                 root.chat-mode-changed("plan");
+                            }
+                        }
+                    }
+
+                    // 4. Điều chỉnh công việc (V4.0: giữ các bước đã đạt, sửa trực tiếp theo yêu cầu mới)
+                    Rectangle {
+                        height: 25px;
+                        border-radius: 12.5px;
+                        border-width: 1px;
+                        border-color: root.chat-mode == "adjust_plan" ? Theme.accent-blue : Theme.border-strong;
+                        background: root.chat-mode == "adjust_plan"
+                            ? (mode-aj-ta.has-hover ? Theme.accent-blue-hover : Theme.accent-blue)
+                            : (mode-aj-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle);
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: I18n.vi ? "Điều chỉnh" : "Adjust";
+                                font-size: 11px;
+                                font-weight: 700;
+                                color: root.chat-mode == "adjust_plan" ? #ffffff : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        mode-aj-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.chat-mode = "adjust_plan";
+                                root.ask-plan-mode = false;
+                                root.chat-mode-changed("adjust_plan");
                             }
                         }
                     }
@@ -2731,6 +2794,31 @@ export component InteractionPage inherits Rectangle {
                             enabled: !root.target-sending && root.staged-image-count < 10;
                             mouse-cursor: (!root.target-sending && root.staged-image-count < 10) ? pointer : not-allowed;
                             clicked => { root.pick-chat-images(); }
+                        }
+                    }
+                    // Paste clipboard image button (V4.0 §15.1 PC bitmap paste)
+                    Rectangle {
+                        height: 42px;
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
+                        background: img-paste-ta.has-hover ? #dbeafe : Theme.bg-subtle;
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: I18n.vi ? "Dán" : "Paste";
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                color: Theme.text-secondary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        img-paste-ta := TouchArea {
+                            enabled: !root.target-sending && root.staged-image-count < 10;
+                            mouse-cursor: (!root.target-sending && root.staged-image-count < 10) ? pointer : not-allowed;
+                            clicked => { root.paste-chat-image(); }
                         }
                     }
                 }

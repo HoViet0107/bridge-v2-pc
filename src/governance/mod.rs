@@ -1466,13 +1466,32 @@ impl GovernanceEngine {
                 }
                 let mut scoped_req = req.clone();
                 scoped_req.task_id = task_id.trim().to_string();
-                if let Some(ap) = self.find_matching_approval(
-                    &scoped_req,
-                    "modify_task_target_scope",
-                    &norm_ws,
-                    target_paths,
-                    true,
-                ) {
+                if let Some(ap) = self
+                    .find_matching_approval(
+                        &scoped_req,
+                        "modify_task_target_scope",
+                        &norm_ws,
+                        target_paths,
+                        true,
+                    )
+                    .or_else(|| {
+                        // V4.0: allow Sol-delegated technical scope expansion when explicitly tagged
+                        // `[V4_DELEGATED_SOL]` by the host permission broker (never AI prose!).
+                        self.find_matching_approval(
+                            &scoped_req,
+                            "modify_task_target_scope",
+                            &norm_ws,
+                            target_paths,
+                            false,
+                        )
+                        .filter(|a| {
+                            !req.assigned_role.is_read_only_role()
+                                && ApprovalActor::from_str(&a.granted_by)
+                                    == ApprovalActor::CodexBoundedMediation
+                                && a.decision_note.contains("[V4_DELEGATED_SOL]")
+                        })
+                    })
+                {
                     if ap.task_id.trim() != task_id.trim() {
                         return PermissionEvaluation {
                             outcome: PermissionOutcome::Denied,

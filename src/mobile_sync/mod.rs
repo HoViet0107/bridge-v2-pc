@@ -7,6 +7,7 @@
 
 pub mod dto;
 pub mod ntfy;
+pub mod presence;
 pub mod qr_svg;
 pub mod tunnel;
 pub mod ws;
@@ -708,6 +709,7 @@ pub struct MobileSyncController {
     daemon: Mutex<Option<ActiveDaemonInstance>>,
     tunnel_supervisor: Mutex<Option<tunnel::CloudflaredSupervisor>>,
     on_ui_refresh: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    presence: Arc<presence::PresenceAndNotificationRouter>,
     #[cfg(test)]
     test_tailscale_ip: Mutex<Option<Option<Ipv4Addr>>>,
     #[cfg(test)]
@@ -820,6 +822,7 @@ impl MobileSyncController {
             daemon: Mutex::new(None),
             tunnel_supervisor: Mutex::new(None),
             on_ui_refresh: Mutex::new(None),
+            presence: Arc::new(presence::PresenceAndNotificationRouter::new()),
             #[cfg(test)]
             test_tailscale_ip: Mutex::new(None),
             #[cfg(test)]
@@ -838,6 +841,92 @@ impl MobileSyncController {
 
     pub fn set_on_ui_refresh(&self, cb: Arc<dyn Fn() + Send + Sync>) {
         *self.on_ui_refresh.lock().unwrap() = Some(cb);
+    }
+
+    pub fn presence_router(&self) -> Arc<presence::PresenceAndNotificationRouter> {
+        Arc::clone(&self.presence)
+    }
+
+    fn resolve_web_dist_dir() -> Option<PathBuf> {
+        if let Ok(custom) = std::env::var("BRIDGE_WEB_DIST_DIR") {
+            let p = PathBuf::from(custom.trim());
+            if p.join("index.html").is_file() {
+                return Some(p);
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let candidate = dir.join("web_dist");
+                if candidate.join("index.html").is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    fn try_serve_static_web(&self, stream: &mut TcpStream, req_path: &str) -> bool {
+        let Some(root) = Self::resolve_web_dist_dir() else {
+            return false;
+        };
+        let Ok(canon_root) = std::fs::canonicalize(&root) else {
+            return false;
+        };
+        let rel = req_path.trim_start_matches('/');
+        let rel = if rel.is_empty() { "index.html" } else { rel };
+        if rel.contains("..") || rel.contains('\\') || rel.contains(':') {
+            return false;
+        }
+        let target = root.join(rel);
+        let chosen = if target.is_file() {
+            target
+        } else if !rel.contains('.') {
+            root.join("index.html")
+        } else {
+            return false;
+        };
+        let Ok(canon_file) = std::fs::canonicalize(&chosen) else {
+            return false;
+        };
+        if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(&canon_file) else {
+            return false;
+        };
+        let mime = match canon_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "html" => "text/html; charset=utf-8",
+            "js" | "mjs" => "application/javascript; charset=utf-8",
+            "css" => "text/css; charset=utf-8",
+            "json" | "webmanifest" => "application/json; charset=utf-8",
+            "svg" => "image/svg+xml",
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "ico" => "image/x-icon",
+            "woff2" => "font/woff2",
+            _ => "application/octet-stream",
+        };
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: {}\r\nConnection: close\r\n\r\n",
+            mime,
+            bytes.len(),
+            if rel == "index.html" || rel == "sw.js" {
+                "no-cache"
+            } else {
+                "public, max-age=3600"
+            }
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(&bytes);
+        let _ = stream.flush();
+        true
     }
 
     fn notify_pc_ui(&self) {
@@ -1561,10 +1650,17 @@ impl MobileSyncController {
         if ntfy_enabled && !ntfy_topic.trim().is_empty() && !notifications.is_empty() {
             let handle = self.runtime.tokio_handle();
             let local_now = Local::now();
+            let now_ms = Utc::now().timestamp_millis();
             for n in notifications {
                 // Mục 3: Only user-awaited results or action-needed alerts may wake lock screen / ntfy!
                 // Progress, auto-retries, and autonomous Agent loops remain silent in-app only.
                 if !n.allow_sound_and_lockscreen {
+                    continue;
+                }
+                // V4.0 §14: Centralized presence routing — suppress external push/sound if PC or Web is active!
+                let dedupe_key = format!("ntfy:{}:{}:{}:{}", n.target_task_id, n.target_plan_uid, n.tone, n.title);
+                let route = self.presence.route_notification(&dedupe_key, &dedupe_key, now_ms, true);
+                if route.suppress_external_push {
                     continue;
                 }
                 let ntfy_level = if n.tone == "red" {
@@ -2059,6 +2155,40 @@ impl MobileSyncController {
             }
         }
 
+        // 0.5 Bounded per-IP/class sliding-window rate limiter (runs before static & API routes!)
+        {
+            let now_ms = Utc::now().timestamp_millis();
+            let (rate_class, max_req, win_ms) = if !req.path.starts_with("/api/") {
+                ("static", 600usize, 10_000i64)
+            } else if req.path == "/api/v1/command" || req.path == "/api/v1/chat-image" {
+                ("cmd", 120usize, 10_000i64)
+            } else {
+                ("api", 360usize, 10_000i64)
+            };
+            let peer_ip_str = stream
+                .peer_addr()
+                .map(|a| a.ip().to_string())
+                .unwrap_or_else(|_| "unknown".to_string());
+            let bucket = format!("{}:{}", peer_ip_str, rate_class);
+            if !self.presence.allow_rate(&bucket, max_req, win_ms, now_ms) {
+                let _ = write_http_json(
+                    &mut stream,
+                    429,
+                    "Too Many Requests",
+                    &json!({"ok": false, "message": "Quá nhiều yêu cầu trong thời gian ngắn, vui lòng thử lại sau."}),
+                    cors_ref,
+                );
+                return;
+            }
+        }
+
+        // 0.6 Optional same-origin static Web PWA serving (`GET /`, `/assets/*`, `/manifest.webmanifest`, `/sw.js`)
+        if req.method.eq_ignore_ascii_case("GET") && !req.path.starts_with("/api/") {
+            if self.try_serve_static_web(&mut stream, &req.path) {
+                return;
+            }
+        }
+
         // 1. Unauthenticated Health Probe (Tailscale/Loopback IP already verified!)
         if req.method.eq_ignore_ascii_case("GET") && req.path == "/api/v1/health" {
             let (seq_id, paired_count) = {
@@ -2129,6 +2259,39 @@ impl MobileSyncController {
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
 
         // 3. Monotonic `seq_id` Catch-Up Sync (`GET /api/v1/sync?since_seq=<u64>&boot_id=<str>`)
+        if req.method.eq_ignore_ascii_case("POST") && req.path == "/api/v1/presence" {
+            let parsed: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+            let now_ms = Utc::now().timestamp_millis();
+            let surface = parsed.get("surface").and_then(Value::as_str).unwrap_or("web").to_string();
+            let visible = parsed.get("visible").and_then(Value::as_bool).unwrap_or(true);
+            let focused = parsed.get("focused").and_then(Value::as_bool).unwrap_or(visible);
+            let last_input_ms = parsed
+                .get("last_input_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .clamp(0, now_ms);
+            self.presence.update_client_presence(presence::ClientPresenceRecord {
+                device_id: device_id.to_string(),
+                surface,
+                visible,
+                focused,
+                last_heartbeat_ms: now_ms,
+                last_input_ms,
+            });
+            if let Some(ack_id) = parsed.get("toast_ack_event_id").and_then(Value::as_str) {
+                if !ack_id.trim().is_empty() {
+                    self.presence.acknowledge_toast(ack_id.trim());
+                }
+            }
+            let _ = write_http_json(
+                &mut stream,
+                200,
+                "OK",
+                &json!({"ok": true, "ttl_ms": presence::PRESENCE_ACTIVE_TTL_MS, "toast_ttl_ms": presence::IN_APP_TOAST_TTL_MS}),
+                cors_ref,
+            );
+            return;
+        }
         if req.method.eq_ignore_ascii_case("GET") && req.path == "/api/v1/sync" {
             let (seq_id, up_to_date, full_resync, events, state_opt) =
                 self.build_sync_payload(since_seq, client_boot_id.as_deref(), force_full);
@@ -2369,6 +2532,15 @@ impl MobileSyncController {
             };
             match crate::runtime::chat_images::save_uploaded_chat_image(&ws, orig_name, &bytes) {
                 Ok(att) => {
+                    if let Ok(manifest_json) = serde_json::to_string(&att) {
+                        let _ = self.store.upsert_v4_attachment_manifest_json(
+                            &att.image_id,
+                            "",
+                            &att.sha256,
+                            &manifest_json,
+                            &Utc::now().to_rfc3339(),
+                        );
+                    }
                     let _ = write_http_json(
                         &mut stream,
                         200,
@@ -2376,9 +2548,12 @@ impl MobileSyncController {
                         &json!({
                             "ok": true,
                             "image_id": att.image_id,
+                            "manifest_id": att.image_id,
                             "file_name": att.file_name,
+                            "original_filename": att.original_selected_path,
                             "mime_type": att.mime_type,
                             "size_bytes": att.size_bytes,
+                            "sha256": att.sha256,
                             "rel_path": att.rel_path,
                             "download_url": format!("/api/v1/chat-image?id={}", att.image_id)
                         }),
@@ -3091,6 +3266,34 @@ impl MobileSyncController {
                         if msg_type == "ping" {
                             let mut w = writer.lock().unwrap();
                             let _ = write_ws_text(&mut *w, r#"{"type":"pong"}"#);
+                            continue;
+                        }
+                        if msg_type == "presence" {
+                            let now_ms = Utc::now().timestamp_millis();
+                            let surface = val.get("surface").and_then(Value::as_str).unwrap_or("web").to_string();
+                            let visible = val.get("visible").and_then(Value::as_bool).unwrap_or(true);
+                            let focused = val.get("focused").and_then(Value::as_bool).unwrap_or(visible);
+                            let last_input_ms = val
+                                .get("last_input_ms")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0)
+                                .clamp(0, now_ms);
+                            self.presence.update_client_presence(presence::ClientPresenceRecord {
+                                device_id: device_id.to_string(),
+                                surface,
+                                visible,
+                                focused,
+                                last_heartbeat_ms: now_ms,
+                                last_input_ms,
+                            });
+                            continue;
+                        }
+                        if msg_type == "toast_ack" {
+                            if let Some(eid) = val.get("event_id").and_then(Value::as_str) {
+                                if !eid.trim().is_empty() {
+                                    self.presence.acknowledge_toast(eid.trim());
+                                }
+                            }
                             continue;
                         }
                         if msg_type == "command" || val.get("action").is_some() {
@@ -4314,6 +4517,48 @@ impl MobileSyncController {
                     .unwrap_or(!cfg!(test));
                 let msg = rt.streamlined_reconnect_and_continue(&tid, live)?;
                 Ok((msg, Some(json!({"task_id": tid}))))
+            }
+            "streamlined_recheck_condition" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let probe_override = payload
+                    .get("probe_output")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string());
+                let live = payload
+                    .get("spawn_live_turn")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!cfg!(test));
+                let res = rt.streamlined_recheck_condition_and_continue(&tid, probe_override, live)?;
+                Ok((res.message_vi, Some(json!({"task_id": tid, "resumed": res.resumed, "dispatched_op_id": res.dispatched_op_id}))))
+            }
+            "v4_run_security_audit" => {
+                let tid = payload.get("task_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                let scope_note = payload.get("scope_note").and_then(Value::as_str).unwrap_or("Kiểm tra bảo mật và logic toàn phạm vi").trim().to_string();
+                let msg_id = rt.v4_queue_security_audit(&tid, &scope_note)?;
+                Ok((format!("Đã gửi yêu cầu kiểm tra bảo mật/logic (chỉ đọc) tới Carbon & Sol ({}).", msg_id), Some(json!({"message_id": msg_id}))))
+            }
+            "v4_revoke_delegation" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("Thu hồi từ Web/Mobile");
+                let did = rt.v4_revoke_delegation(&tid, reason)?;
+                Ok((format!("Đã thu hồi ủy quyền '{}'.", did), Some(json!({"delegation_id": did}))))
+            }
+            "v4_handoff_executor" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let from_s = payload.get("from_role").and_then(Value::as_str).unwrap_or("neon");
+                let to_s = payload.get("to_role").and_then(Value::as_str).unwrap_or("hydragon");
+                let rem = payload.get("remaining_summary").and_then(Value::as_str).unwrap_or("Tiếp tục phần việc còn lại.");
+                let from_r = crate::orchestration::v4_department::DepartmentRole::from_actor_str(from_s).unwrap_or(crate::orchestration::v4_department::DepartmentRole::Neon);
+                let to_r = crate::orchestration::v4_department::DepartmentRole::from_actor_str(to_s).unwrap_or(crate::orchestration::v4_department::DepartmentRole::Hydragon);
+                let pkg = rt.v4_handoff_executor(&tid, from_r, to_r, rem)?;
+                Ok((format!("Đã bàn giao ngữ cảnh {} ({}).", pkg.context_id, to_r.display_name()), Some(json!({"context_id": pkg.context_id}))))
+            }
+            "v4_submit_external_handoff" => {
+                let hval = payload.get("handoff").cloned().unwrap_or_else(|| payload.clone());
+                let handoff: crate::orchestration::v4_department::ExternalHandoffImport =
+                    serde_json::from_value(hval).map_err(|e| format!("Dữ liệu bàn giao ngoài không hợp lệ: {}", e))?;
+                let env = rt.v4_import_external_handoff(handoff)?;
+                Ok((format!("Đã nhập bàn giao ngoài ({}).", env.message_id), Some(json!({"message_id": env.message_id}))))
             }
             "read_full_message" => {
                 let target_uid = payload

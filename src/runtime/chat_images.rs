@@ -15,6 +15,106 @@ pub struct ChatImageAttachment {
     pub abs_path: String,
     pub rel_path: String,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub original_selected_path: String,
+    #[serde(default)]
+    pub origin: String,
+}
+
+/// Checks symlink / Windows reparse point to prevent path escape on attachment reads/writes (§15.1).
+pub fn is_symlink_or_reparse_point(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    crate::orchestration::workspace::sha256_bytes(bytes)
+}
+
+/// Encodes raw RGBA8 pixels into a valid uncompressed PNG (zero external dependencies) for PC clipboard paste.
+pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "Kích thước ảnh clipboard không hợp lệ.".to_string())?;
+    if width == 0 || height == 0 || rgba.len() < expected {
+        return Err("Dữ liệu pixel clipboard không hợp lệ.".to_string());
+    }
+    let row_bytes = (width as usize) * 4;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    for y in 0..(height as usize) {
+        raw.push(0u8); // filter type 0 (None)
+        let start = y * row_bytes;
+        raw.extend_from_slice(&rgba[start..start + row_bytes]);
+    }
+    // Wrap in zlib stored blocks (no compression needed, strictly valid RFC 1950 + Adler-32)
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let end = (offset + 65535).min(raw.len());
+        let is_last = end == raw.len();
+        let len = (end - offset) as u16;
+        zlib.push(if is_last { 0x01 } else { 0x00 });
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..end]);
+        offset = end;
+    }
+    // Adler-32
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in &raw {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+    fn write_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in tag.iter().chain(data.iter()) {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        out.extend_from_slice(&(!crc).to_be_bytes());
+    }
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    write_chunk(&mut png, b"IHDR", &ihdr);
+    write_chunk(&mut png, b"IDAT", &zlib);
+    write_chunk(&mut png, b"IEND", &[]);
+    Ok(png)
 }
 
 /// Detects MIME type and canonical extension using magic bytes (never trusts client headers).
@@ -101,6 +201,11 @@ pub fn save_uploaded_chat_image(
     }
     let (mime_type, ext) = detect_chat_image_magic(bytes)?;
     let uploads_dir = PathBuf::from(ws).join(".bridge").join("chat_uploads");
+    if is_symlink_or_reparse_point(&PathBuf::from(ws).join(".bridge"))
+        || is_symlink_or_reparse_point(&uploads_dir)
+    {
+        return Err("Từ chối ghi ảnh qua symlink/reparse point vì lý do bảo mật.".into());
+    }
     std::fs::create_dir_all(&uploads_dir)
         .map_err(|e| format!("Không tạo được thư mục lưu ảnh chat: {}", e))?;
 
@@ -131,6 +236,9 @@ pub fn save_uploaded_chat_image(
         rel_path: format!("{}/{}", CHAT_UPLOADS_REL_DIR, image_id),
         abs_path: canon_abs,
         size_bytes: bytes.len() as u64,
+        sha256: sha256_hex_bytes(bytes),
+        original_selected_path: orig_name.to_string(),
+        origin: "upload".to_string(),
         image_id,
     })
 }
@@ -151,6 +259,9 @@ pub fn resolve_chat_image_in_workspace(
     let canon_uploads = std::fs::canonicalize(&uploads_dir)
         .map_err(|_| "Chưa tìm thấy thư mục ảnh chat trong workspace.".to_string())?;
     let target = uploads_dir.join(trimmed);
+    if is_symlink_or_reparse_point(&target) {
+        return Err("Từ chối đọc liên kết symlink/reparse point vì lý do bảo mật.".into());
+    }
     let canon_file = std::fs::canonicalize(&target)
         .map_err(|_| format!("Không tìm thấy tệp ảnh '{}'.", trimmed))?;
     if !canon_file.starts_with(&canon_uploads) || !canon_file.is_file() {
@@ -165,6 +276,9 @@ pub fn resolve_chat_image_in_workspace(
         .to_string_lossy()
         .trim_start_matches(r"\\?\")
         .to_string();
+    let sha256 = std::fs::read(&canon_file)
+        .map(|b| sha256_hex_bytes(&b))
+        .unwrap_or_default();
     Ok(ChatImageAttachment {
         image_id: trimmed.to_string(),
         file_name: trimmed.to_string(),
@@ -172,6 +286,9 @@ pub fn resolve_chat_image_in_workspace(
         abs_path,
         rel_path: format!("{}/{}", CHAT_UPLOADS_REL_DIR, trimmed),
         size_bytes: meta.len(),
+        sha256,
+        original_selected_path: String::new(),
+        origin: "managed".to_string(),
     })
 }
 

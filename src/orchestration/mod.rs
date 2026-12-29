@@ -1,5 +1,6 @@
 pub mod plan;
 pub mod v31_hardening;
+pub mod v4_department;
 pub mod workspace;
 
 #[cfg(test)]
@@ -820,6 +821,38 @@ pub struct RuntimeOperation {
     pub updated_at: String,
 }
 
+impl RuntimeOperation {
+    /// Extracts preserved step mode (`"diagnostic"` / `"package"`) encoded in `assembly_mode`
+    /// so dispatch updates (`"full"` / `"delta"`) never erase the step's completion semantics.
+    pub fn effective_step_mode(&self) -> Option<&str> {
+        for part in self.assembly_mode.split(';') {
+            let trimmed = part.trim();
+            if let Some(mode) = trimmed.strip_prefix("step_mode:") {
+                let m = mode.trim();
+                if !m.is_empty() {
+                    return Some(m);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn has_step_mode(&self, expected: &str) -> bool {
+        self.effective_step_mode() == Some(expected)
+    }
+
+    /// Returns the base prompt-assembly mode (`"full"`, `"delta"`, or `""`) without any `;step_mode:` tag.
+    pub fn base_assembly_mode(&self) -> &str {
+        for part in self.assembly_mode.split(';') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("step_mode:") {
+                return trimmed;
+            }
+        }
+        ""
+    }
+}
+
 /// Concrete Execution Attempt entity (`X.6 §4.1`, `5.1.3`).
 /// Retrying a failed transport on the same logical operation keeps `operation_id` and creates a new `ExecutionAttempt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -895,6 +928,39 @@ pub struct OrchestrationEngine {
     pub attempts: Vec<ExecutionAttempt>,
     pub budget_reservations: Vec<BudgetReservation>,
     pub last_handover_eval: Option<HandoverEvaluation>,
+}
+
+/// Shared cycle-safe transitive dependency check usable on both `OrchestrationEngine` and
+/// read-only `OrchestrationSnapshot`.
+pub fn task_unsatisfied_ancestor_in_slice(
+    tasks: &[OrchestratedTask],
+    task_id: &str,
+) -> Option<(String, Option<TaskState>)> {
+    let mut visited = std::collections::HashSet::new();
+    let mut stack: Vec<String> = tasks
+        .iter()
+        .find(|t| t.task_id == task_id)
+        .map(|t| t.depends_on.clone())
+        .unwrap_or_default();
+    while let Some(dep_id) = stack.pop() {
+        if dep_id == task_id || !visited.insert(dep_id.clone()) {
+            continue;
+        }
+        match tasks.iter().find(|t| t.task_id == dep_id) {
+            None => return Some((dep_id, None)),
+            Some(dt) if !matches!(dt.state, TaskState::Accepted | TaskState::Completed) => {
+                return Some((dep_id, Some(dt.state)));
+            }
+            Some(dt) => {
+                for next in &dt.depends_on {
+                    if !visited.contains(next) {
+                        stack.push(next.clone());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 impl OrchestrationEngine {
@@ -981,6 +1047,116 @@ impl OrchestrationEngine {
             .collect();
         atts.sort_by_key(|a| a.attempt_index);
         atts
+    }
+
+    /// Cycle-safe transitive dependency check: returns the first missing or unsatisfied
+    /// direct OR transitive `depends_on` ancestor of `task_id`.
+    pub fn task_unsatisfied_ancestor(&self, task_id: &str) -> Option<(String, Option<TaskState>)> {
+        task_unsatisfied_ancestor_in_slice(&self.tasks, task_id)
+    }
+
+    /// Returns true if `task_id` depends directly or transitively on `target_ancestor_id`.
+    pub fn task_depends_transitively_on(&self, task_id: &str, target_ancestor_id: &str) -> bool {
+        if task_id == target_ancestor_id {
+            return false;
+        }
+        let mut visited = std::collections::HashSet::new();
+        let mut stack: Vec<String> = self
+            .task(task_id)
+            .map(|t| t.depends_on.clone())
+            .unwrap_or_default();
+        while let Some(dep_id) = stack.pop() {
+            if dep_id == target_ancestor_id {
+                return true;
+            }
+            if !visited.insert(dep_id.clone()) {
+                continue;
+            }
+            if let Some(dt) = self.task(&dep_id) {
+                for next in &dt.depends_on {
+                    if !visited.contains(next) {
+                        stack.push(next.clone());
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Selects an eligible independent sibling task in the same project/workflow when
+    /// `current_blocked_tid` is parked `Blocked`.
+    /// Strictly skips:
+    /// - `current_blocked_tid` itself
+    /// - any direct or transitive dependent of any `Blocked` / `Failed` task
+    /// - any task whose direct or transitive `depends_on` ancestors are not all `Accepted | Completed`
+    /// - any task without a queue-dispatchable operation
+    pub fn select_independent_group_task_when_blocked(
+        &self,
+        current_blocked_tid: &str,
+    ) -> Option<String> {
+        let cur = self.task(current_blocked_tid)?;
+        let proj_id = cur.project_id.as_str();
+        let proj_refs: Vec<&OrchestratedTask> = self
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.project_id == proj_id && !t.blocker_reason.starts_with("[SUPERSEDED_REPLAN]")
+            })
+            .collect();
+        let group = crate::mobile_sync::dto::collect_viewed_plan_tasks(&proj_refs, cur, false);
+        let group_ids: std::collections::HashSet<&str> =
+            group.iter().map(|t| t.task_id.as_str()).collect();
+        let blocked_ids: Vec<&str> = proj_refs
+            .iter()
+            .filter(|t| {
+                group_ids.contains(t.task_id.as_str())
+                    && matches!(t.state, TaskState::Blocked | TaskState::Failed | TaskState::SuspendedQuota)
+            })
+            .map(|t| t.task_id.as_str())
+            .collect();
+
+        // Only allow skipping ahead along an explicit DAG (`depends_on` present) unless running
+        // in `BoundedAutonomousExecution`; keep legacy flat linear lists strictly sequential.
+        let is_bounded_auto = self.control.execution_mode == ExecutionMode::BoundedAutonomousExecution;
+        let has_explicit_dag = group.iter().any(|t| !t.depends_on.is_empty());
+        if !has_explicit_dag && !is_bounded_auto {
+            return None;
+        }
+
+        let pick_from = |pool: &[&OrchestratedTask]| -> Option<String> {
+            for candidate in pool {
+                if candidate.task_id == current_blocked_tid {
+                    continue;
+                }
+                if !matches!(candidate.state, TaskState::Ready | TaskState::InProgress) {
+                    continue;
+                }
+                if blocked_ids
+                    .iter()
+                    .any(|bid| self.task_depends_transitively_on(&candidate.task_id, bid))
+                {
+                    continue;
+                }
+                if self.task_unsatisfied_ancestor(&candidate.task_id).is_some() {
+                    continue;
+                }
+                let has_dispatchable_op = self
+                    .operations
+                    .iter()
+                    .any(|o| o.task_id == candidate.task_id && o.state.is_queue_dispatchable());
+                if has_dispatchable_op {
+                    return Some(candidate.task_id.clone());
+                }
+            }
+            None
+        };
+        if let Some(tid) = pick_from(&group) {
+            return Some(tid);
+        }
+        if is_bounded_auto {
+            return pick_from(&proj_refs);
+        }
+        None
     }
 
     /// Returns true if `slot_id` currently holds an active orchestrated assignment or operation
@@ -1935,7 +2111,7 @@ impl OrchestrationEngine {
             && self
                 .operations
                 .iter()
-                .any(|o| o.task_id == task_id && o.assembly_mode == "step_mode:diagnostic");
+                .any(|o| o.task_id == task_id && o.has_step_mode("diagnostic"));
         let rev_id = format!("OP-REV-{}", &Uuid::new_v4().to_string()[..6].to_uppercase());
         let rev_op = RuntimeOperation {
             operation_id: rev_id.clone(),
@@ -2257,7 +2433,7 @@ impl OrchestrationEngine {
 
         let mut gates = Vec::with_capacity(7);
 
-        // HG-01: Prior operations & task dependencies in safe terminal state
+        // HG-01: Prior operations & direct + transitive task dependencies in safe terminal state
         let mut hg01_err: Option<String> = None;
         for dep_task_id in &task.depends_on {
             match self.task(dep_task_id) {
@@ -2274,6 +2450,18 @@ impl OrchestrationEngine {
                     break;
                 }
                 _ => {}
+            }
+        }
+        if hg01_err.is_none() {
+            if let Some((anc_id, anc_state)) = self.task_unsatisfied_ancestor(&task.task_id) {
+                hg01_err = Some(match anc_state {
+                    None => format!("Missing transitive dependency task '{}'.", anc_id),
+                    Some(st) => format!(
+                        "Transitive dependency task '{}' is '{}' (held until upstream blocker clears).",
+                        anc_id,
+                        st.label()
+                    ),
+                });
             }
         }
         if hg01_err.is_none() {
@@ -2364,23 +2552,45 @@ impl OrchestrationEngine {
                 .unwrap_or_else(|| "Workspace free of conflicting/uncertain writer holds.".into()),
         });
 
-        // HG-03: Previous execution ownership safely released + Global Sequential Execution Lock (`RT-R31`, `AEA-R15`)
+        // HG-03: V4.0 Canonical-Worktree Single-Writer & Parallel Read-Only/Disjoint Worktree Support
+        let op_is_read_only = !op.kind.is_write_capable();
+        let op_ws_norm = crate::orchestration::v4_department::normalize_canonical_key(&task.workspace_path);
         let hg03_err = if let Some(owner) = self.control.active_execution_owner_slot {
             let active_id = self
                 .control
                 .active_execution_op_id
                 .as_deref()
                 .unwrap_or("unknown");
-            Some(format!(
-                "Sequential execution invariant (AEA-R15): '{}' currently holds ActiveExecutionOwner for '{}'.",
-                owner.display_name(),
-                active_id
-            ))
-        } else if let Some(inflight) = self
-            .operations
-            .iter()
-            .find(|o| o.operation_id != op.operation_id && o.state.is_in_flight())
-        {
+            let active_op = self.operations.iter().find(|o| o.operation_id == active_id);
+            let same_ws_writer_conflict = active_op.map_or(true, |ao| {
+                let active_ws = self
+                    .task(&ao.task_id)
+                    .map(|t| crate::orchestration::v4_department::normalize_canonical_key(&t.workspace_path))
+                    .unwrap_or_default();
+                let same_ws = active_ws.is_empty() || op_ws_norm.is_empty() || active_ws == op_ws_norm;
+                let either_writes = ao.kind.is_write_capable() || !op_is_read_only;
+                same_ws && either_writes
+            });
+            if same_ws_writer_conflict {
+                Some(format!(
+                    "Single-Writer lock: '{}' đang giữ quyền trên cùng workspace ('{}').",
+                    owner.display_name(),
+                    active_id
+                ))
+            } else {
+                None
+            }
+        } else if let Some(inflight) = self.operations.iter().find(|o| {
+            if o.operation_id == op.operation_id || !o.state.is_in_flight() {
+                return false;
+            }
+            let inf_ws = self
+                .task(&o.task_id)
+                .map(|t| crate::orchestration::v4_department::normalize_canonical_key(&t.workspace_path))
+                .unwrap_or_default();
+            let same_ws = inf_ws.is_empty() || op_ws_norm.is_empty() || inf_ws == op_ws_norm;
+            same_ws && (o.kind.is_write_capable() || !op_is_read_only)
+        }) {
             Some(format!(
                 "Operation '{}' on '{}' is still '{}'.",
                 inflight.operation_id,
@@ -2388,10 +2598,15 @@ impl OrchestrationEngine {
                 inflight.state.label()
             ))
         } else if let Some(busy_slot) = any_slot_turn_active {
-            Some(format!(
-                "Global Sequential Execution Lock (RT-R31): Slot '{}' currently has an active turn in progress.",
-                busy_slot.display_name()
-            ))
+            // Allow read-only Helium/Sol surveys on non-conflicting slots, while keeping write turns exclusive
+            if !op_is_read_only || busy_slot == op.slot_id {
+                Some(format!(
+                    "Single-Writer guard: Slot '{}' currently has an active turn in progress.",
+                    busy_slot.display_name()
+                ))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -3275,6 +3490,7 @@ impl OrchestrationEngine {
             a.action_kind == "modify_task_target_scope"
                 && a.status == crate::governance::ApprovalStatus::Approved
                 && a.task_id == task_id
+                && !a.decision_note.contains("[V4_DELEGATED_SOL]")
         })
     }
 

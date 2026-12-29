@@ -579,7 +579,7 @@ fn e2e_7_mobile_local_view_isolation_409_conflict_and_4_chat_modes() {
 fn e2e_8_projection_latency_and_v10_schema_integrity() {
     let (dir, _db, store, rt, ctrl) = setup_e2e("perf");
     seed_task(&rt, &store, &dir, "TASK-PERF", TaskState::InProgress, vec!["a.ts".into()], false, false);
-    assert_eq!(store.schema_version().unwrap(), 10);
+    assert_eq!(store.schema_version().unwrap(), crate::storage::CURRENT_SCHEMA_VERSION);
 
     let t0 = Instant::now();
     for _ in 0..20 {

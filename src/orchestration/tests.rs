@@ -239,10 +239,19 @@ fn orch_02_sequential_execution_dependency_aware_queue_and_seven_handover_gates(
         "Read-only FrameTaskPrompt must NOT acquire ExclusiveWriter"
     );
 
-    // Sequential invariant (AEA-R15): second independent op on Neon is blocked by HG-03 while Codex executes!
-    let err_concurrent = rt.dispatch_orchestrated_operation_atomic(&ind_op.operation_id, false, false);
-    assert!(err_concurrent.is_err());
-    assert!(err_concurrent.unwrap_err().contains("HG-03"));
+    // V4.0 §4.3: Canonical-worktree Single-Writer blocks write-capable op on same workspace
+    // while Codex holds active execution owner (read-only parallel ops are allowed).
+    let hg_write = rt.evaluate_handover_for_operation(&ind_op.operation_id, false);
+    let hg03_ind = hg_write.gates.iter().find(|g| g.gate_id == "HG-03").expect("HG-03");
+    if ind_op.kind.is_write_capable() {
+        assert!(!hg03_ind.passed);
+        assert!(hg03_ind.detail.contains("Single-Writer"));
+        let err_concurrent = rt.dispatch_orchestrated_operation_atomic(&ind_op.operation_id, false, false);
+        assert!(err_concurrent.is_err());
+        assert!(err_concurrent.unwrap_err().contains("HG-03"));
+    } else {
+        assert!(hg03_ind.passed, "V4.0 allows parallel read-only ops on non-conflicting slots");
+    }
 
     // Complete op_frame cleanly
     rt.finalize_orchestrated_operation(

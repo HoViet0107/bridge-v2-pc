@@ -84,6 +84,8 @@ export component InspectorPanel inherits Rectangle {
     in property <string> streamlined-rejected-perm-summary: "";
     in property <StreamlinedAnalysisUiModel> streamlined-step-analysis;
     in property <WorkflowAcceptanceUiModel> workflow-acceptance;
+    in property <string> v4-team-activity-text: "";
+    in property <string> v4-tech-details-text: "";
     in-out property <bool> streamlined-replan-composer-open: false;
     in-out property <string> streamlined-replan-input: "";
 
@@ -171,6 +173,7 @@ export component InspectorPanel inherits Rectangle {
     callback streamlined-approve-and-continue();
     callback streamlined-pause-step();
     callback streamlined-change-approach();
+    callback streamlined-recheck-condition();
     callback streamlined-force-pass();
     callback streamlined-reconnect-continue();
     callback streamlined-propose-replan();
@@ -195,6 +198,8 @@ export component InspectorPanel inherits Rectangle {
     property <bool> show-acceptance-report: false;
     property <bool> show-turn-history: false;
     property <bool> show-tech-details: false;
+    property <bool> show-v4-activity: false;
+    property <bool> show-v4-meta: false;
 
     width: collapsed ? 40px : (active-page == 3 ? 440px : (compact ? 290px : 336px));
     horizontal-stretch: 0;
@@ -852,6 +857,37 @@ export component InspectorPanel inherits Rectangle {
                                             text: I18n.vi ? "Chạy lại trong phạm vi cũ" : "Retry in Current Scope";
                                             enabled: !root.action-busy;
                                             clicked => { root.streamlined-retry-without-rejected(); }
+                                        }
+                                    }
+
+                                    // --- CASE B0: External / Deterministic Condition Blocked (Recheck in-place without looping!) ---
+                                    if root.streamlined-blocker-case == "condition_blocked": VerticalLayout {
+                                        spacing: 6px;
+
+                                        LightActionButton {
+                                            wrap-text: true;
+                                            icon: root.action-busy ? "refresh" : "check";
+                                            text: root.action-busy
+                                                ? (I18n.vi ? "Đang kiểm tra lại điều kiện..." : "Rechecking condition...")
+                                                : (I18n.vi ? "Kiểm tra lại điều kiện & Tiếp tục" : "Recheck Condition & Resume");
+                                            primary: true;
+                                            enabled: !root.action-busy;
+                                            clicked => { root.streamlined-recheck-condition(); }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            if !root.streamlined-replan.has-value: LightActionButton {
+                                                wrap-text: true;
+                                                text: I18n.vi ? "Điều chỉnh kế hoạch" : "Adjust Plan";
+                                                enabled: !root.action-busy;
+                                                clicked => { root.streamlined-replan-composer-open = true; }
+                                            }
+                                            LightActionButton {
+                                                text: I18n.vi ? "Tạm dừng" : "Pause";
+                                                enabled: !root.action-busy;
+                                                clicked => { root.streamlined-pause-step(); }
+                                            }
                                         }
                                     }
 
@@ -1712,18 +1748,175 @@ export component InspectorPanel inherits Rectangle {
                                     }
                                 }
 
-                                if root.show-tech-details: Rectangle {
+                                        if root.show-tech-details: Rectangle {
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            background: Theme.bg-subtle;
+                                            VerticalLayout {
+                                                padding: 8px;
+                                                spacing: 4px;
+                                                Text {
+                                                    text: root.selected-step-targets;
+                                                    font-family: "Consolas";
+                                                    font-size: 10.5px;
+                                                    color: Theme.text-primary;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                            // 6. V4.0 FLOWCARD CONTROLS: Read-Only Ask Sol, Recheck on PASS, RCA on Fail/Cancel
+                            VerticalLayout {
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    if root.selected-node.status-tone == "green": LightActionButton {
+                                        icon: "refresh";
+                                        text: I18n.vi ? "Kiểm tra lại (chỉ đọc)" : "Recheck (RO)";
+                                        enabled: !root.action-busy;
+                                        clicked => { root.v31-recheck-step(); }
+                                    }
+                                    if root.selected-node.status-tone == "red" || root.selected-node.status-tone == "gray": LightActionButton {
+                                        icon: "info";
+                                        text: I18n.vi ? "Phân tích nguyên nhân" : "Analyze Cause";
+                                        enabled: !root.action-busy;
+                                        clicked => { root.v31-analyze-rca(); }
+                                    }
+                                }
+                                Rectangle {
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    background: Theme.bg-subtle;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 5px;
+                                        Text {
+                                            text: I18n.vi ? "Hỏi Sol tại bước (chỉ đọc)" : "Ask Sol (Read-Only)";
+                                            font-size: 10.5px;
+                                            font-weight: 700;
+                                            color: Theme.text-secondary;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 5px;
+                                            LineEdit {
+                                                horizontal-stretch: 1;
+                                                placeholder-text: I18n.vi ? "Hỏi về mục tiêu/lỗi bước này..." : "Ask about this step...";
+                                                text <=> root.v31-ask-question;
+                                            }
+                                            LightActionButton {
+                                                text: I18n.vi ? "Hỏi" : "Ask";
+                                                enabled: root.v31-ask-question != "";
+                                                clicked => {
+                                                    root.v31-ask-codex-step(root.v31-ask-question);
+                                                    root.v31-ask-question = "";
+                                                }
+                                            }
+                                        }
+                                        if root.v31-flowcard-answer != "": Text {
+                                            text: root.v31-flowcard-answer;
+                                            font-size: 10.5px;
+                                            color: Theme.text-primary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 7. V4.0 Collapsible Team Activity (Inter-Agent Messages & Sol Auto-Grants)
+                            if root.v4-team-activity-text != "": VerticalLayout {
+                                spacing: 4px;
+                                Rectangle {
+                                    height: 26px;
+                                    border-radius: 7px;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    background: v4a-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle;
+                                    HorizontalLayout {
+                                        padding-left: 9px;
+                                        padding-right: 9px;
+                                        spacing: 6px;
+                                        VectorIcon {
+                                            kind: root.show-v4-activity ? "chevron-down" : "chevron-right";
+                                            icon-size: 11px;
+                                            stroke-color: Theme.text-secondary;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                        Text {
+                                            text: I18n.vi ? "Hoạt động nhóm (Sol · Helium · Neon · Carbon)" : "Team Activity";
+                                            font-size: 10.5px;
+                                            font-weight: 600;
+                                            color: Theme.text-secondary;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    v4a-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.show-v4-activity = !root.show-v4-activity; }
+                                    }
+                                }
+                                if root.show-v4-activity: Rectangle {
+                                    border-radius: 7px;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    background: Theme.bg-surface;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        Text {
+                                            text: root.v4-team-activity-text;
+                                            font-size: 10px;
+                                            color: Theme.text-primary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 8. V4.0 Collapsible Technical Details (Models, Revisions, Delegation, Capabilities)
+                            if root.v4-tech-details-text != "": VerticalLayout {
+                                spacing: 4px;
+                                Rectangle {
+                                    height: 26px;
+                                    border-radius: 7px;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    background: v4t-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle;
+                                    HorizontalLayout {
+                                        padding-left: 9px;
+                                        padding-right: 9px;
+                                        spacing: 6px;
+                                        VectorIcon {
+                                            kind: root.show-v4-meta ? "chevron-down" : "chevron-right";
+                                            icon-size: 11px;
+                                            stroke-color: Theme.text-secondary;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                        Text {
+                                            text: I18n.vi ? "Chi tiết kỹ thuật (Models · Phiên bản · Ủy quyền)" : "Technical Details";
+                                            font-size: 10.5px;
+                                            font-weight: 600;
+                                            color: Theme.text-secondary;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    v4t-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.show-v4-meta = !root.show-v4-meta; }
+                                    }
+                                }
+                                if root.show-v4-meta: Rectangle {
                                     border-radius: 7px;
                                     border-width: 1px;
                                     border-color: Theme.border-subtle;
                                     background: Theme.bg-subtle;
                                     VerticalLayout {
                                         padding: 8px;
-                                        spacing: 4px;
                                         Text {
-                                            text: root.selected-step-targets;
+                                            text: root.v4-tech-details-text;
                                             font-family: "Consolas";
-                                            font-size: 10.5px;
+                                            font-size: 10px;
                                             color: Theme.text-primary;
                                             wrap: word-wrap;
                                         }
