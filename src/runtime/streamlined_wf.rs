@@ -326,6 +326,96 @@ fn git_cmd_quiet(repo: &Path) -> Command {
     cmd
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn build_luna_commit_verification_evidence(
+    repo: &Path,
+    designated_files: &[String],
+    digests: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let mut out = String::new();
+    out.push_str("SHA-256 ứng viên:\n");
+    for (p, h) in digests {
+        out.push_str(&format!("- {}: {}\n", p, h));
+    }
+    if designated_files.is_empty() {
+        return out;
+    }
+
+    let mut stat_cmd = git_cmd_quiet(repo);
+    stat_cmd.args(["diff", "HEAD", "--stat", "--"]);
+    for f in designated_files {
+        stat_cmd.arg(f);
+    }
+    if let Ok(stat_out) = stat_cmd.output() {
+        let stat_txt = String::from_utf8_lossy(&stat_out.stdout).trim().to_string();
+        if !stat_txt.is_empty() {
+            out.push_str("\ngit diff HEAD --stat:\n");
+            out.push_str(truncate_utf8_bytes(&stat_txt, 1500));
+            out.push('\n');
+        }
+    }
+
+    let mut diff_cmd = git_cmd_quiet(repo);
+    diff_cmd.args(["diff", "HEAD", "--no-color", "--"]);
+    for f in designated_files {
+        diff_cmd.arg(f);
+    }
+    let mut diff_has_content = false;
+    if let Ok(diff_out) = diff_cmd.output() {
+        let diff_txt = String::from_utf8_lossy(&diff_out.stdout).trim().to_string();
+        if !diff_txt.is_empty() {
+            diff_has_content = true;
+            out.push_str("\ngit diff HEAD (rút gọn tối đa 6000 bytes):\n");
+            let slice = truncate_utf8_bytes(&diff_txt, 6000);
+            out.push_str(slice);
+            if diff_txt.len() > slice.len() {
+                out.push_str("\n...(đã rút gọn phần diff còn lại)...");
+            }
+            out.push('\n');
+        }
+    }
+
+    if !diff_has_content {
+        for f in designated_files.iter().take(4) {
+            let mut st_cmd = git_cmd_quiet(repo);
+            st_cmd.args(["status", "--porcelain", "--", f]);
+            let st_txt = st_cmd
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            if st_txt.starts_with("??") {
+                let abs = repo.join(f);
+                let excerpt = std::fs::read_to_string(&abs)
+                    .map(|c| {
+                        let sl = truncate_utf8_bytes(&c, 1500);
+                        if c.len() > sl.len() {
+                            format!("{}...(đã rút gọn)...", sl)
+                        } else {
+                            sl.to_string()
+                        }
+                    })
+                    .unwrap_or_else(|_| "(tệp nhị phân hoặc không đọc được dạng UTF-8)".into());
+                out.push_str(&format!("\nTệp mới chưa theo dõi ({}):\n{}\n", f, excerpt));
+            } else if !st_txt.is_empty() {
+                out.push_str(&format!("\ngit status: {}\n", st_txt));
+            }
+        }
+    }
+
+    out
+}
+
 /// Ring 1 vs Ring 2 classifier:
 /// Returns `true` ONLY when every proposed file is a safe direct companion inside the workspace
 /// (e.g. `.test.*`, `.spec.*`, `.d.ts`, `__tests__/`, or a sibling file in the exact same feature subfolder
@@ -6219,19 +6309,35 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
             return Err(self.record_streamlined_commit_error(&target_tid, err));
         }
 
-        // V4.0 §2 P0 & §10: Verify an isolated ephemeral `gpt-6-luna` (`low`) commit session
+        // V4.0 §5 P1: Snapshot candidate file SHA-256 digests BEFORE asking Luna Low so any
+        // post-verification modification blocks the commit fail-closed (never commits stale approval!).
+        let pre_luna_digests =
+            crate::runtime::compute_target_files_digest_manifest(&ws_path, &designated_files)
+                .map_err(|e| self.record_streamlined_commit_error(&target_tid, format!("Không tính được SHA-256 ứng viên commit: {}", e)))?;
+
+        // Build inline diff/digest evidence so Luna Low (running read-only without shell commands)
+        // can actually inspect and approve/reject the exact commit scope.
+        let luna_evidence = build_luna_commit_verification_evidence(
+            Path::new(ws_path.trim()),
+            &designated_files,
+            &pre_luna_digests,
+        );
+
+        // V4.0 §2 P0 & §5 P1: Verify an isolated ephemeral `gpt-6-luna` (`low`) commit session
         // strictly separate from coordinator `gpt-6.2-sol` (zero fallback; fail-closed to WaitingCommit).
         #[cfg(not(test))]
         let luna_verified: Option<(String, String, String)> = {
             let ws_c = ws_path.clone();
             let files_c = designated_files.clone();
             let msg_c = commit_msg.clone();
+            let evidence_c = luna_evidence.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             self.tokio_rt.handle().spawn(async move {
                 let res = crate::adapters::codex::CodexConnection::verify_isolated_luna_commit_session(
                     &ws_c,
                     &files_c,
                     &msg_c,
+                    &evidence_c,
                 )
                 .await;
                 let _ = tx.send(res);
@@ -6271,7 +6377,31 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
             }
         };
         #[cfg(test)]
-        let luna_verified: Option<(String, String, String)> = None;
+        let luna_verified: Option<(String, String, String)> = {
+            let _ = &luna_evidence;
+            None
+        };
+
+        // Re-verify candidate file SHA-256 digests immediately before executing `git commit`!
+        let post_luna_digests =
+            crate::runtime::compute_target_files_digest_manifest(&ws_path, &designated_files)
+                .map_err(|e| self.record_streamlined_commit_error(&target_tid, format!("Không xác minh lại SHA-256 ứng viên commit: {}", e)))?;
+        if post_luna_digests != pre_luna_digests {
+            {
+                let mut g = self.inner.lock().unwrap();
+                g.snapshot.v31.code_preservation.insert(
+                    target_tid.clone(),
+                    crate::orchestration::v31_hardening::CodePreservationStatus::WaitingCommit,
+                );
+                g.sync_orchestration_snapshot();
+            }
+            drop(_ws_guard);
+            return Err(self.record_streamlined_commit_error(
+                &target_tid,
+                "Chờ lưu phiên bản — nội dung tệp ứng viên đã thay đổi sau khi Luna xác minh (digest mismatch)."
+                    .into(),
+            ));
+        }
 
         let commit_sha = match execute_selective_designated_git_commit(
             Path::new(ws_path.trim()),
@@ -6329,13 +6459,17 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
                 .insert(pk, short_sha.clone());
             g.sync_orchestration_snapshot();
         }
+        let commit_actor = match &luna_verified {
+            Some((_, m, e)) => format!("{}:{}", m, e),
+            None => "gpt-6-luna:low".to_string(),
+        };
         let _ = self.store.v31_insert_commit_journal(
             &commit_sha,
             &target_tid,
             &cand_fp,
             &commit_sha,
             &cand_fp,
-            "pc_or_web",
+            &commit_actor,
             Utc::now().timestamp_millis(),
         );
         let luna_audit_tag = match &luna_verified {

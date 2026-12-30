@@ -1634,6 +1634,10 @@ impl OrchestrationEngine {
                     target_list_short
                 ),
             );
+            let actual_survey_model = survey_slot
+                .expected_fixed_model()
+                .unwrap_or(survey_model.as_str())
+                .to_string();
             ops.push(RuntimeOperation {
                 operation_id: op_s_id.clone(),
                 task_id: task_id.clone(),
@@ -1654,11 +1658,12 @@ impl OrchestrationEngine {
                 post_snapshot_json: String::new(),
                 stop_confirmed: true,
                 complexity_level: cx.clone(),
-                target_model: survey_model.clone(),
+                target_model: actual_survey_model.clone(),
                 target_effort: survey_effort.clone(),
                 routing_rationale: format!(
-                    "Minimum Sufficient Effort ({cx}/{rk}): read-only survey -> tier '{}', effort '{}' (II.7).",
-                    if survey_model.is_empty() { "native" } else { &survey_model },
+                    "Minimum Sufficient Effort ({cx}/{rk}): read-only survey on {} -> model '{}', effort '{}' (II.7).",
+                    survey_slot.display_name(),
+                    if actual_survey_model.is_empty() { "native" } else { &actual_survey_model },
                     if survey_effort.is_empty() { "native" } else { &survey_effort }
                 ),
                 assembly_mode: String::new(),
@@ -3381,7 +3386,7 @@ impl OrchestrationEngine {
                 "- Frame the bounded implementation & verification checklist concisely in read-only mode."
             }
             OperationKind::SurveyOrResearch => {
-                "- Read-only survey only; do NOT edit files. Summarize exact target files & invariants."
+                "- Read-only survey across Workspace to answer Step Objective accurately; do NOT edit files. Prefer direct file reads (avoid recursive shell scans)."
             }
             OperationKind::ImplementChange => {
                 if effective_op_role == AgentRole::JuniorExecutor {
@@ -3425,8 +3430,18 @@ impl OrchestrationEngine {
                     Some(&task.task_id),
                     &tags,
                 );
+                let step_obj_block = if op.step_objective.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("\nStep Objective (Priority): {}", op.step_objective.trim())
+                };
+                let scope_constraint = if op.kind == OperationKind::SurveyOrResearch {
+                    "- Read-only access across Workspace to locate and read files needed for Step Objective; do NOT edit any files."
+                } else {
+                    "- Stay strictly inside Target Scope."
+                };
                 format!(
-                    "{}\n\n[Bridge V2 Orchestrated Operation — {} Full]\nOperation: {} ({})\nTask: {} — {}\nComplexity & Adaptive Routing: {}{}\nWorkspace: {}\nTarget Scope: {}\nObjective: {}{}\n\n[Prior Operation Evidence]\n{}\n\n[Execution Constraints]\n- Stay strictly inside Target Scope.\n- Do NOT run git add/commit/push/pull/reset/clean.\n{}\n- Return a concise, factual summary of verified observations.{}",
+                    "{}\n\n[Bridge V2 Orchestrated Operation — {} Full]\nOperation: {} ({})\nTask: {} — {}\nComplexity & Adaptive Routing: {}{}\nWorkspace: {}\nTarget Scope: {}\nObjective: {}{}{}\n\n[Prior Operation Evidence]\n{}\n\n[Execution Constraints]\n{}\n- Do NOT run git add/commit/push/pull/reset/clean.\n{}\n- Return a concise, factual summary of verified observations.{}",
                     digest.concise_prompt_block,
                     mode.code(),
                     op.operation_id,
@@ -3442,15 +3457,27 @@ impl OrchestrationEngine {
                     task.workspace_path,
                     task.target_paths.join(", "),
                     task.objective,
+                    step_obj_block,
                     candidate_block,
                     prior_block,
+                    scope_constraint,
                     role_directive,
                     lang_constraint
                 )
             }
             PromptAssemblyMode::Delta => {
+                let step_obj_block = if op.step_objective.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("\nStep Objective (Priority): {}", op.step_objective.trim())
+                };
+                let scope_constraint = if op.kind == OperationKind::SurveyOrResearch {
+                    "- Preserve prior task rules: read-only access across Workspace to answer Step Objective; do NOT edit files; NO git add/commit/push/reset/clean."
+                } else {
+                    "- Preserve prior task rules: stay strictly inside Target Scope; NO git add/commit/push/reset/clean."
+                };
                 format!(
-                    "[Bridge V2 Delta Continuation — {}]\nOperation: {} ({}) on active Task {} ({})\nTarget Scope: {}\nObjective: {}\nRouting Update: {}{} ({}){}\n\n[Delta Updates Since Last Step]\n{}\n\n[Constraints]\n- Preserve prior task rules: stay strictly inside Target Scope; NO git add/commit/push/reset/clean.\n{}{}",
+                    "[Bridge V2 Delta Continuation — {}]\nOperation: {} ({}) on active Task {} ({})\nTarget Scope: {}\nObjective: {}{}\nRouting Update: {}{} ({}){}\n\n[Delta Updates Since Last Step]\n{}\n\n[Constraints]\n{}\n{}{}",
                     mode.code(),
                     op.operation_id,
                     op.kind.label(),
@@ -3458,6 +3485,7 @@ impl OrchestrationEngine {
                     task.title,
                     task.target_paths.join(", "),
                     task.objective,
+                    step_obj_block,
                     if op.complexity_level.is_empty() { "CX2" } else { &op.complexity_level },
                     if op.target_effort.is_empty() {
                         String::new()
@@ -3467,6 +3495,7 @@ impl OrchestrationEngine {
                     op.routing_rationale,
                     candidate_block,
                     prior_block,
+                    scope_constraint,
                     role_directive,
                     lang_constraint
                 )

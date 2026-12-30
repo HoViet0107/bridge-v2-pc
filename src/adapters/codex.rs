@@ -939,6 +939,11 @@ impl CodexConnection {
         let mut turn_started_sent = false;
         let mut cancel_sent = false;
         let mut cancel_kill_deadline: Option<tokio::time::Instant> = None;
+        let mut reroute_rejected: Option<(String, String)> = None;
+        let req_model_owned = requested_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
 
         loop {
             tokio::select! {
@@ -1127,18 +1132,40 @@ impl CodexConnection {
                             }
                         }
                         "model/rerouted" => {
-                            if let Some(new_m) = params
+                            let to_m = params
                                 .get("toModel")
                                 .or_else(|| params.get("model"))
                                 .and_then(Value::as_str)
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
-                            {
-                                self.model_observed = Some(new_m.to_string());
+                                .map(ToString::to_string);
+                            let from_m = self.model_observed.clone().unwrap_or_default();
+                            if let Some(ref new_m) = to_m {
+                                self.model_observed = Some(new_m.clone());
                             }
                             let _ = event_tx.send(TurnEvent::ModelReroutedWarning {
-                                detail: format!("Codex server model/rerouted notification: {}", params),
+                                detail: format!(
+                                    "Codex server model/rerouted notification: from='{}' to='{}' params={}",
+                                    from_m,
+                                    to_m.as_deref().unwrap_or("unknown"),
+                                    params
+                                ),
                             }).await;
+                            // V4.0 §6 P1: If runtime reroutes mid-turn away from the requested model,
+                            // immediately interrupt the turn so its output can NEVER silently commit/advance state!
+                            if let (Some(req_m), Some(new_m)) = (&req_model_owned, &to_m) {
+                                if !new_m.eq_ignore_ascii_case(req_m) && reroute_rejected.is_none() {
+                                    reroute_rejected = Some((req_m.clone(), new_m.clone()));
+                                    if !turn_id.is_empty() && !cancel_sent {
+                                        cancel_sent = true;
+                                        cancel_kill_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                                        let _ = self.proc.send_request("turn/interrupt", json!({
+                                            "threadId": self.thread_id,
+                                            "turnId": turn_id
+                                        })).await;
+                                    }
+                                }
+                            }
                         }
                         "turn/completed" => {
                             if params.get("threadId").and_then(Value::as_str) != Some(self.thread_id.as_str()) {
@@ -1155,10 +1182,26 @@ impl CodexConnection {
                                 .filter(|v| !v.is_null())
                                 .map(|v| v.to_string());
 
-                            let end_kind = match status_str {
-                                "completed" => TurnEndKind::Completed,
-                                "interrupted" => TurnEndKind::Interrupted,
-                                _ => TurnEndKind::Failed,
+                            let (end_kind, final_err) = if let Some((ref req_m, ref obs_m)) = reroute_rejected {
+                                (
+                                    TurnEndKind::Failed,
+                                    Some(format!(
+                                        "[MODEL_REROUTED] Runtime tự chuyển model giữa lượt từ '{}' sang '{}' — hủy kết quả để bảo toàn chính sách model.",
+                                        req_m, obs_m
+                                    )),
+                                )
+                            } else {
+                                let ek = match status_str {
+                                    "completed" => TurnEndKind::Completed,
+                                    "interrupted" => TurnEndKind::Interrupted,
+                                    _ => TurnEndKind::Failed,
+                                };
+                                let fe = if ek == TurnEndKind::Completed {
+                                    None
+                                } else {
+                                    err_str.or_else(|| Some(format!("Codex turn ended with status={}", status_str)))
+                                };
+                                (ek, fe)
                             };
                             let text_out = final_agent_message
                                 .or(last_agent_message)
@@ -1171,11 +1214,7 @@ impl CodexConnection {
                                 model_observed: self.model_observed.clone(),
                                 effort_observed: self.effort_observed.clone(),
                                 quota_snapshot: latest_quota,
-                                error_detail: if end_kind == TurnEndKind::Completed {
-                                    None
-                                } else {
-                                    err_str.or_else(|| Some(format!("Codex turn ended with status={}", status_str)))
-                                },
+                                error_detail: final_err,
                                 uncertain_dispatch: false,
                                 process_exited: false,
                                 reused_connection,
@@ -1200,6 +1239,7 @@ impl CodexConnection {
         cwd: &str,
         designated_files: &[String],
         commit_msg: &str,
+        verification_evidence: &str,
     ) -> Result<(String, String, String), String> {
         const LUNA_MODEL: &str = crate::orchestration::v4_department::LUNA_COMMIT_MODEL_ID;
         const LUNA_EFFORT: &str = crate::orchestration::v4_department::LUNA_COMMIT_EFFORT;
@@ -1232,15 +1272,30 @@ impl CodexConnection {
         }
 
         let files_list = designated_files.join(", ");
+        let trimmed_evidence = verification_evidence.trim();
+        let evidence_block = if trimmed_evidence.is_empty() {
+            "(không có bằng chứng diff/SHA-256 được cung cấp)".to_string()
+        } else {
+            trimmed_evidence.to_string()
+        };
         let prompt = format!(
-            "Bạn là Luna commit verifier (read-only). Xác nhận ngắn gọn bằng JSON 1 dòng duy nhất:\n\
+            "Bạn là Luna commit verifier (read-only). Bridge host đã xác minh trực tiếp workspace và đính kèm sẵn danh sách tệp, SHA-256 và git diff dưới đây — không cần chạy lệnh shell.\n\
+             Chỉ xuất DUY NHẤT 1 dòng JSON hợp lệ:\n\
              {{\"action\":\"commit_scope_check\",\"approved\":true,\"files_count\":{},\"message\":\"...\"}}\n\
-             Danh sách tệp được phép commit: [{}]\n\
-             Nội dung commit: {}\n\
-             Không chạy lệnh sửa file, không giải thích thêm.",
+             Quy tắc duyệt:\n\
+             - Trả \"approved\": true nếu danh sách tệp, SHA-256 và nội dung diff phù hợp phạm vi commit message, không chứa bí mật/credential/.env và không có tệp ngoài phạm vi.\n\
+             - Trả \"approved\": false kèm lý do tiếng Việt ngắn gọn trong \"message\" nếu lệch phạm vi, lộ bí mật hoặc thiếu/lỗi bằng chứng.\n\
+             - Không chạy lệnh sửa file, không giải thích ngoài JSON.\n\n\
+             Danh sách tệp được phép commit ({} tệp): [{}]\n\
+             Nội dung commit: {}\n\n\
+             === BẰNG CHỨNG TỪ BRIDGE HOST ===\n\
+             {}\n\
+             === HẾT BẰNG CHỨNG ===",
+            designated_files.len(),
             designated_files.len(),
             files_list,
-            commit_msg
+            commit_msg,
+            evidence_block
         );
         let (ev_tx, mut ev_rx) = mpsc::channel(64);
         let (_cancel_tx, cancel_rx) = oneshot::channel();
@@ -1288,6 +1343,8 @@ impl CodexConnection {
                 out.error_detail.unwrap_or_default()
             ));
         }
+        // V4.0 §5 P1: Strictly parse and require explicit JSON approval (`approved: true`, exact `files_count`, `action: "commit_scope_check"`).
+        let _decision = parse_and_validate_luna_commit_decision(&out.final_text, designated_files.len())?;
         let final_effort = if obs_effort.is_empty() {
             out.effort_observed.unwrap_or_else(|| LUNA_EFFORT.to_string())
         } else {
@@ -1295,6 +1352,88 @@ impl CodexConnection {
         };
         Ok((tid, obs_model, final_effort))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LunaCommitDecision {
+    pub action: String,
+    pub approved: bool,
+    pub files_count: usize,
+    pub message: String,
+}
+
+/// Pure fail-closed parser for Luna Low's commit verification JSON decision (§5 P1).
+/// Rejects malformed JSON, missing `approved`, `approved: false`, wrong `action`, or mismatched `files_count`.
+pub fn parse_and_validate_luna_commit_decision(
+    raw_text: &str,
+    expected_files_count: usize,
+) -> Result<LunaCommitDecision, String> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Err("Luna không trả về quyết định JSON xác nhận commit (phản hồi rỗng).".into());
+    }
+    // Extract raw JSON or first JSON object from markdown fence/prose
+    let json_slice = if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        trimmed
+    } else if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if end >= start {
+            &trimmed[start..=end]
+        } else {
+            return Err("Phản hồi Luna không chứa đối tượng JSON hợp lệ.".into());
+        }
+    } else {
+        return Err("Phản hồi Luna không chứa đối tượng JSON quyết định commit.".into());
+    };
+    let val: Value = serde_json::from_str(json_slice)
+        .map_err(|e| format!("JSON quyết định commit của Luna không hợp lệ: {}", e))?;
+    let action = val
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if action != "commit_scope_check" {
+        return Err(format!(
+            "Quyết định Luna sai action ('{}', yêu cầu 'commit_scope_check').",
+            action
+        ));
+    }
+    let approved = val
+        .get("approved")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "Phản hồi Luna thiếu trường boolean bắt buộc 'approved'.".to_string())?;
+    let files_count = val
+        .get("files_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "Phản hồi Luna thiếu trường số nguyên bắt buộc 'files_count'.".to_string())?
+        as usize;
+    let message = val
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !approved {
+        return Err(format!(
+            "Luna từ chối commit (approved=false){}.",
+            if message.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", message)
+            }
+        ));
+    }
+    if files_count != expected_files_count {
+        return Err(format!(
+            "Số lượng tệp Luna xác nhận ({}) không khớp phạm vi commit thực tế ({}).",
+            files_count, expected_files_count
+        ));
+    }
+    Ok(LunaCommitDecision {
+        action: action.to_string(),
+        approved,
+        files_count,
+        message,
+    })
 }
 
 pub fn should_precheck_codex_quota(cached: Option<&QuotaSnapshot>) -> bool {

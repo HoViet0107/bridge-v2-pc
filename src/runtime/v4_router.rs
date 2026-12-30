@@ -790,6 +790,22 @@ pub(crate) fn build_and_deliver_context_block_locked(
         }
     };
 
+    // V4.0 §7 P2: Transition queued `ContextUpdate` envelopes covered by this dispatched context
+    // to `Dispatched` (never `Acked` until the runtime confirms turn completion!).
+    let now_disp = Utc::now().to_rfc3339();
+    for m in &mut g.v4.agent_messages {
+        if m.task_id == task_id
+            && m.kind == AgentMessageKind::ContextUpdate
+            && m.context_revision <= ctx_rev
+            && m.delivery_state == MessageDeliveryState::Queued
+        {
+            m.delivery_state = MessageDeliveryState::Dispatched;
+            m.received_at = now_disp.clone();
+            let mc = m.clone();
+            let _ = store.update_v4_agent_message(&mc);
+        }
+    }
+
     // Concise V4.0 inter-agent protocol directive instructions (only 4 lines, saves tokens!).
     block.push_str(
         "\n[GIAO THỨC PHÒNG BAN V4.0 — TÙY CHỌN KHI THIẾU THÔNG TIN/QUYỀN]\n\
@@ -799,6 +815,63 @@ pub(crate) fn build_and_deliver_context_block_locked(
     );
 
     (ctx_rev, block)
+}
+
+/// Persists a confirmed `ContextAckRecord` and advances matching `Dispatched` `ContextUpdate`
+/// envelopes to `Acked` (V4.0 §7 P2: only invoked after confirmed runtime turn completion!).
+pub(crate) fn record_context_ack_and_advance_updates_locked(
+    inner: &mut RuntimeInner,
+    store: &StateStore,
+    task_id: &str,
+    actor: DepartmentRole,
+    session_id: &str,
+    ctx_rev: u64,
+    req_rev: u64,
+    succeeded: bool,
+) {
+    let now = Utc::now().to_rfc3339();
+    if succeeded {
+        let ack = ContextAckRecord {
+            workflow_id: task_id.to_string(),
+            actor,
+            session_id: session_id.to_string(),
+            acked_context_revision: ctx_rev,
+            acked_requirements_revision: req_rev,
+            acked_objective_summary: format!("Đã xác nhận hoàn tất lượt với CTX R{} / REQ v{}.", ctx_rev, req_rev),
+            missing_inputs: vec![],
+            valid: true,
+            acked_at: now.clone(),
+        };
+        let key = format!("{}|{}|{}", task_id, actor.as_str(), session_id);
+        let _ = store.upsert_v4_context_ack(&ack);
+        inner.v4.context_acks.insert(key, ack);
+        for m in &mut inner.v4.agent_messages {
+            if m.task_id == task_id
+                && m.kind == AgentMessageKind::ContextUpdate
+                && m.context_revision <= ctx_rev
+                && m.delivery_state == MessageDeliveryState::Dispatched
+            {
+                m.delivery_state = MessageDeliveryState::Acked;
+                m.handled_at = now.clone();
+                let mc = m.clone();
+                let _ = store.update_v4_agent_message(&mc);
+            }
+        }
+    } else {
+        for m in &mut inner.v4.agent_messages {
+            if m.task_id == task_id
+                && m.kind == AgentMessageKind::ContextUpdate
+                && m.context_revision <= ctx_rev
+                && m.delivery_state == MessageDeliveryState::Dispatched
+            {
+                m.delivery_state = MessageDeliveryState::Failed;
+                m.handled_at = now.clone();
+                let mc = m.clone();
+                let _ = store.update_v4_agent_message(&mc);
+            }
+        }
+    }
+    inner.sync_v4_snapshot();
 }
 
 /// Pure helper invoked while holding `inner` to record an idempotent agent message.
@@ -899,7 +972,12 @@ pub(crate) fn create_delegation_and_initial_context_locked(
         blockers: vec![],
         next_action: "Sol điều phối thực thi theo kế hoạch đã duyệt.".to_string(),
         expected_outputs: vec!["diff".into(), "tests".into(), "report".into()],
-        attachment_refs: vec![],
+        attachment_refs: inner
+            .v4
+            .task_attachments
+            .get(task_id)
+            .cloned()
+            .unwrap_or_default(),
         created_at: now.clone(),
     };
     let _ = store.save_v4_context_package(&pkg);
@@ -1360,7 +1438,12 @@ impl RuntimeManager {
                     blockers: vec![],
                     next_action: "Tiếp tục với báo cáo khảo sát từ Helium.".to_string(),
                     expected_outputs: vec!["diff".into(), "tests".into()],
-                    attachment_refs: vec![],
+                    attachment_refs: g
+                        .v4
+                        .task_attachments
+                        .get(task_id)
+                        .cloned()
+                        .unwrap_or_default(),
                     created_at: now.clone(),
                 });
             next_pkg.context_id = format!("CTX-{}-R{}", task_id, ctx_rev);
@@ -1897,7 +1980,7 @@ impl RuntimeManager {
         // Live Git probe strictly outside `self.inner` mutex!
         let (repo_head, dirty_files) = probe_live_git_repo_state(&ws_path);
 
-        let (new_req_ver, new_ctx_rev, stale_reqs, cancelled_ops, cancel_in_flight_slot) = {
+        let (new_req_ver, new_ctx_rev, stale_reqs, cancelled_ops, cancel_in_flight_slots) = {
             let mut g = self.inner.lock().unwrap();
             let (project_id, task_title) = {
                 let t = g
@@ -1951,29 +2034,32 @@ impl RuntimeManager {
             let prefix = format!("{}|", task_id);
             g.v4.context_acks.retain(|k, _| !k.starts_with(&prefix));
 
-            // Mark older open `ResearchRequest`s as `Stale` (never delete history!).
+            // Mark older open `ResearchRequest`s AND older open `ContextUpdate`s as `Stale` (§7 P2, never delete history!).
             let mut stale_ids = Vec::new();
             for m in &mut g.v4.agent_messages {
                 if m.task_id == task_id
-                    && m.kind == AgentMessageKind::ResearchRequest
+                    && matches!(m.kind, AgentMessageKind::ResearchRequest | AgentMessageKind::ContextUpdate)
                     && m.context_revision < ctx_rev
                     && !matches!(
                         m.delivery_state,
-                        MessageDeliveryState::Handled | MessageDeliveryState::Stale | MessageDeliveryState::Failed
+                        MessageDeliveryState::Handled | MessageDeliveryState::Acked | MessageDeliveryState::Stale | MessageDeliveryState::Failed
                     )
                 {
                     m.delivery_state = MessageDeliveryState::Stale;
                     m.handled_at = now.clone();
-                    stale_ids.push(m.message_id.clone());
+                    if m.kind == AgentMessageKind::ResearchRequest {
+                        stale_ids.push(m.message_id.clone());
+                    }
                     let mc = m.clone();
                     let _ = self.store.update_v4_agent_message(&mc);
                 }
             }
 
-            // Cancel queued stale `helium_req:` ops and flag impacted active op for safe re-queue.
+            // V4.0 §4 P1: Track ALL impacted in-flight slots (not just one!) so every affected agent
+            // stops cleanly and receives the updated Context Delta without touching unrelated agents.
             let mut cancelled_stale_ops = 0usize;
             let mut cancelled_hreq_ids: Vec<String> = Vec::new();
-            let mut active_slot_to_interrupt: Option<SlotId> = None;
+            let mut active_slots_to_interrupt: Vec<SlotId> = Vec::new();
             for op in &mut g.orchestration.operations {
                 if op.task_id != task_id {
                     continue;
@@ -1998,7 +2084,9 @@ impl RuntimeManager {
                     continue;
                 }
                 if op.state.is_in_flight() {
-                    active_slot_to_interrupt = Some(op.slot_id);
+                    if !active_slots_to_interrupt.contains(&op.slot_id) {
+                        active_slots_to_interrupt.push(op.slot_id);
+                    }
                     op.blocker_reason = format!(
                         "[REQ_CHANGE_REQUEUE] Đang dừng an toàn để cập nhật theo yêu cầu mới (REQ v{}, CTX R{}).",
                         next_ver, ctx_rev
@@ -2154,21 +2242,21 @@ impl RuntimeManager {
                 ),
                 "Updated",
             );
-            (next_ver, ctx_rev, stale_ids.len(), cancelled_stale_ops, active_slot_to_interrupt)
+            (next_ver, ctx_rev, stale_ids.len(), cancelled_stale_ops, active_slots_to_interrupt)
         };
-        if let Some(slot_id) = cancel_in_flight_slot {
+        for slot_id in cancel_in_flight_slots {
             self.cancel_active_turn(slot_id);
         }
         self.emit();
         Ok((new_req_ver, new_ctx_rev, stale_reqs, cancelled_ops))
     }
 
-    /// Triggers a read-only security/logic audit via Carbon (`LIVE-21`, §10.2 Q03).
-    /// When Carbon is connected & idle in live runtime, actually dispatches the read-only audit turn!
+    /// Triggers a read-only security/logic audit via Carbon (`LIVE-21`, §8 P2, §10.2 Q03).
+    /// Strictly forwards ONLY task-scoped `attachment_refs` (never cross-project!) as multimodal images + paths.
     pub fn v4_queue_security_audit(&self, task_id: &str, scope_note: &str) -> Result<String, String> {
         let now = Utc::now().to_rfc3339();
         let msg_id = format!("MSG-{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let (ws_path, can_dispatch_carbon) = {
+        let (ws_path, can_dispatch_carbon, task_images) = {
             let mut g = self.inner.lock().unwrap();
             let (project_id, ws) = g
                 .orchestration
@@ -2181,6 +2269,18 @@ impl RuntimeManager {
                         .map(|p| (p.project_id.clone(), p.workspace_path.clone()))
                         .unwrap_or_default()
                 });
+            // V4.0 §8 P2: Resolve strictly task-scoped attachments (zero cross-project bleed!).
+            let scoped_images: Vec<crate::runtime::chat_images::ChatImageAttachment> = if !task_id.trim().is_empty()
+                && g.orchestration.task(task_id).is_some()
+            {
+                resolve_task_image_attachments_locked(&g, task_id)
+            } else {
+                vec![]
+            };
+            let attachment_ref_ids: Vec<String> = scoped_images
+                .iter()
+                .map(|i| i.image_id.clone())
+                .collect();
             let c_slot = g.snapshot.slot(SlotId::Carbon);
             let dispatchable = c_slot.connection_state
                 == crate::runtime::SlotConnectionState::Connected
@@ -2207,7 +2307,7 @@ impl RuntimeManager {
                     scope_note.chars().take(120).collect::<String>()
                 ),
                 body: scope_note.to_string(),
-                refs: vec![],
+                refs: attachment_ref_ids,
                 context_revision: g.v4.next_context_revision(task_id).saturating_sub(1),
                 plan_revision: 0,
                 code_revision: String::new(),
@@ -2223,22 +2323,66 @@ impl RuntimeManager {
                 priority: 3,
             };
             record_agent_message_locked(&mut g, &self.store, env);
-            (ws, dispatchable)
+            (ws, dispatchable, scoped_images)
         };
         #[cfg(not(test))]
         if can_dispatch_carbon {
-            let prompt = format!(
+            let mut img_block = String::new();
+            if !task_images.is_empty() {
+                img_block.push_str("\n[ĐÍNH KÈM ẢNH / TÀI LIỆU PHẠM VI TÁC VỤ]:\n");
+                for img in &task_images {
+                    let host_p = crate::runtime::chat_images::resolve_preferred_host_image_path(img);
+                    img_block.push_str(&format!(
+                        "- id={} | sha256={} | path=\"{}\"\n",
+                        img.image_id,
+                        &img.sha256[..img.sha256.len().min(12)],
+                        host_p
+                    ));
+                }
+            }
+            let visible_prompt = format!(
+                "[KIỂM TRA BẢO MẬT / LOGIC CHỈ ĐỌC · {} · {}]\nPhạm vi kiểm tra: {}",
+                msg_id,
+                if task_id.is_empty() { "workspace" } else { task_id },
+                scope_note
+            );
+            let wire_prompt = format!(
                 "[KIỂM TRA BẢO MẬT / LOGIC CHỈ ĐỌC · {} · {}]\n\
-                 Tuyệt đối KHÔNG sửa mã nguồn sản phẩm, KHÔNG commit/push.\n\
+                 Tuyệt đối KHÔNG sửa mã nguồn sản phẩm, KHÔNG commit/push.{}\n\
                  Phạm vi kiểm tra: {}\n\
                  Hãy kiểm tra trực tiếp mã nguồn trong workspace và trả báo cáo ngắn gọn gồm: \
                  (1) phát hiện P0/P1/P2 kèm file:dòng nếu có, (2) bằng chứng đã kiểm tra, \
                  (3) dòng kết luận cuối cùng `VERDICT: PASS|PASS_WITH_NOTES|FAIL`.",
                 msg_id,
                 if task_id.is_empty() { "workspace" } else { task_id },
+                img_block,
                 scope_note
             );
-            if let Err(err) = self.send_message(SlotId::Carbon, prompt, &ws_path) {
+            let ctx_meta = if !task_images.is_empty() {
+                Some(crate::runtime::v31_ops::DirectTurnContextMeta {
+                    project_key: crate::runtime::v31_ops::resolve_context_project_key(
+                        &self.inner.lock().unwrap().snapshot,
+                        &ws_path,
+                    ),
+                    chat_mode: "security_audit".to_string(),
+                    actor_label: "Carbon".to_string(),
+                    visible_prompt: visible_prompt.clone(),
+                    watermark_key: String::new(),
+                    forwarded_max_seq: 0,
+                    handover_watermark_key: String::new(),
+                    handover_watermark_seq: 0,
+                    images: task_images,
+                })
+            } else {
+                None
+            };
+            if let Err(err) = self.send_message_with_wire_prompt_and_ctx(
+                SlotId::Carbon,
+                visible_prompt,
+                wire_prompt,
+                &ws_path,
+                ctx_meta,
+            ) {
                 let mut g = self.inner.lock().unwrap();
                 if let Some(m) = g.v4.agent_messages.iter_mut().find(|m| m.message_id == msg_id) {
                     m.delivery_state = MessageDeliveryState::Failed;
@@ -2253,7 +2397,7 @@ impl RuntimeManager {
             }
         }
         #[cfg(test)]
-        let _ = (ws_path, can_dispatch_carbon);
+        let _ = (ws_path, can_dispatch_carbon, task_images);
         self.emit();
         Ok(msg_id)
     }

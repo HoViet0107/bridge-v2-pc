@@ -4099,6 +4099,7 @@ impl MobileSyncController {
                     })
                     .unwrap_or_default();
                 let ws_for_imgs = ws.clone();
+                let _ = ws_for_imgs;
                 let proposal = self
                     .find_plan_proposal(&snap, plan_uid, raw_plan_md, msg_body, &ws)
                     .ok_or_else(|| {
@@ -4111,12 +4112,14 @@ impl MobileSyncController {
                 let p_uid = proposal.plan_uid.clone();
                 let (done_tx, done_rx) = mpsc::sync_channel(1);
                 let ctrl_err = Arc::clone(self);
-                rt.spawn_approve_or_create_plan_async(
+                // V4.0 §3 P1: Bind validated `explicit_image_ids` atomically BEFORE delegation/initial context/first op dispatch!
+                rt.spawn_approve_or_create_plan_async_with_images(
                     proposal,
                     proj_name,
                     ws,
                     start_immediately,
                     start_immediately,
+                    explicit_image_ids,
                     move |res| {
                         if done_tx.send(res).is_err() {
                             // Timed out waiting synchronously; surface async error if it failed later
@@ -4126,13 +4129,6 @@ impl MobileSyncController {
                 )?;
                 match done_rx.recv_timeout(Duration::from_secs(8)) {
                     Ok(Ok((task, ops, note_opt))) => {
-                        if !explicit_image_ids.is_empty() {
-                            let _ = rt.bind_task_image_ids(
-                                &task.task_id,
-                                &ws_for_imgs,
-                                &explicit_image_ids,
-                            );
-                        }
                         let _ = self.store.resolve_notifications_by_target(
                             "open_plan",
                             "",
