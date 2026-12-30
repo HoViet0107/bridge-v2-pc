@@ -27571,14 +27571,15 @@ VERDICT: PASS",
             )
             .expect("finalize with research directive");
         assert_eq!(st_after_req, orchestration::OperationState::Queued, "executor op must re-queue behind Helium survey");
-        let helium_id = format!("{}-HELIUM-01", impl_op.operation_id);
+        let hreq_prefix = format!("{}-HREQ-", impl_op.operation_id);
         let snap1 = rt.snapshot();
         let helium_op = snap1
             .orchestration
             .operations
             .iter()
-            .find(|o| o.operation_id == helium_id)
+            .find(|o| o.operation_id.starts_with(&hreq_prefix))
             .expect("dynamic Helium op spawned");
+        let helium_id = helium_op.operation_id.clone();
         assert_eq!(helium_op.slot_id, SlotId::Agent6);
         assert_eq!(helium_op.kind, orchestration::OperationKind::SurveyOrResearch);
         let exec_after = snap1

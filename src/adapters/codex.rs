@@ -473,20 +473,53 @@ impl CodexConnection {
     /// Connects to either an existing `thread_id` (via `thread/read` guard + `thread/resume`)
     /// or starts a fresh conversation thread (via `thread/start`) when `thread_id` is `None`.
     pub async fn connect(cwd: &str, existing_thread_id: Option<&str>) -> Result<Self, ConnectError> {
+        Self::connect_with_model(cwd, existing_thread_id, None, None, false).await
+    }
+
+    pub async fn connect_with_model(
+        cwd: &str,
+        existing_thread_id: Option<&str>,
+        requested_model: Option<&str>,
+        requested_effort: Option<&str>,
+        ephemeral: bool,
+    ) -> Result<Self, ConnectError> {
         let exe = resolve_codex_executable();
         let args = vec![
             "app-server".to_string(),
             "--listen".to_string(),
             "stdio://".to_string(),
         ];
-        Self::connect_with_command(&exe, &args, cwd, existing_thread_id).await
+        Self::connect_with_command_opts(
+            &exe,
+            &args,
+            cwd,
+            existing_thread_id,
+            requested_model,
+            requested_effort,
+            ephemeral,
+        )
+        .await
     }
 
+    #[allow(dead_code)]
     pub async fn connect_with_command(
         program: &str,
         args: &[String],
         cwd: &str,
         existing_thread_id: Option<&str>,
+    ) -> Result<Self, ConnectError> {
+        Self::connect_with_command_opts(program, args, cwd, existing_thread_id, None, None, false)
+            .await
+    }
+
+    pub async fn connect_with_command_opts(
+        program: &str,
+        args: &[String],
+        cwd: &str,
+        existing_thread_id: Option<&str>,
+        requested_model: Option<&str>,
+        requested_effort: Option<&str>,
+        ephemeral: bool,
     ) -> Result<Self, ConnectError> {
         let mut proc = JsonRpcProcess::spawn(program, args, cwd)
             .map_err(ConnectError::RuntimeUnavailable)?;
@@ -554,19 +587,24 @@ impl CodexConnection {
                 }
 
                 // Resume thread with `excludeTurns: true` (avoids >25s full-history hydration timeouts
-                // on large threads in codex-cli 0.175.0) and omit model/reasoningEffort to preserve user settings.
+                // on large threads in codex-cli 0.175.0) and explicitly enforce requested model/effort
+                // so `config.toml` defaults (e.g. `gpt-6-luna`) never hijack the coordinator session.
+                let mut resume_params = json!({
+                    "threadId": tid,
+                    "cwd": cwd,
+                    "sandbox": "read-only",
+                    "approvalPolicy": "on-request",
+                    "excludeTurns": true
+                });
+                if let Some(m) = requested_model.map(str::trim).filter(|s| !s.is_empty()) {
+                    resume_params["model"] = json!(m);
+                }
+                if let Some(e) = requested_effort.map(str::trim).filter(|s| !s.is_empty()) {
+                    resume_params["config"] = json!({ "model_reasoning_effort": e });
+                }
                 let resumed = tokio::time::timeout(
                     Duration::from_secs(25),
-                    proc.call(
-                        "thread/resume",
-                        json!({
-                            "threadId": tid,
-                            "cwd": cwd,
-                            "sandbox": "read-only",
-                            "approvalPolicy": "on-request",
-                            "excludeTurns": true
-                        }),
-                    ),
+                    proc.call("thread/resume", resume_params),
                 )
                 .await
                 .map_err(|_| format!("Timed out resuming Codex thread {}", tid))
@@ -597,17 +635,21 @@ impl CodexConnection {
                 }
             }
             None => {
+                let mut start_params = json!({
+                    "cwd": cwd,
+                    "sandbox": "read-only",
+                    "approvalPolicy": "on-request",
+                    "ephemeral": ephemeral
+                });
+                if let Some(m) = requested_model.map(str::trim).filter(|s| !s.is_empty()) {
+                    start_params["model"] = json!(m);
+                }
+                if let Some(e) = requested_effort.map(str::trim).filter(|s| !s.is_empty()) {
+                    start_params["config"] = json!({ "model_reasoning_effort": e });
+                }
                 let started = tokio::time::timeout(
                     Duration::from_secs(25),
-                    proc.call(
-                        "thread/start",
-                        json!({
-                            "cwd": cwd,
-                            "sandbox": "read-only",
-                            "approvalPolicy": "on-request",
-                            "ephemeral": false
-                        }),
-                    ),
+                    proc.call("thread/start", start_params),
                 )
                 .await
                 .map_err(|_| "Timed out creating Codex thread".to_string())
@@ -854,7 +896,7 @@ impl CodexConnection {
             }
         }
 
-        // Strictly read-only sandbox; include model/reasoningEffort ONLY if explicitly requested.
+        // Strictly read-only sandbox; include model and `effort` (Codex app-server turn/start field).
         let input_items = build_codex_turn_input(prompt_text, image_paths);
         let mut start_params = json!({
             "threadId": self.thread_id,
@@ -867,7 +909,7 @@ impl CodexConnection {
             start_params["model"] = json!(m);
         }
         if let Some(e) = requested_effort.map(str::trim).filter(|s| !s.is_empty()) {
-            start_params["reasoningEffort"] = json!(e);
+            start_params["effort"] = json!(e);
         }
 
         self.turns_executed += 1;
@@ -1085,6 +1127,15 @@ impl CodexConnection {
                             }
                         }
                         "model/rerouted" => {
+                            if let Some(new_m) = params
+                                .get("toModel")
+                                .or_else(|| params.get("model"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                self.model_observed = Some(new_m.to_string());
+                            }
                             let _ = event_tx.send(TurnEvent::ModelReroutedWarning {
                                 detail: format!("Codex server model/rerouted notification: {}", params),
                             }).await;
@@ -1140,6 +1191,109 @@ impl CodexConnection {
     pub async fn shutdown(mut self) {
         self.alive = false;
         self.proc.shutdown().await;
+    }
+
+    /// Opens an isolated ephemeral `gpt-6-luna` (`effort: low`) Codex thread strictly for verifying
+    /// a designated local commit scope — ZERO fallback to coordinator (`gpt-6.2-sol`) or any other model.
+    #[cfg_attr(test, allow(dead_code))]
+    pub async fn verify_isolated_luna_commit_session(
+        cwd: &str,
+        designated_files: &[String],
+        commit_msg: &str,
+    ) -> Result<(String, String, String), String> {
+        const LUNA_MODEL: &str = crate::orchestration::v4_department::LUNA_COMMIT_MODEL_ID;
+        const LUNA_EFFORT: &str = crate::orchestration::v4_department::LUNA_COMMIT_EFFORT;
+        let mut conn = Self::connect_with_model(
+            cwd,
+            None,
+            Some(LUNA_MODEL),
+            Some(LUNA_EFFORT),
+            true,
+        )
+        .await
+        .map_err(|e| format!("Không mở được phiên cô lập gpt-6-luna (low): {:?}", e))?;
+
+        let tid = conn.thread_id().to_string();
+        let obs_model = conn.model_observed().unwrap_or("").trim().to_string();
+        let obs_effort = conn.effort_observed().unwrap_or("").trim().to_string();
+        if !obs_model.eq_ignore_ascii_case(LUNA_MODEL) {
+            conn.shutdown().await;
+            return Err(format!(
+                "Phiên commit bị từ chối: model thực tế '{}' không khớp '{}' (không fallback).",
+                obs_model, LUNA_MODEL
+            ));
+        }
+        if !obs_effort.is_empty() && !obs_effort.eq_ignore_ascii_case(LUNA_EFFORT) {
+            conn.shutdown().await;
+            return Err(format!(
+                "Phiên commit bị từ chối: effort thực tế '{}' không khớp '{}'.",
+                obs_effort, LUNA_EFFORT
+            ));
+        }
+
+        let files_list = designated_files.join(", ");
+        let prompt = format!(
+            "Bạn là Luna commit verifier (read-only). Xác nhận ngắn gọn bằng JSON 1 dòng duy nhất:\n\
+             {{\"action\":\"commit_scope_check\",\"approved\":true,\"files_count\":{},\"message\":\"...\"}}\n\
+             Danh sách tệp được phép commit: [{}]\n\
+             Nội dung commit: {}\n\
+             Không chạy lệnh sửa file, không giải thích thêm.",
+            designated_files.len(),
+            files_list,
+            commit_msg
+        );
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let drain = tokio::spawn(async move {
+            while ev_rx.recv().await.is_some() {}
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(60),
+            conn.send_message_with_images(
+                &prompt,
+                &[],
+                Some(LUNA_MODEL),
+                Some(LUNA_EFFORT),
+                None,
+                ev_tx,
+                cancel_rx,
+            ),
+        )
+        .await;
+        let _ = drain.await;
+        conn.shutdown().await;
+
+        let out = outcome.map_err(|_| "Phiên xác minh gpt-6-luna (low) quá thời gian 60s.".to_string())?;
+        if let Some(ref om) = out.model_observed {
+            if !om.trim().eq_ignore_ascii_case(LUNA_MODEL) {
+                return Err(format!(
+                    "Phiên commit bị reroute sang model '{}' (yêu cầu '{}').",
+                    om, LUNA_MODEL
+                ));
+            }
+        }
+        if let Some(ref oe) = out.effort_observed {
+            let trimmed_oe = oe.trim();
+            if !trimmed_oe.is_empty() && !trimmed_oe.eq_ignore_ascii_case(LUNA_EFFORT) {
+                return Err(format!(
+                    "Phiên commit bị sai effort thực tế '{}' (yêu cầu '{}').",
+                    trimmed_oe, LUNA_EFFORT
+                ));
+            }
+        }
+        if out.end_kind != TurnEndKind::Completed {
+            return Err(format!(
+                "Phiên xác minh gpt-6-luna (low) không hoàn tất ({:?}): {}",
+                out.end_kind,
+                out.error_detail.unwrap_or_default()
+            ));
+        }
+        let final_effort = if obs_effort.is_empty() {
+            out.effort_observed.unwrap_or_else(|| LUNA_EFFORT.to_string())
+        } else {
+            obs_effort
+        };
+        Ok((tid, obs_model, final_effort))
     }
 }
 

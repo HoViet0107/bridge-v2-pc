@@ -4087,6 +4087,18 @@ impl MobileSyncController {
                     .get("start_immediately")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
+                let explicit_image_ids: Vec<String> = payload
+                    .get("image_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let ws_for_imgs = ws.clone();
                 let proposal = self
                     .find_plan_proposal(&snap, plan_uid, raw_plan_md, msg_body, &ws)
                     .ok_or_else(|| {
@@ -4114,6 +4126,13 @@ impl MobileSyncController {
                 )?;
                 match done_rx.recv_timeout(Duration::from_secs(8)) {
                     Ok(Ok((task, ops, note_opt))) => {
+                        if !explicit_image_ids.is_empty() {
+                            let _ = rt.bind_task_image_ids(
+                                &task.task_id,
+                                &ws_for_imgs,
+                                &explicit_image_ids,
+                            );
+                        }
                         let _ = self.store.resolve_notifications_by_target(
                             "open_plan",
                             "",
@@ -4533,6 +4552,42 @@ impl MobileSyncController {
                     .unwrap_or(!cfg!(test));
                 let res = rt.streamlined_recheck_condition_and_continue(&tid, probe_override, live)?;
                 Ok((res.message_vi, Some(json!({"task_id": tid, "resumed": res.resumed, "dispatched_op_id": res.dispatched_op_id}))))
+            }
+            "v4_update_requirement" => {
+                let tid = self.resolve_target_task_id(&snap, payload)?;
+                let new_text = payload
+                    .get("requirement_text")
+                    .or_else(|| payload.get("new_requirement"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let criteria: Vec<String> = payload
+                    .get("acceptance_criteria")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let (req_v, ctx_r, stale_n, cancelled_n) =
+                    rt.v4_apply_live_requirement_change(&tid, &new_text, criteria)?;
+                Ok((
+                    format!(
+                        "Đã cập nhật yêu cầu sống v{} (CTX R{}, đánh dấu {} khảo sát cũ hết hiệu lực, hủy {} lượt chờ).",
+                        req_v, ctx_r, stale_n, cancelled_n
+                    ),
+                    Some(json!({
+                        "task_id": tid,
+                        "requirements_revision": req_v,
+                        "context_revision": ctx_r,
+                        "stale_research_requests": stale_n,
+                        "cancelled_stale_ops": cancelled_n
+                    })),
+                ))
             }
             "v4_run_security_audit" => {
                 let tid = payload.get("task_id").and_then(Value::as_str).unwrap_or("").trim().to_string();

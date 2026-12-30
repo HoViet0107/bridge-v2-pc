@@ -6640,7 +6640,7 @@ pub fn project_mobile_sync_state(
         .collect();
 
     let shared_wf_group =
-        project_shared_workflow_group(snap, &project_tasks, active_task, false, vi);
+        project_shared_workflow_group_cached(snap, &project_tasks, active_task, false, vi);
 
     let is_running = matches!(
         ctrl.control_state,
@@ -6675,39 +6675,116 @@ pub fn project_mobile_sync_state(
         String::new()
     };
 
+    // Fast O(N_tasks) lightweight card projection for non-active workflow cards (zero FS/Git/markdown I/O!).
+    // Reuses the already-computed `shared_wf_group` for the active task group.
     let tasks_dto: Vec<MobileTaskDto> = bounded_project_tasks
         .iter()
         .map(|t| {
-            let single_proj = project_shared_workflow_group_cached(snap, &project_tasks, Some(*t), false, vi);
-            let step_entry = single_proj
-                .steps
-                .iter()
-                .find(|s| s.task_id == t.task_id);
-            let all_single_user_accepted = !single_proj.steps.is_empty()
-                && single_proj.completed_steps >= single_proj.total_steps
-                && single_proj.steps.iter().all(|s| s.status_kind == "user_accepted");
-            let is_this_active_group = active_task.is_some_and(|at| {
+            let is_in_active_group = active_task.is_some_and(|at| {
                 at.project_id == t.project_id
-                    && single_proj.steps.iter().any(|s| s.task_id == at.task_id)
+                    && shared_wf_group.steps.iter().any(|s| s.task_id == t.task_id)
             });
-            let (st_lbl, st_tone, card_user_accepted) = if single_proj.total_steps > 1 {
-                compute_workflow_group_header_status(
-                    &single_proj,
-                    is_this_active_group && is_running,
-                    is_this_active_group && is_paused,
-                    is_this_active_group && is_cancelling,
-                    all_single_user_accepted,
-                    vi,
-                )
+            let (completed_s, total_s, st_lbl, st_tone, card_user_accepted) = if is_in_active_group {
+                let all_single_user_accepted = !shared_wf_group.steps.is_empty()
+                    && shared_wf_group.completed_steps >= shared_wf_group.total_steps
+                    && shared_wf_group.steps.iter().all(|s| s.status_kind == "user_accepted");
+                let (l, tn, acc) = if shared_wf_group.total_steps > 1 {
+                    compute_workflow_group_header_status(
+                        &shared_wf_group,
+                        is_running,
+                        is_paused,
+                        is_cancelling,
+                        all_single_user_accepted,
+                        vi,
+                    )
+                } else {
+                    let se = shared_wf_group.steps.iter().find(|s| s.task_id == t.task_id);
+                    let (ll, tt) = match se {
+                        Some(s) => (s.status_label.clone(), s.status_tone.clone()),
+                        None => (
+                            localized_task_state(t.state, vi).to_string(),
+                            t.state.tone().to_string(),
+                        ),
+                    };
+                    (ll, tt, t.user_accepted)
+                };
+                (shared_wf_group.completed_steps, shared_wf_group.total_steps, l, tn, acc)
             } else {
-                let (l, tn) = match step_entry {
-                    Some(se) => (se.status_label.clone(), se.status_tone.clone()),
-                    None => (
+                let viewed = collect_viewed_plan_tasks(&project_tasks, *t, false);
+                let tot = viewed.len().max(1);
+                let mut done_cnt = 0usize;
+                let mut all_acc = !viewed.is_empty();
+                let mut attention_cnt = 0usize;
+                let mut reverify_cnt = 0usize;
+                for vt in &viewed {
+                    let vt_done = vt.user_accepted
+                        || vt.technical_accepted
+                        || matches!(vt.state, TaskState::Completed | TaskState::Accepted);
+                    if vt_done {
+                        done_cnt += 1;
+                    }
+                    if !vt.user_accepted {
+                        all_acc = false;
+                    }
+                    if matches!(vt.state, TaskState::Blocked | TaskState::Failed | TaskState::SuspendedQuota) {
+                        attention_cnt += 1;
+                    }
+                    if vt.reassessment_required {
+                        reverify_cnt += 1;
+                    }
+                }
+                let (l, tn, acc) = if tot > 1 {
+                    if attention_cnt > 0 {
+                        (
+                            if vi { "Cần bạn xử lý" } else { "Action Required" }.to_string(),
+                            "amber".to_string(),
+                            false,
+                        )
+                    } else if reverify_cnt > 0 {
+                        (
+                            if vi { "Cần kiểm tra lại" } else { "Needs Reverify" }.to_string(),
+                            "amber".to_string(),
+                            false,
+                        )
+                    } else if done_cnt >= tot {
+                        if all_acc {
+                            (
+                                if vi { "Đã nghiệm thu" } else { "Accepted" }.to_string(),
+                                "green".to_string(),
+                                true,
+                            )
+                        } else {
+                            (
+                                if vi { "Đạt kiểm tra" } else { "Verified" }.to_string(),
+                                "green".to_string(),
+                                false,
+                            )
+                        }
+                    } else if done_cnt > 0 {
+                        (
+                            if vi {
+                                format!("{}/{} bước", done_cnt, tot)
+                            } else {
+                                format!("{}/{} steps", done_cnt, tot)
+                            },
+                            "blue".to_string(),
+                            false,
+                        )
+                    } else {
+                        (
+                            localized_task_state(t.state, vi).to_string(),
+                            t.state.tone().to_string(),
+                            false,
+                        )
+                    }
+                } else {
+                    (
                         localized_task_state(t.state, vi).to_string(),
                         t.state.tone().to_string(),
-                    ),
+                        t.user_accepted,
+                    )
                 };
-                (l, tn, t.user_accepted)
+                (done_cnt, tot, l, tn, acc)
             };
             MobileTaskDto {
                 task_id: t.task_id.clone(),
@@ -6728,8 +6805,8 @@ pub fn project_mobile_sync_state(
                 reassessment_completed: t.reassessment_completed,
                 consecutive_revision_failures: t.consecutive_revision_failures,
                 blocker_reason: t.blocker_reason.clone(),
-                completed_steps: single_proj.completed_steps,
-                total_steps: single_proj.total_steps,
+                completed_steps: completed_s,
+                total_steps: total_s,
                 updated_at: t.updated_at.clone(),
                 created_at_label: format_task_created_short_label(&t.created_at),
                 created_at_full_label: format_task_created_full_label(&t.created_at),
@@ -8460,7 +8537,7 @@ pub fn project_mobile_sync_state(
         user_accepted,
         completed_steps,
         total_steps,
-        workflow_group_title: shared_wf_group.workflow_group_title,
+        workflow_group_title: shared_wf_group.workflow_group_title.clone(),
         created_at_label: active_task
             .map(|t| format_task_created_short_label(&t.created_at))
             .unwrap_or_default(),
@@ -8472,9 +8549,9 @@ pub fn project_mobile_sync_state(
         reverify_steps_count: shared_wf_group.reverify_steps_count,
         pending_steps_count: shared_wf_group.pending_steps_count,
         attention_step_number: shared_wf_group.attention_step_number,
-        attention_task_id: shared_wf_group.attention_task_id,
-        attention_callout: shared_wf_group.attention_callout,
-        original_steps: shared_wf_group.steps,
+        attention_task_id: shared_wf_group.attention_task_id.clone(),
+        attention_callout: shared_wf_group.attention_callout.clone(),
+        original_steps: shared_wf_group.steps.clone(),
         banner_kind,
         banner_text,
         banner,

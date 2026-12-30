@@ -245,6 +245,12 @@ impl SlotId {
         if trimmed.is_empty() {
             return true;
         }
+        // V4.0 §2 P0: Coordinator (`Codex`) MUST NEVER run `gpt-6-luna` (commit-only model).
+        if self == SlotId::Codex
+            && trimmed.eq_ignore_ascii_case(crate::orchestration::v4_department::LUNA_COMMIT_MODEL_ID)
+        {
+            return false;
+        }
         if self.is_orchestrator_slot() {
             return self
                 .expected_fixed_model()
@@ -365,21 +371,35 @@ impl AgentSlotRuntimeView {
                         .filter(|m| !m.is_empty() && !is_prohibited_agy_orchestrator_model(m))
                         .map(ToString::to_string)
                         .unwrap_or_else(|| "gemini-4-neon".to_string()),
-                    SlotId::Codex => rec.map(|r| r.requested_model.clone()).unwrap_or_default(),
+                    SlotId::Codex => rec
+                        .map(|r| r.requested_model.trim())
+                        .filter(|m| {
+                            !m.is_empty()
+                                && !m.eq_ignore_ascii_case(
+                                    crate::orchestration::v4_department::LUNA_COMMIT_MODEL_ID,
+                                )
+                        })
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| {
+                            crate::orchestration::v4_department::SOL_MODEL_ID.to_string()
+                        }),
                     _ => String::new(),
                 },
             },
-            requested_effort: rec.map(|r| r.requested_effort.clone()).unwrap_or_else(|| {
-                match slot_id {
+            requested_effort: rec
+                .map(|r| r.requested_effort.trim().to_string())
+                .filter(|e| !e.is_empty())
+                .unwrap_or_else(|| match slot_id {
                     SlotId::Hydrogen => "high".into(),
                     SlotId::Neon | SlotId::Agent6 => "medium".into(),
                     SlotId::Carbon => "low".into(),
-                    SlotId::Codex
-                    | SlotId::Flexible
+                    SlotId::Codex => {
+                        crate::orchestration::v4_department::SOL_DEFAULT_EFFORT.to_string()
+                    }
+                    SlotId::Flexible
                     | SlotId::NeonOrchestrator
                     | SlotId::CarbonOrchestrator => String::new(),
-                }
-            }),
+                }),
             observed_model: rec
                 .map(|r| r.observed_model.clone())
                 .filter(|s| !s.is_empty()),
@@ -3737,8 +3757,30 @@ impl RuntimeManager {
 
             match provider {
                 ProviderKind::Codex => {
+                    // V4.0 §2 P0: Always enforce coordinator model (`gpt-6.2-sol`, default effort `low`)
+                    // on connect/resume — NEVER inherit `config.toml` default (`gpt-6-luna`).
+                    let (codex_req_model, codex_req_effort) = {
+                        let g = inner.lock().unwrap();
+                        let s = g.snapshot.slot(slot_id);
+                        let rm = crate::orchestration::v4_department::SOL_MODEL_ID.to_string();
+                        let re = if !s.requested_effort.trim().is_empty() {
+                            s.requested_effort.trim().to_string()
+                        } else {
+                            crate::orchestration::v4_department::SOL_DEFAULT_EFFORT.to_string()
+                        };
+                        (rm, re)
+                    };
                     let mut used_target = target;
-                    let codex_conn_res = match CodexConnection::connect(&cwd, used_target).await {
+                    let mut recovered_from_model_mismatch: Option<String> = None;
+                    let first_res = match CodexConnection::connect_with_model(
+                        &cwd,
+                        used_target,
+                        Some(&codex_req_model),
+                        Some(&codex_req_effort),
+                        false,
+                    )
+                    .await
+                    {
                         Ok(c) => Ok(c),
                         Err(err)
                             if auto_fallback_fresh_on_unavailable
@@ -3746,10 +3788,80 @@ impl RuntimeManager {
                                 && is_stale_session_connect_error(&err) =>
                         {
                             used_target = None;
-                            CodexConnection::connect(&cwd, None).await
+                            CodexConnection::connect_with_model(
+                                &cwd,
+                                None,
+                                Some(&codex_req_model),
+                                Some(&codex_req_effort),
+                                false,
+                            )
+                            .await
                         }
                         Err(err) => Err(err),
                     };
+                    let codex_conn_res = match first_res {
+                        Ok(conn) => {
+                            let obs = conn.model_observed().unwrap_or("").trim().to_string();
+                            if !obs.eq_ignore_ascii_case(&codex_req_model) {
+                                if used_target.is_some() {
+                                    // Auto-recover from a mismatched resumed session (e.g. legacy `gpt-6-luna` thread)
+                                    // by starting a clean `gpt-6.2-sol` thread while keeping Bridge SQLite history/checkpoints.
+                                    let bad_tid = used_target.unwrap_or("").to_string();
+                                    let bad_obs = if obs.is_empty() { "<empty>".into() } else { obs };
+                                    conn.shutdown().await;
+                                    used_target = None;
+                                    recovered_from_model_mismatch = Some(format!(
+                                        "Phiên cũ {} chạy model '{}' (yêu cầu '{}') — đã tự chuyển sang phiên '{}' mới, giữ nguyên lịch sử & checkpoint.",
+                                        short_id(&bad_tid),
+                                        bad_obs,
+                                        codex_req_model,
+                                        codex_req_model
+                                    ));
+                                    match CodexConnection::connect_with_model(
+                                        &cwd,
+                                        None,
+                                        Some(&codex_req_model),
+                                        Some(&codex_req_effort),
+                                        false,
+                                    )
+                                    .await
+                                    {
+                                        Ok(fresh) => {
+                                            let fresh_obs = fresh.model_observed().unwrap_or("").trim().to_string();
+                                            if !fresh_obs.eq_ignore_ascii_case(&codex_req_model) {
+                                                fresh.shutdown().await;
+                                                Err(ConnectError::ConnectionFailed(format!(
+                                                    "Coordinator model verification failed after recovery: observed '{}' (expected '{}', zero fallback).",
+                                                    fresh_obs, codex_req_model
+                                                )))
+                                            } else {
+                                                Ok(fresh)
+                                            }
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                } else {
+                                    conn.shutdown().await;
+                                    Err(ConnectError::ConnectionFailed(format!(
+                                        "Coordinator model verification failed: observed '{}' (expected '{}', zero fallback).",
+                                        obs, codex_req_model
+                                    )))
+                                }
+                            } else {
+                                Ok(conn)
+                            }
+                        }
+                        Err(err) => Err(err),
+                    };
+                    if let Some(ref note) = recovered_from_model_mismatch {
+                        let mut g = inner.lock().unwrap();
+                        g.push_event(
+                            "SLOT-MODEL-RECOVER",
+                            slot_id.display_name(),
+                            note.clone(),
+                            "Recovered",
+                        );
+                    }
                     match codex_conn_res {
                         Ok(mut conn) => {
                             let tid = conn.thread_id().to_string();
@@ -6711,6 +6823,60 @@ impl RuntimeManager {
         )
     }
 
+    /// Explicitly binds uploaded chat image IDs to a task (and its sibling group steps) for E2E forwarding.
+    pub fn bind_task_image_ids(
+        &self,
+        task_id: &str,
+        workspace_path: &str,
+        image_ids: &[String],
+    ) -> usize {
+        if image_ids.is_empty() {
+            return 0;
+        }
+        let mut resolved = Vec::new();
+        for id in image_ids {
+            if let Ok(att) =
+                crate::runtime::chat_images::resolve_chat_image_in_workspace(workspace_path, id)
+            {
+                if !resolved
+                    .iter()
+                    .any(|x: &crate::runtime::chat_images::ChatImageAttachment| x.image_id == att.image_id)
+                {
+                    resolved.push(att);
+                }
+            }
+        }
+        if resolved.is_empty() {
+            return 0;
+        }
+        let count = resolved.len();
+        {
+            let mut g = self.inner.lock().unwrap();
+            let group_ids: Vec<String> = {
+                let proj_refs: Vec<&OrchestratedTask> = g
+                    .orchestration
+                    .tasks
+                    .iter()
+                    .filter(|t| !t.blocker_reason.starts_with("[SUPERSEDED_REPLAN]"))
+                    .collect();
+                if let Some(anc) = proj_refs.iter().copied().find(|t| t.task_id == task_id) {
+                    crate::mobile_sync::dto::collect_viewed_plan_tasks(&proj_refs, anc, false)
+                        .into_iter()
+                        .map(|t| t.task_id.clone())
+                        .collect()
+                } else {
+                    vec![task_id.to_string()]
+                }
+            };
+            for gid in &group_ids {
+                v4_router::bind_task_attachments_locked(&mut g, &self.store, gid, &resolved);
+            }
+            g.sync_v4_snapshot();
+        }
+        self.emit();
+        count
+    }
+
     /// Non-blocking UI wrapper for `on_approve_plan_and_start` & `on_create_plan_only` (`Stage 4A AUD-05`).
     pub fn spawn_approve_or_create_plan_async<F>(
         self: &Arc<Self>,
@@ -8060,36 +8226,48 @@ fn dispatch_direct_turn_with_handles(
                 let mut guard = handle_slot.lock().await;
                 match guard.as_mut() {
                     Some(SlotHandle::Codex(conn)) => {
-                        // V4.0 §3: Use configured/verified `gpt-6.2-sol` (default `low`) without silent fallback!
+                        // V4.0 §2 P0: Enforce `gpt-6.2-sol` (default `low`) with runtime model verification — zero fallback!
                         let (codex_req_model, codex_req_effort) = {
                             let g = inner.lock().unwrap();
                             let s = g.snapshot.slot(SlotId::Codex);
-                            let rm = if !s.requested_model.trim().is_empty() {
-                                Some(s.requested_model.trim().to_string())
-                            } else if g.v4.capabilities.codex_sol_available {
-                                Some(crate::orchestration::v4_department::SOL_MODEL_ID.to_string())
-                            } else {
-                                None
-                            };
+                            let rm = crate::orchestration::v4_department::SOL_MODEL_ID.to_string();
                             let re = if !s.requested_effort.trim().is_empty() {
-                                Some(s.requested_effort.trim().to_string())
-                            } else if rm.as_deref() == Some(crate::orchestration::v4_department::SOL_MODEL_ID) {
-                                Some(crate::orchestration::v4_department::SOL_DEFAULT_EFFORT.to_string())
+                                s.requested_effort.trim().to_string()
                             } else {
-                                None
+                                crate::orchestration::v4_department::SOL_DEFAULT_EFFORT.to_string()
                             };
                             (rm, re)
                         };
-                        conn.send_message_with_images(
-                            &effective_wire_prompt,
-                            &codex_image_paths,
-                            codex_req_model.as_deref(),
-                            codex_req_effort.as_deref(),
-                            cached_quota.as_ref(),
-                            ev_tx,
-                            cancel_rx,
-                        )
-                        .await
+                        let obs_model = conn.model_observed().unwrap_or("").trim().to_string();
+                        if !obs_model.eq_ignore_ascii_case(&codex_req_model) {
+                            drop(ev_tx);
+                            TurnOutcome {
+                                turn_id: String::new(),
+                                end_kind: TurnEndKind::Failed,
+                                final_text: String::new(),
+                                model_observed: if obs_model.is_empty() { None } else { Some(obs_model.clone()) },
+                                effort_observed: conn.effort_observed().map(ToString::to_string),
+                                quota_snapshot: cached_quota.clone(),
+                                error_detail: Some(format!(
+                                    "Từ chối gửi: phiên điều phối đang chạy model '{}' thay vì '{}' (không fallback sang model khác). Hãy kết nối lại slot Codex.",
+                                    obs_model, codex_req_model
+                                )),
+                                uncertain_dispatch: false,
+                                process_exited: false,
+                                reused_connection: false,
+                            }
+                        } else {
+                            conn.send_message_with_images(
+                                &effective_wire_prompt,
+                                &codex_image_paths,
+                                Some(&codex_req_model),
+                                Some(&codex_req_effort),
+                                cached_quota.as_ref(),
+                                ev_tx,
+                                cancel_rx,
+                            )
+                            .await
+                        }
                     }
                     Some(SlotHandle::Agy(conn)) => {
                         // Stage 3.4 §2.1.5: Guarantee exact fixed Gemini 4 model (`Hydrogen/Neon/Carbon`)
@@ -9222,21 +9400,26 @@ impl RuntimeManager {
                 .insert(head_task_id.clone(), acc_state);
 
             let now_art = Utc::now().to_rfc3339();
-            // Gather recent chat images from the coordinator channel to forward into the created workflow (§15.1).
+            // Gather recent chat images from BOTH coordinator (`Codex`) AND survey (`Agent6`/Helium) channels
+            // to forward seamlessly into the created workflow and all downstream agents (§6 P1, §15.1).
             let recent_chat_imgs: Vec<crate::runtime::chat_images::ChatImageAttachment> = {
                 let mut found = Vec::new();
-                for msg in g.snapshot.slot(SlotId::Codex).messages.iter().rev().take(6) {
-                    if msg.sender_kind == "you" {
-                        let ids = crate::runtime::chat_images::parse_chat_image_ids_from_meta(&msg.meta);
-                        for id in ids {
-                            if let Ok(att) = crate::runtime::chat_images::resolve_chat_image_in_workspace(workspace_path, &id) {
-                                if !found.iter().any(|x: &crate::runtime::chat_images::ChatImageAttachment| x.image_id == att.image_id) {
-                                    found.push(att);
+                for ch_slot in [SlotId::Codex, SlotId::Agent6] {
+                    let mut ch_found = false;
+                    for msg in g.snapshot.slot(ch_slot).messages.iter().rev().take(12) {
+                        if msg.sender_kind == "you" {
+                            let ids = crate::runtime::chat_images::parse_chat_image_ids_from_meta(&msg.meta);
+                            for id in ids {
+                                if let Ok(att) = crate::runtime::chat_images::resolve_chat_image_in_workspace(workspace_path, &id) {
+                                    ch_found = true;
+                                    if !found.iter().any(|x: &crate::runtime::chat_images::ChatImageAttachment| x.image_id == att.image_id) {
+                                        found.push(att);
+                                    }
                                 }
                             }
-                        }
-                        if !found.is_empty() {
-                            break;
+                            if ch_found {
+                                break;
+                            }
                         }
                     }
                 }
@@ -10617,10 +10800,19 @@ impl OrchestrationRuntimeCtx {
                 if !pre_snapshot_json.is_empty() {
                     op_m.pre_snapshot_json = pre_snapshot_json.clone();
                 }
-                op_m.assembly_mode = match op_m.effective_step_mode() {
-                    Some(sm) => format!("{};step_mode:{}", assembly_mode.as_str(), sm),
-                    None => assembly_mode.as_str().to_string(),
-                };
+                let hreq_tag = op_m
+                    .assembly_mode
+                    .split(';')
+                    .find(|p| p.starts_with("helium_req:"))
+                    .map(ToString::to_string);
+                let mut mode_parts = vec![assembly_mode.as_str().to_string()];
+                if let Some(sm) = op_m.effective_step_mode() {
+                    mode_parts.push(format!("step_mode:{}", sm));
+                }
+                if let Some(hr) = hreq_tag {
+                    mode_parts.push(hr);
+                }
+                op_m.assembly_mode = mode_parts.join(";");
                 op_m.dispatched_prompt = prompt_text.clone();
                 if !dispatch_candidate_json.is_empty() {
                     op_m.candidate_fingerprint_json = dispatch_candidate_json.clone();
@@ -10868,7 +11060,7 @@ impl OrchestrationRuntimeCtx {
         enforce_zero_change_implement_gate: bool,
     ) -> Result<OperationState, String> {
         // V4.0 §8.2: Route authenticated inter-agent directives (`[RESEARCH_REQUEST]`, `[PERMISSION_REQUEST]`, etc.)
-        let mut emitted_research_req: Option<crate::orchestration::v4_department::AgentMessageEnvelope> = None;
+        let mut emitted_research_reqs: Vec<crate::orchestration::v4_department::AgentMessageEnvelope> = Vec::new();
         let mut finalized_slot_session_id = String::new();
         if confirmed_stop && end_kind == TurnEndKind::Completed && !evidence_summary.trim().is_empty() {
             let dir_meta = {
@@ -10896,9 +11088,12 @@ impl OrchestrationRuntimeCtx {
                     &sess_id,
                     &evidence_summary,
                 );
-                emitted_research_req = emitted_dirs.into_iter().find(|m| {
-                    m.kind == crate::orchestration::v4_department::AgentMessageKind::ResearchRequest
-                });
+                emitted_research_reqs = emitted_dirs
+                    .into_iter()
+                    .filter(|m| {
+                        m.kind == crate::orchestration::v4_department::AgentMessageKind::ResearchRequest
+                    })
+                    .collect();
             }
         }
         // Capture read-only machine-observed post-operation workspace snapshot + candidate SHA-256 digests outside mutex (`KL-P4-06`)
@@ -11023,21 +11218,84 @@ impl OrchestrationRuntimeCtx {
                     && ev_trimmed_for_gate.contains(" ended with "));
             let is_package_step = op_before.has_step_mode("package");
             let is_diagnostic_step = op_before.has_step_mode("diagnostic");
-            let dynamic_helium_id = format!("{}-HELIUM-01", op_id);
-            let can_spawn_dynamic_helium = confirmed_stop
+            // V4.0 §3.1 P1: Allow dynamic Helium `ResearchRequest` at ANY point during execution —
+            // including AFTER the executor has already modified files on disk!
+            // Deduplicate by content hash (task_id + op_id + normalized summary/body), cap <= 6 per op.
+            let parent_hreq_prefix = format!("{}-HREQ-", op_id);
+            let existing_hreq_count = g
+                .orchestration
+                .operations
+                .iter()
+                .filter(|o| o.operation_id.starts_with(&parent_hreq_prefix))
+                .count();
+            let mut new_research_reqs_to_spawn: Vec<(
+                crate::orchestration::v4_department::AgentMessageEnvelope,
+                String,
+            )> = Vec::new();
+            let mut dedup_hashes_seen: std::collections::HashSet<String> = g
+                .orchestration
+                .operations
+                .iter()
+                .filter(|o| o.operation_id.starts_with(&parent_hreq_prefix))
+                .filter_map(|o| {
+                    o.assembly_mode
+                        .split(';')
+                        .find_map(|p| p.strip_prefix("helium_req:"))
+                })
+                .filter_map(|rid| g.v4.agent_messages.iter().find(|m| m.message_id == rid))
+                .map(|m| {
+                    crate::orchestration::workspace::sha256_bytes(
+                        format!(
+                            "{}\n{}\n{}\n{}",
+                            task_id,
+                            op_id,
+                            m.summary.trim().to_ascii_lowercase(),
+                            m.body.trim().to_ascii_lowercase()
+                        )
+                        .as_bytes(),
+                    )
+                })
+                .collect();
+            if confirmed_stop
                 && parked_user_escalation_reason.is_none()
                 && end_kind == TurnEndKind::Completed
                 && matches!(
                     op_before.kind,
                     OperationKind::ImplementChange | OperationKind::ReviseImplementation
                 )
-                && changed_target_files.is_empty()
-                && emitted_research_req.is_some()
-                && !g
-                    .orchestration
-                    .operations
-                    .iter()
-                    .any(|o| o.operation_id == dynamic_helium_id);
+            {
+                let mut budget_left = 6usize.saturating_sub(existing_hreq_count);
+                for req_msg in &emitted_research_reqs {
+                    if budget_left == 0 {
+                        break;
+                    }
+                    let req_hash = crate::orchestration::workspace::sha256_bytes(
+                        format!(
+                            "{}\n{}\n{}\n{}",
+                            task_id,
+                            op_id,
+                            req_msg.summary.trim().to_ascii_lowercase(),
+                            req_msg.body.trim().to_ascii_lowercase()
+                        )
+                        .as_bytes(),
+                    );
+                    if !dedup_hashes_seen.insert(req_hash.clone()) {
+                        continue;
+                    }
+                    let short_req: String = req_hash.chars().take(8).collect();
+                    let h_op_id = format!("{}-HREQ-{}", op_id, short_req);
+                    if g.orchestration
+                        .operations
+                        .iter()
+                        .any(|o| o.operation_id == h_op_id)
+                    {
+                        continue;
+                    }
+                    new_research_reqs_to_spawn.push((req_msg.clone(), h_op_id));
+                    budget_left -= 1;
+                }
+            }
+            let can_spawn_dynamic_helium = !new_research_reqs_to_spawn.is_empty();
             let zero_change_implement_blocked = enforce_zero_change_implement_gate
                 && confirmed_stop
                 && parked_user_escalation_reason.is_none()
@@ -11056,6 +11314,7 @@ impl OrchestrationRuntimeCtx {
             // falsely completing and ping-ponging into Carbon verification!
             let explicit_exec_blocker_reason = if confirmed_stop
                 && parked_user_escalation_reason.is_none()
+                && !can_spawn_dynamic_helium
                 && end_kind == TurnEndKind::Completed
                 && matches!(
                     op_before.kind,
@@ -11149,11 +11408,18 @@ impl OrchestrationRuntimeCtx {
             }
 
             // Determine honest final OperationState based on confirmed_stop & TurnEndKind
+            let is_req_change_requeue = confirmed_stop
+                && end_kind == TurnEndKind::Cancelled
+                && op_before.blocker_reason.starts_with("[REQ_CHANGE_REQUEUE]");
             let (new_op_state, new_waiting_reason, release_owners) = if !confirmed_stop {
                 // KL-P4-06: Unconfirmed stop / disconnect -> Unknown + retain ExclusiveWriter as Uncertain!
                 (OperationState::Unknown, None, false)
             } else if can_spawn_dynamic_helium {
-                // V4.0 §8.4: Spawn dynamic Helium sub-survey (`<= 1` per op) and re-queue executor behind it.
+                // V4.0 §3.1: Spawn dynamic Helium sub-survey(s) and re-queue executor behind them.
+                (OperationState::Queued, None, true)
+            } else if is_req_change_requeue {
+                // V4.0 §5 (`LIVE-07`): Live requirement change cancelled the stale turn cleanly ->
+                // re-queue on the updated objective/context without burning revision budget!
                 (OperationState::Queued, None, true)
             } else if parked_user_escalation_reason.is_some()
                 || zero_change_implement_blocked
@@ -11337,6 +11603,13 @@ impl OrchestrationRuntimeCtx {
                             if op.evidence_summary.trim().is_empty() {
                                 op.evidence_summary = parked_reason.clone();
                             }
+                        } else if is_req_change_requeue {
+                            op.blocker_reason = op_before
+                                .blocker_reason
+                                .strip_prefix("[REQ_CHANGE_REQUEUE]")
+                                .unwrap_or(&op_before.blocker_reason)
+                                .trim()
+                                .to_string();
                         } else if let Some(err) = &error_detail {
                             op.blocker_reason = err.clone();
                         } else if let Some(ref cp) = checkpoint_for_store {
@@ -12222,11 +12495,14 @@ impl OrchestrationRuntimeCtx {
                 }
             }
 
-            // V4.0 §8.4: Dynamic Helium sub-survey creation & ResearchResult delivery into executor context.
+            // V4.0 §3.1/§3.2 P1: Dynamic Helium sub-survey creation (post-edit allowed, deduplicated, <= 6/op)
+            // and strict 1-to-1 `reply_to`/`correlation_id` ResearchResult routing!
             if can_spawn_dynamic_helium {
-                if let Some(ref req_msg) = emitted_research_req {
+                let mut spawned_ids: Vec<String> = Vec::new();
+                let mut known_gaps: Vec<String> = Vec::new();
+                for (req_msg, h_op_id) in &new_research_reqs_to_spawn {
                     let helium_op = RuntimeOperation {
-                        operation_id: dynamic_helium_id.clone(),
+                        operation_id: h_op_id.clone(),
                         task_id: task_id.clone(),
                         assignment_id: String::new(),
                         kind: OperationKind::SurveyOrResearch,
@@ -12248,11 +12524,12 @@ impl OrchestrationRuntimeCtx {
                         target_model: crate::orchestration::v4_department::HELIUM_MODEL_ID.to_string(),
                         target_effort: "low".to_string(),
                         routing_rationale: "V4.0 dynamic Helium survey requested by executor".into(),
-                        assembly_mode: String::new(),
+                        assembly_mode: format!("helium_req:{}", req_msg.message_id),
                         dispatched_prompt: String::new(),
                         candidate_fingerprint_json: String::new(),
                         step_objective: format!(
-                            "Khảo sát bổ sung theo yêu cầu của {}: {} — {}",
+                            "Khảo sát bổ sung theo yêu cầu {} của {}: {} — {}",
+                            req_msg.message_id,
                             slot_id.display_name(),
                             req_msg.summary,
                             req_msg.body
@@ -12262,88 +12539,175 @@ impl OrchestrationRuntimeCtx {
                     };
                     g.orchestration.operations.push(helium_op.clone());
                     revision_cycle_ops.push(helium_op);
-                    if let Some(op_m) = g.orchestration.operation_mut(op_id) {
-                        if !op_m.depends_on_ops.contains(&dynamic_helium_id) {
-                            op_m.depends_on_ops.push(dynamic_helium_id.clone());
-                        }
-                        op_m.blocker_reason = format!(
-                            "Đang chờ Helium khảo sát bổ sung ({}) trước khi tiếp tục.",
-                            dynamic_helium_id
-                        );
-                        op_m.updated_at = now.clone();
-                    }
-                    let op_rec_updated = g.orchestration.operation(op_id).cloned();
-                    // Also mirror into persisted op_rec updated_op below via sync
-                    let _ = op_rec_updated;
+                    spawned_ids.push(h_op_id.clone());
+                    known_gaps.push(format!("[{}] {}", req_msg.message_id, req_msg.summary));
                     g.push_event(
                         "V4-HELIUM-SPAWN",
                         "Research",
                         format!(
-                            "Tự động tạo lượt khảo sát Helium '{}' cho yêu cầu của {}.",
-                            dynamic_helium_id,
-                            slot_id.display_name()
+                            "Tự động tạo lượt khảo sát Helium '{}' cho yêu cầu '{}' của {} (giữ nguyên {} tệp đã sửa).",
+                            h_op_id,
+                            req_msg.message_id,
+                            slot_id.display_name(),
+                            changed_target_files.len()
                         ),
                         "Queued",
                     );
                 }
-            }
-            if confirmed_stop && op_rec.kind == OperationKind::SurveyOrResearch && op_rec.state == OperationState::Completed {
-                let mut handled_req_ids: Vec<(String, crate::orchestration::v4_department::DepartmentRole, String, Vec<String>)> = Vec::new();
-                for m in &mut g.v4.agent_messages {
-                    if m.task_id == task_id
-                        && m.kind == crate::orchestration::v4_department::AgentMessageKind::ResearchRequest
-                        && m.delivery_state != crate::orchestration::v4_department::MessageDeliveryState::Handled
-                    {
-                        m.delivery_state = crate::orchestration::v4_department::MessageDeliveryState::Handled;
-                        m.handled_at = now.clone();
-                        let clone = m.clone();
-                        let _ = self.store.update_v4_agent_message(&clone);
-                        handled_req_ids.push((m.message_id.clone(), m.sender, m.project_id.clone(), m.refs.clone()));
+                if let Some(op_m) = g.orchestration.operation_mut(op_id) {
+                    for h_op_id in &spawned_ids {
+                        if !op_m.depends_on_ops.contains(h_op_id) {
+                            op_m.depends_on_ops.push(h_op_id.clone());
+                        }
                     }
+                    op_m.blocker_reason = format!(
+                        "Đang chờ {} lượt Helium khảo sát bổ sung ({}) trước khi tiếp tục (giữ {} tệp đã sửa).",
+                        spawned_ids.len(),
+                        spawned_ids.join(", "),
+                        changed_target_files.len()
+                    );
+                    op_m.updated_at = now.clone();
                 }
-                if !handled_req_ids.is_empty() && !evidence_summary.trim().is_empty() {
-                    let first_line: String = evidence_summary
-                        .lines()
-                        .map(|l| l.trim())
-                        .find(|l| !l.is_empty())
-                        .unwrap_or("Helium hoàn tất khảo sát bổ sung.")
-                        .chars()
-                        .take(180)
-                        .collect();
-                    let ctx_rev = g.v4.next_context_revision(&task_id).saturating_sub(1).max(1);
-                    for (req_id, requester_role, proj_id, req_refs) in handled_req_ids {
-                        let res_env = crate::orchestration::v4_department::AgentMessageEnvelope {
-                            message_id: format!("MSG-{}", &Uuid::new_v4().simple().to_string()[..12]),
-                            idempotency_key: format!("dyn_res_result:{}:{}", req_id, op_rec.operation_id),
-                            schema_version: 4,
-                            project_id: proj_id,
-                            task_id: task_id.clone(),
-                            stage_id: String::new(),
-                            step_id: op_rec.operation_id.clone(),
-                            attempt_id: attempt_id.to_string(),
-                            sender: crate::orchestration::v4_department::DepartmentRole::Helium,
-                            recipient: requester_role,
-                            sender_session_id: finalized_slot_session_id.clone(),
-                            thread_id: task_id.clone(),
-                            reply_to: req_id,
-                            correlation_id: op_rec.operation_id.clone(),
-                            kind: crate::orchestration::v4_department::AgentMessageKind::ResearchResult,
-                            summary: first_line.clone(),
-                            body: evidence_summary.clone(),
-                            refs: req_refs,
-                            context_revision: ctx_rev,
-                            plan_revision: 1,
-                            code_revision: String::new(),
-                            grant_id: String::new(),
-                            sent_at: now.clone(),
-                            delivery_state: crate::orchestration::v4_department::MessageDeliveryState::Handled,
-                            received_at: now.clone(),
-                            handled_at: now.clone(),
-                            priority: 2,
-                        };
-                        v4_router::record_agent_message_locked(&mut g, &self.store, res_env);
+                // Preserve valid in-progress task state and save a StructuredCheckpoint with dirty files!
+                if let Some(t_m) = g.orchestration.task_mut(&task_id) {
+                    t_m.state = TaskState::InProgress;
+                    t_m.updated_at = now.clone();
+                }
+                let actor_role = v4_router::slot_to_department_role(slot_id);
+                let ctx_rev = g.v4.next_context_revision(&task_id).saturating_sub(1).max(1);
+                let req_rev = g.v4.latest_requirement_version(&task_id).max(1);
+                let plan_rev = g.snapshot.v31.current_plan_version(&task_id);
+                let grant_id = g
+                    .v4
+                    .active_delegation_for_task(&task_id, Utc::now().timestamp_millis())
+                    .map(|d| d.delegation_id.clone());
+                let cached_head = g
+                    .snapshot
+                    .v31
+                    .latest_git_head_by_project
+                    .get(&ws_path)
+                    .cloned()
+                    .unwrap_or_default();
+                let cp_pause = crate::orchestration::v4_department::StructuredCheckpoint {
+                    checkpoint_id: format!("CPV4-HREQ-{}-{}", task_id, &Uuid::new_v4().simple().to_string()[..8]),
+                    workflow_id: task_id.clone(),
+                    step_id: op_id.to_string(),
+                    attempt_id: attempt_id.to_string(),
+                    actor: actor_role,
+                    session_id: finalized_slot_session_id.clone(),
+                    context_revision: ctx_rev,
+                    plan_revision: plan_rev as u64,
+                    requirements_revision: req_rev,
+                    repo_head: cached_head,
+                    dirty_files: changed_target_files.clone(),
+                    grant_id,
+                    write_lease_active: false,
+                    completed_summary: if changed_target_files.is_empty() {
+                        "Tạm dừng chờ khảo sát bổ sung từ Helium.".into()
+                    } else {
+                        format!(
+                            "Đã lưu tiến độ ({} tệp: {}) và tạm dừng chờ Helium khảo sát bổ sung.",
+                            changed_target_files.len(),
+                            changed_target_files.join(", ")
+                        )
+                    },
+                    known_gaps,
+                    blockers: vec![],
+                    next_action: "Tiếp tục đúng bước sau khi Helium trả kết quả khảo sát.".into(),
+                    updated_at: now.clone(),
+                };
+                v4_router::save_checkpoint_locked(&mut g, &self.store, cp_pause);
+            }
+            if confirmed_stop && op_rec.kind == OperationKind::SurveyOrResearch {
+                // Strict 1-to-1 correlation via `helium_req:<msg_id>` token in `assembly_mode`.
+                // A non-dynamic survey (`None`) NEVER touches unrelated open `ResearchRequest`s!
+                if let Some(target_req_id) = op_rec
+                    .assembly_mode
+                    .split(';')
+                    .find_map(|p| p.strip_prefix("helium_req:"))
+                {
+                    if op_rec.state == OperationState::Completed {
+                        let mut matched_req: Option<(String, crate::orchestration::v4_department::DepartmentRole, String, Vec<String>)> = None;
+                        for m in &mut g.v4.agent_messages {
+                            if m.message_id == target_req_id
+                                && m.kind == crate::orchestration::v4_department::AgentMessageKind::ResearchRequest
+                                && m.delivery_state != crate::orchestration::v4_department::MessageDeliveryState::Handled
+                                && m.delivery_state != crate::orchestration::v4_department::MessageDeliveryState::Stale
+                            {
+                                m.delivery_state = crate::orchestration::v4_department::MessageDeliveryState::Handled;
+                                m.handled_at = now.clone();
+                                let clone = m.clone();
+                                let _ = self.store.update_v4_agent_message(&clone);
+                                matched_req = Some((m.message_id.clone(), m.sender, m.project_id.clone(), m.refs.clone()));
+                                break;
+                            }
+                        }
+                        if let Some((req_id, requester_role, proj_id, req_refs)) = matched_req {
+                            let body_text = if evidence_summary.trim().is_empty() {
+                                "Helium hoàn tất khảo sát bổ sung.".to_string()
+                            } else {
+                                evidence_summary.clone()
+                            };
+                            let first_line: String = body_text
+                                .lines()
+                                .map(|l| l.trim())
+                                .find(|l| !l.is_empty())
+                                .unwrap_or("Helium hoàn tất khảo sát bổ sung.")
+                                .chars()
+                                .take(180)
+                                .collect();
+                            let ctx_rev = g.v4.next_context_revision(&task_id);
+                            let res_env = crate::orchestration::v4_department::AgentMessageEnvelope {
+                                message_id: format!("MSG-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                                idempotency_key: format!("dyn_res_result:{}:{}", req_id, op_rec.operation_id),
+                                schema_version: 4,
+                                project_id: proj_id,
+                                task_id: task_id.clone(),
+                                stage_id: String::new(),
+                                step_id: op_rec.operation_id.clone(),
+                                attempt_id: attempt_id.to_string(),
+                                sender: crate::orchestration::v4_department::DepartmentRole::Helium,
+                                recipient: requester_role,
+                                sender_session_id: finalized_slot_session_id.clone(),
+                                thread_id: task_id.clone(),
+                                reply_to: req_id.clone(),
+                                correlation_id: req_id,
+                                kind: crate::orchestration::v4_department::AgentMessageKind::ResearchResult,
+                                summary: first_line,
+                                body: body_text,
+                                refs: req_refs,
+                                context_revision: ctx_rev,
+                                plan_revision: 1,
+                                code_revision: String::new(),
+                                grant_id: String::new(),
+                                sent_at: now.clone(),
+                                delivery_state: crate::orchestration::v4_department::MessageDeliveryState::Handled,
+                                received_at: now.clone(),
+                                handled_at: now.clone(),
+                                priority: 2,
+                            };
+                            v4_router::record_agent_message_locked(&mut g, &self.store, res_env);
+                            g.sync_v4_snapshot();
+                        }
+                    } else if matches!(
+                        op_rec.state,
+                        OperationState::Failed | OperationState::Cancelled | OperationState::Interrupted
+                    ) {
+                        for m in &mut g.v4.agent_messages {
+                            if m.message_id == target_req_id
+                                && m.kind == crate::orchestration::v4_department::AgentMessageKind::ResearchRequest
+                                && m.delivery_state != crate::orchestration::v4_department::MessageDeliveryState::Handled
+                                && m.delivery_state != crate::orchestration::v4_department::MessageDeliveryState::Stale
+                            {
+                                m.delivery_state = crate::orchestration::v4_department::MessageDeliveryState::Failed;
+                                m.handled_at = now.clone();
+                                let clone = m.clone();
+                                let _ = self.store.update_v4_agent_message(&clone);
+                                break;
+                            }
+                        }
+                        g.sync_v4_snapshot();
                     }
-                    g.sync_v4_snapshot();
                 }
             }
 
@@ -14410,21 +14774,13 @@ impl OrchestrationRuntimeCtx {
                             })
                             .collect();
                         let s = g.snapshot.slot(SlotId::Codex);
-                        let rm = if !s.requested_model.trim().is_empty() {
-                            Some(s.requested_model.trim().to_string())
-                        } else if g.v4.capabilities.codex_sol_available {
-                            Some(crate::orchestration::v4_department::SOL_MODEL_ID.to_string())
-                        } else {
-                            None
-                        };
+                        let rm = Some(crate::orchestration::v4_department::SOL_MODEL_ID.to_string());
                         let re = if !op_target_effort.trim().is_empty() {
                             Some(op_target_effort.trim().to_string())
                         } else if !s.requested_effort.trim().is_empty() {
                             Some(s.requested_effort.trim().to_string())
-                        } else if rm.as_deref() == Some(crate::orchestration::v4_department::SOL_MODEL_ID) {
-                            Some(crate::orchestration::v4_department::SOL_DEFAULT_EFFORT.to_string())
                         } else {
-                            None
+                            Some(crate::orchestration::v4_department::SOL_DEFAULT_EFFORT.to_string())
                         };
                         (c_paths, a_pairs, rm, re)
                     };
@@ -14432,17 +14788,38 @@ impl OrchestrationRuntimeCtx {
                     match guard.as_mut() {
                         Some(SlotHandle::Codex(conn)) => {
                             drop(esc_tx);
-                            // V4.0 §3 & §15.1: Enforce `gpt-6.2-sol` (low default) & forward task images!
-                            conn.send_message_with_images(
-                                &prompt_clean,
-                                &orch_codex_imgs,
-                                orch_codex_model.as_deref(),
-                                orch_codex_effort.as_deref(),
-                                cached_quota.as_ref(),
-                                ev_tx,
-                                cancel_rx,
-                            )
-                            .await
+                            let expected_sol = crate::orchestration::v4_department::SOL_MODEL_ID;
+                            let obs_model = conn.model_observed().unwrap_or("").trim().to_string();
+                            if !obs_model.eq_ignore_ascii_case(expected_sol) {
+                                drop(ev_tx);
+                                TurnOutcome {
+                                    turn_id: String::new(),
+                                    end_kind: TurnEndKind::Failed,
+                                    final_text: String::new(),
+                                    model_observed: if obs_model.is_empty() { None } else { Some(obs_model.clone()) },
+                                    effort_observed: conn.effort_observed().map(ToString::to_string),
+                                    quota_snapshot: cached_quota.clone(),
+                                    error_detail: Some(format!(
+                                        "Coordinator session mismatch: observed '{}' (expected '{}', zero fallback).",
+                                        obs_model, expected_sol
+                                    )),
+                                    uncertain_dispatch: false,
+                                    process_exited: false,
+                                    reused_connection: false,
+                                }
+                            } else {
+                                // V4.0 §2 P0 & §15.1: Enforce `gpt-6.2-sol` (low default) & forward task images!
+                                conn.send_message_with_images(
+                                    &prompt_clean,
+                                    &orch_codex_imgs,
+                                    orch_codex_model.as_deref(),
+                                    orch_codex_effort.as_deref(),
+                                    cached_quota.as_ref(),
+                                    ev_tx,
+                                    cancel_rx,
+                                )
+                                .await
+                            }
                         }
                         Some(SlotHandle::Agy(conn)) => {
                             // AAH-C04 + Stage 3.4 §2.1: Resolve strict fixed Gemini 4 model (`Hydrogen/Neon/Carbon`)
@@ -21979,6 +22356,324 @@ mod tests {
         )
         .expect("partial valid targets ok");
         assert_eq!(present, vec!["src/app.ts"]);
+
+        rt.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn v4_final_sol_luna_isolation_and_carbon_orch_readonly() {
+        // 1. Coordinator (`SlotId::Codex`) strictly rejects `gpt-6-luna` commit model.
+        assert!(!SlotId::Codex.allows_model(crate::orchestration::v4_department::LUNA_COMMIT_MODEL_ID));
+        assert!(SlotId::Codex.allows_model(crate::orchestration::v4_department::SOL_MODEL_ID));
+
+        // 2. Legacy persisted `gpt-6-luna` on Codex slot is upgraded/locked to `gpt-6.2-sol` (`low`).
+        let legacy_codex = PersistedSlotRecord {
+            slot_id: "codex".into(),
+            provider: "codex".into(),
+            selected_session_id: "01a2c134-legacy".into(),
+            selected_session_title: "Legacy".into(),
+            requested_model: "gpt-6-luna".into(),
+            requested_effort: String::new(),
+            observed_model: "gpt-6-luna".into(),
+            observed_effort: "high".into(),
+            workspace_path: ".".into(),
+            assigned_role: "chief_supervisor".into(),
+            operation_state: "idle".into(),
+            session_generation: 1,
+            current_assignment: String::new(),
+            last_operation_id: String::new(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        let view = AgentSlotRuntimeView::from_persisted(SlotId::Codex, Some(&legacy_codex));
+        assert_eq!(view.requested_model, crate::orchestration::v4_department::SOL_MODEL_ID);
+        assert_eq!(view.requested_effort, crate::orchestration::v4_department::SOL_DEFAULT_EFFORT);
+
+        // 3. `CarbonOrchestrator` is strictly read-only everywhere (legacy write role sanitized!).
+        assert!(!AgentRole::SeniorExecutor.is_allowed_for_slot(SlotId::CarbonOrchestrator));
+        assert!(!AgentRole::JuniorExecutor.is_allowed_for_slot(SlotId::CarbonOrchestrator));
+        assert!(AgentRole::IndependentReviewer.is_allowed_for_slot(SlotId::CarbonOrchestrator));
+        assert!(AgentRole::Tester.is_allowed_for_slot(SlotId::CarbonOrchestrator));
+        assert!(AgentRole::Debugger.is_allowed_for_slot(SlotId::CarbonOrchestrator));
+        let legacy_carbon_orch = PersistedSlotRecord {
+            slot_id: "carbon_orchestrator".into(),
+            provider: "agy".into(),
+            selected_session_id: "c-orch-1".into(),
+            selected_session_title: "CarbonOrch".into(),
+            requested_model: "gemini-pro-orchestrator".into(),
+            requested_effort: String::new(),
+            observed_model: String::new(),
+            observed_effort: String::new(),
+            workspace_path: ".".into(),
+            assigned_role: "senior_executor".into(),
+            operation_state: "idle".into(),
+            session_generation: 1,
+            current_assignment: String::new(),
+            last_operation_id: String::new(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        let cview = AgentSlotRuntimeView::from_persisted(SlotId::CarbonOrchestrator, Some(&legacy_carbon_orch));
+        assert!(cview.assigned_role.is_read_only_role());
+    }
+
+    #[test]
+    fn v4_final_dynamic_helium_post_edit_1to1_and_live_req_change() {
+        let tmp_ws = std::env::temp_dir().join(format!("bridge_v4_final_dyn_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(tmp_ws.join("src")).unwrap();
+        std::fs::write(tmp_ws.join("src/a.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(tmp_ws.join("src/b.js"), "export const b = 1;\n").unwrap();
+        let ws_str = tmp_ws.to_string_lossy().to_string();
+        let db_path = tmp_ws.join("test.sqlite");
+        let rt = RuntimeManager::new(
+            StateStore::open_at(db_path.clone()).expect("open store"),
+            Arc::new(|_| {}),
+        )
+        .expect("runtime new");
+
+        let tid = "TASK-V4F-DYN-01".to_string();
+        let op_impl = "OP-V4F-IMPL-01".to_string();
+        let now = Utc::now().to_rfc3339();
+        let pre_snap = capture_workspace_snapshot(&ws_str, &["src/a.js".into(), "src/b.js".into()]);
+        let pre_json = serde_json::to_string(&pre_snap).unwrap();
+
+        {
+            let mut g = rt.inner.lock().unwrap();
+            let task = OrchestratedTask {
+                task_id: tid.clone(),
+                project_id: "proj-v4f".into(),
+                workspace_path: ws_str.clone(),
+                title: "Implement promo pricing".into(),
+                objective: "Initial requirement A".into(),
+                state: TaskState::InProgress,
+                supervisor_slot: SlotId::Codex,
+                executor_slot: SlotId::Neon,
+                verifier_slot: SlotId::Carbon,
+                target_paths: vec!["src/a.js".into(), "src/b.js".into()],
+                depends_on: vec![],
+                technical_accepted: false,
+                user_accepted: false,
+                reassessment_required: false,
+                reassessment_completed: false,
+                consecutive_revision_failures: 0,
+                blocker_reason: String::new(),
+                verified_digest_json: String::new(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            g.orchestration.tasks.push(task.clone());
+            let _ = rt.store.upsert_orchestrated_task(&task);
+            let op = RuntimeOperation {
+                operation_id: op_impl.clone(),
+                task_id: tid.clone(),
+                assignment_id: String::new(),
+                kind: OperationKind::ImplementChange,
+                slot_id: SlotId::Neon,
+                role: AgentRole::SeniorExecutor,
+                state: OperationState::Running,
+                waiting_reason: None,
+                depends_on_ops: vec![],
+                sequence_order: 1,
+                transport_retries_used: 0,
+                transport_retry_limit: 3,
+                quota_reset_at: String::new(),
+                blocker_reason: String::new(),
+                evidence_summary: String::new(),
+                pre_snapshot_json: pre_json,
+                post_snapshot_json: String::new(),
+                stop_confirmed: false,
+                complexity_level: "medium".into(),
+                target_model: "gemini-4-neon".into(),
+                target_effort: "medium".into(),
+                routing_rationale: String::new(),
+                assembly_mode: String::new(),
+                dispatched_prompt: String::new(),
+                candidate_fingerprint_json: String::new(),
+                step_objective: "Implement pricing".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            g.orchestration.operations.push(op.clone());
+            let _ = rt.store.upsert_orchestration_operation(&op);
+            v4_router::create_delegation_and_initial_context_locked(
+                &mut g,
+                &rt.store,
+                "proj-v4f",
+                &ws_str,
+                &tid,
+                "Initial requirement A",
+                "Initial requirement A",
+                vec!["Passes tests".into()],
+                false,
+                vec![],
+            );
+            g.sync_v4_snapshot();
+        }
+
+        // Simulate executor modifying BOTH files on disk THEN requesting TWO Helium surveys (A and B)!
+        std::fs::write(tmp_ws.join("src/a.js"), "export const a = 2;\n").unwrap();
+        std::fs::write(tmp_ws.join("src/b.js"), "export const b = 2;\n").unwrap();
+        let evidence = concat!(
+            "Updated src/a.js and src/b.js partially, need API spec clarifications.\n",
+            "[BRIDGE_V4_DIRECTIVE] {\"kind\":\"research_request\",\"summary\":\"Check discount cap\",\"body\":\"Does Z8X4K2 cap at 100?\",\"paths\":[\"docs/api_spec.md\"]}\n",
+            "[BRIDGE_V4_DIRECTIVE] {\"kind\":\"research_request\",\"summary\":\"Check rounding rule\",\"body\":\"Round half up or floor?\",\"paths\":[\"docs/api_spec.md\"]}\n",
+            "[BRIDGE_V4_DIRECTIVE] {\"kind\":\"research_request\",\"summary\":\"Check discount cap\",\"body\":\"Does Z8X4K2 cap at 100?\",\"paths\":[\"docs/api_spec.md\"]}\n"
+        );
+        let st = rt
+            .finalize_orchestrated_operation_with_zero_change_gate(
+                &op_impl,
+                "att-1",
+                TurnEndKind::Completed,
+                evidence.to_string(),
+                None,
+                None,
+                true,
+                None,
+            )
+            .expect("finalize post-edit research request");
+        // Must re-queue executor behind Helium ops (NOT Blocked by zero_change_gate, NOT Completed)!
+        assert_eq!(st, OperationState::Queued);
+
+        let (h_ops, req_msgs, cp_dirty) = {
+            let g = rt.inner.lock().unwrap();
+            let hops: Vec<RuntimeOperation> = g
+                .orchestration
+                .operations
+                .iter()
+                .filter(|o| o.operation_id.starts_with("OP-V4F-IMPL-01-HREQ-"))
+                .cloned()
+                .collect();
+            let reqs: Vec<_> = g
+                .v4
+                .agent_messages
+                .iter()
+                .filter(|m| {
+                    m.task_id == tid
+                        && m.kind == crate::orchestration::v4_department::AgentMessageKind::ResearchRequest
+                })
+                .cloned()
+                .collect();
+            let dirty = g
+                .v4
+                .checkpoints
+                .get(&tid)
+                .map(|c| c.dirty_files.clone())
+                .unwrap_or_default();
+            (hops, reqs, dirty)
+        };
+        // Deduplication ensures exactly 2 unique Helium ops (3rd directive duplicated #1)!
+        assert_eq!(h_ops.len(), 2, "expected 2 deduped Helium ops, got {:?}", h_ops.iter().map(|o| &o.operation_id).collect::<Vec<_>>());
+        assert_eq!(cp_dirty.len(), 2, "checkpoint must preserve both dirty modified files");
+        assert!(req_msgs.len() >= 2);
+
+        // Complete ONLY request B (out-of-order!) -> request A MUST stay open (`Queued`)!
+        let op_b = &h_ops[1];
+        let req_b_id = op_b.assembly_mode.strip_prefix("helium_req:").unwrap().to_string();
+        let req_a_id = h_ops[0].assembly_mode.strip_prefix("helium_req:").unwrap().to_string();
+        let _ = rt
+            .finalize_orchestrated_operation_with_zero_change_gate(
+                &op_b.operation_id,
+                "att-hb",
+                TurnEndKind::Completed,
+                "Rounding rule: Math.round(val * 100) / 100".into(),
+                None,
+                None,
+                true,
+                None,
+            )
+            .expect("finalize helium B");
+        {
+            let g = rt.inner.lock().unwrap();
+            let ma = g.v4.agent_messages.iter().find(|m| m.message_id == req_a_id).unwrap();
+            let mb = g.v4.agent_messages.iter().find(|m| m.message_id == req_b_id).unwrap();
+            assert_eq!(mb.delivery_state, crate::orchestration::v4_department::MessageDeliveryState::Handled);
+            assert_ne!(ma.delivery_state, crate::orchestration::v4_department::MessageDeliveryState::Handled, "Completing B must NOT mark A Handled!");
+            let res_b = g.v4.agent_messages.iter().find(|m| {
+                m.kind == crate::orchestration::v4_department::AgentMessageKind::ResearchResult
+                    && m.reply_to == req_b_id
+                    && m.correlation_id == req_b_id
+            });
+            assert!(res_b.is_some(), "ResearchResult must carry exact reply_to & correlation_id");
+        }
+
+        // Now apply a live requirement change (`LIVE-07`) -> request A becomes `Stale` & queued op A is `Cancelled`!
+        let (req_v, ctx_r, stale_n, cancelled_n) = rt
+            .v4_apply_live_requirement_change(&tid, "Updated requirement B: subtotal >= 100", vec!["New criterion B".into()])
+            .expect("live req change");
+        assert_eq!(req_v, 2);
+        assert!(ctx_r >= 2);
+        assert!(stale_n >= 1);
+        assert_eq!(cancelled_n, 1);
+        {
+            let g = rt.inner.lock().unwrap();
+            let ma = g.v4.agent_messages.iter().find(|m| m.message_id == req_a_id).unwrap();
+            assert_eq!(ma.delivery_state, crate::orchestration::v4_department::MessageDeliveryState::Stale);
+            let oa = g.orchestration.operation(&h_ops[0].operation_id).unwrap();
+            assert_eq!(oa.state, OperationState::Cancelled);
+            // P1-1 regression: parent op must NOT keep cancelled stale helium_req op in `depends_on_ops`!
+            let parent_op = g.orchestration.operation(&op_impl).unwrap();
+            assert!(
+                !parent_op.depends_on_ops.contains(&h_ops[0].operation_id),
+                "Cancelled stale helium_req op must be stripped from parent depends_on_ops to prevent deadlock!"
+            );
+            let t = g.orchestration.task(&tid).unwrap();
+            assert_eq!(t.objective, "Updated requirement B: subtotal >= 100");
+        }
+
+        // P1-2 regression: `v4_apply_live_requirement_change` must NEVER clear an existing `Blocked` gate!
+        {
+            let mut g = rt.inner.lock().unwrap();
+            if let Some(op_m) = g.orchestration.operation_mut(&op_impl) {
+                op_m.state = OperationState::Blocked;
+                op_m.blocker_reason = "Unresolved DA3 permission hold".into();
+            }
+            if let Some(t_m) = g.orchestration.task_mut(&tid) {
+                t_m.state = TaskState::Blocked;
+                t_m.blocker_reason = "Unresolved DA3 permission hold".into();
+            }
+        }
+        let _ = rt
+            .v4_apply_live_requirement_change(&tid, "Updated requirement C: keep blocked hold", vec!["C".into()])
+            .expect("req change while blocked");
+        {
+            let g = rt.inner.lock().unwrap();
+            assert_eq!(g.orchestration.operation(&op_impl).unwrap().state, OperationState::Blocked, "Blocked op must NOT auto-clear on requirement edit");
+            assert_eq!(g.orchestration.task(&tid).unwrap().state, TaskState::Blocked, "Blocked task must NOT auto-clear on requirement edit");
+            assert_eq!(g.orchestration.task(&tid).unwrap().blocker_reason, "Unresolved DA3 permission hold");
+        }
+
+        // Verify LIVE-07 in-flight `[REQ_CHANGE_REQUEUE]` cancellation re-queues (NOT `Cancelled`)
+        // and keeps `task.state == TaskState::InProgress`!
+        {
+            let mut g = rt.inner.lock().unwrap();
+            if let Some(op_m) = g.orchestration.operation_mut(&op_impl) {
+                op_m.state = OperationState::Running;
+                op_m.blocker_reason = "[REQ_CHANGE_REQUEUE] Đang dừng an toàn để cập nhật theo REQ v2.".into();
+            }
+            if let Some(t_m) = g.orchestration.task_mut(&tid) {
+                t_m.state = TaskState::InProgress;
+            }
+        }
+        let st_requeue = rt
+            .finalize_orchestrated_operation_with_zero_change_gate(
+                &op_impl,
+                "att-cancel-req",
+                TurnEndKind::Cancelled,
+                String::new(),
+                None,
+                None,
+                true,
+                None,
+            )
+            .expect("finalize req-change cancelled turn");
+        assert_eq!(st_requeue, OperationState::Queued, "REQ_CHANGE_REQUEUE must transition Cancelled -> Queued");
+        {
+            let g = rt.inner.lock().unwrap();
+            let op_m = g.orchestration.operation(&op_impl).unwrap();
+            assert!(!op_m.blocker_reason.starts_with("[REQ_CHANGE_REQUEUE]"), "sentinel prefix must be stripped after requeue");
+            let t_m = g.orchestration.task(&tid).unwrap();
+            assert_eq!(t_m.state, TaskState::InProgress);
+        }
 
         rt.shutdown_all();
         let _ = std::fs::remove_dir_all(&tmp_ws);

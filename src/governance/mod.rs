@@ -205,12 +205,12 @@ impl AgentRole {
             SlotId::Hydrogen | SlotId::Neon | SlotId::Flexible => {
                 self != AgentRole::ChiefSupervisor
             }
-            // V4.0 R04: Both Helium (`Agent6`) and Carbon are strictly read-only for product source.
-            SlotId::Agent6 | SlotId::Carbon => {
+            // V4.0 R04 + P1: Helium (`Agent6`), Carbon, AND CarbonOrchestrator are strictly read-only for product source.
+            SlotId::Agent6 | SlotId::Carbon | SlotId::CarbonOrchestrator => {
                 self.is_read_only_role() && self != AgentRole::ChiefSupervisor
             }
-            // V3.1 Orchestrators hold scoped recovery/verification roles only (never ChiefSupervisor).
-            SlotId::NeonOrchestrator | SlotId::CarbonOrchestrator => {
+            // V3.1 NeonOrchestrator holds scoped write/recovery roles only (never ChiefSupervisor).
+            SlotId::NeonOrchestrator => {
                 self != AgentRole::ChiefSupervisor
             }
         }

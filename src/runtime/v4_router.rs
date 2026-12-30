@@ -670,7 +670,22 @@ pub(crate) fn build_and_deliver_context_block_locked(
     {
         if m.kind == AgentMessageKind::ResearchResult {
             inputs.push(m.message_id.clone());
-            let fact = format!("Helium: {}", m.summary.trim());
+            let body_excerpt: String = m
+                .body
+                .trim()
+                .chars()
+                .take(600)
+                .collect();
+            let reply_tag = if m.reply_to.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" [reply_to={}]", m.reply_to.trim())
+            };
+            let fact = if !body_excerpt.is_empty() && body_excerpt != m.summary.trim() {
+                format!("Helium{}: {} — {}", reply_tag, m.summary.trim(), body_excerpt)
+            } else {
+                format!("Helium{}: {}", reply_tag, m.summary.trim())
+            };
             if !verified_facts.iter().any(|x| x == &fact) {
                 verified_facts.push(fact);
             }
@@ -1853,23 +1868,324 @@ impl RuntimeManager {
         Ok(())
     }
 
-    /// Triggers a read-only security/logic audit request via Sol + Carbon (§10.2 Q03).
+    /// V4.0 §5 P1 (`LIVE-07`): Live requirement change while a workflow is active.
+    /// - Preserves verbatim new user text in `RequirementVersionRecord` (marking previous version superseded).
+    /// - Bumps `requirements_revision` & `context_revision`.
+    /// - Invalidates context ACKs for this task so agents never continue on stale requirements.
+    /// - Marks older open `ResearchRequest`s `Stale` and cancels queued stale `helium_req:` ops.
+    /// - Keeps completed prefix tasks untouched; updates active task objective & re-queues impacted op.
+    /// - Cross-checks live Git HEAD/dirty files and saves a `StructuredCheckpoint`.
+    pub fn v4_apply_live_requirement_change(
+        &self,
+        task_id: &str,
+        new_requirement_text: &str,
+        acceptance_criteria: Vec<String>,
+    ) -> Result<(u64, u64, usize, usize), String> {
+        let trimmed = new_requirement_text.trim();
+        if trimmed.is_empty() {
+            return Err("Nội dung yêu cầu mới không được để trống.".into());
+        }
+        let now = Utc::now().to_rfc3339();
+        let ws_path = {
+            let g = self.inner.lock().unwrap();
+            let t = g
+                .orchestration
+                .task(task_id)
+                .ok_or_else(|| format!("Không tìm thấy tác vụ '{}'.", task_id))?;
+            t.workspace_path.clone()
+        };
+        // Live Git probe strictly outside `self.inner` mutex!
+        let (repo_head, dirty_files) = probe_live_git_repo_state(&ws_path);
+
+        let (new_req_ver, new_ctx_rev, stale_reqs, cancelled_ops, cancel_in_flight_slot) = {
+            let mut g = self.inner.lock().unwrap();
+            let (project_id, task_title) = {
+                let t = g
+                    .orchestration
+                    .task_mut(task_id)
+                    .ok_or_else(|| format!("Không tìm thấy tác vụ '{}'.", task_id))?;
+                if matches!(t.state, crate::orchestration::TaskState::Completed | crate::orchestration::TaskState::Accepted) {
+                    return Err("Bước này đã hoàn thành/nghiệm thu — không sửa ngược yêu cầu đã chốt.".into());
+                }
+                t.objective = trimmed.to_string();
+                t.updated_at = now.clone();
+                let tc = t.clone();
+                let _ = self.store.upsert_orchestrated_task(&tc);
+                (t.project_id.clone(), t.title.clone())
+            };
+
+            let prev_ver = g.v4.latest_requirement_version(task_id);
+            let next_ver = prev_ver + 1;
+            for r in &mut g.v4.requirements {
+                if r.workflow_id == task_id && r.version == prev_ver && r.superseded_by_version.is_none() {
+                    r.superseded_by_version = Some(next_ver);
+                    let rc = r.clone();
+                    let _ = self.store.upsert_v4_requirement(&rc);
+                }
+            }
+            let summary: String = trimmed.lines().next().unwrap_or(trimmed).chars().take(180).collect();
+            let criteria = if acceptance_criteria.is_empty() {
+                vec![summary.clone()]
+            } else {
+                acceptance_criteria
+            };
+            let req_rec = RequirementVersionRecord {
+                req_id: format!("REQ-{}-V{}", task_id, next_ver),
+                project_id: project_id.clone(),
+                workflow_id: task_id.to_string(),
+                version: next_ver,
+                verbatim_user_text: trimmed.to_string(),
+                summary: summary.clone(),
+                must_follow_ids: vec![format!("REQ-{}-V{}", task_id, next_ver)],
+                acceptance_criteria: criteria.clone(),
+                superseded_by_version: None,
+                source_message_id: String::new(),
+                created_at: now.clone(),
+            };
+            let _ = self.store.upsert_v4_requirement(&req_rec);
+            g.v4.requirements.push(req_rec);
+
+            let ctx_rev = g.v4.next_context_revision(task_id);
+
+            // Invalidate ACKs for this task so next turn strictly receives updated Context Delta/Full!
+            let prefix = format!("{}|", task_id);
+            g.v4.context_acks.retain(|k, _| !k.starts_with(&prefix));
+
+            // Mark older open `ResearchRequest`s as `Stale` (never delete history!).
+            let mut stale_ids = Vec::new();
+            for m in &mut g.v4.agent_messages {
+                if m.task_id == task_id
+                    && m.kind == AgentMessageKind::ResearchRequest
+                    && m.context_revision < ctx_rev
+                    && !matches!(
+                        m.delivery_state,
+                        MessageDeliveryState::Handled | MessageDeliveryState::Stale | MessageDeliveryState::Failed
+                    )
+                {
+                    m.delivery_state = MessageDeliveryState::Stale;
+                    m.handled_at = now.clone();
+                    stale_ids.push(m.message_id.clone());
+                    let mc = m.clone();
+                    let _ = self.store.update_v4_agent_message(&mc);
+                }
+            }
+
+            // Cancel queued stale `helium_req:` ops and flag impacted active op for safe re-queue.
+            let mut cancelled_stale_ops = 0usize;
+            let mut cancelled_hreq_ids: Vec<String> = Vec::new();
+            let mut active_slot_to_interrupt: Option<SlotId> = None;
+            for op in &mut g.orchestration.operations {
+                if op.task_id != task_id {
+                    continue;
+                }
+                if let Some(req_id) = op
+                    .assembly_mode
+                    .split(';')
+                    .find_map(|p| p.strip_prefix("helium_req:"))
+                {
+                    if stale_ids.iter().any(|s| s == req_id)
+                        && op.state == crate::orchestration::OperationState::Queued
+                    {
+                        op.state = crate::orchestration::OperationState::Cancelled;
+                        op.stop_confirmed = true;
+                        op.blocker_reason = format!("Yêu cầu khảo sát cũ đã lỗi thời sau REQ v{}.", next_ver);
+                        op.updated_at = now.clone();
+                        cancelled_hreq_ids.push(op.operation_id.clone());
+                        let oc = op.clone();
+                        let _ = self.store.upsert_orchestration_operation(&oc);
+                        cancelled_stale_ops += 1;
+                    }
+                    continue;
+                }
+                if op.state.is_in_flight() {
+                    active_slot_to_interrupt = Some(op.slot_id);
+                    op.blocker_reason = format!(
+                        "[REQ_CHANGE_REQUEUE] Đang dừng an toàn để cập nhật theo yêu cầu mới (REQ v{}, CTX R{}).",
+                        next_ver, ctx_rev
+                    );
+                    op.updated_at = now.clone();
+                    let oc = op.clone();
+                    let _ = self.store.upsert_orchestration_operation(&oc);
+                } else if op.state == crate::orchestration::OperationState::Queued {
+                    op.blocker_reason = format!("Cần thực hiện theo yêu cầu mới (REQ v{}, CTX R{}).", next_ver, ctx_rev);
+                    op.updated_at = now.clone();
+                    let oc = op.clone();
+                    let _ = self.store.upsert_orchestration_operation(&oc);
+                }
+                // P1-2: NEVER unconditionally clear `OperationState::Blocked` or `TaskState::Blocked`!
+                // Unresolved DA3/permission/escalation/quota holds require explicit user resolution.
+            }
+            // P1-1: Strip cancelled stale `helium_req:` op IDs from sibling `depends_on_ops`
+            // so parent executor ops never deadlock waiting for a Cancelled operation.
+            if !cancelled_hreq_ids.is_empty() {
+                for op in &mut g.orchestration.operations {
+                    if op.task_id != task_id {
+                        continue;
+                    }
+                    let before_len = op.depends_on_ops.len();
+                    op.depends_on_ops.retain(|d| !cancelled_hreq_ids.contains(d));
+                    if op.depends_on_ops.len() != before_len {
+                        op.updated_at = now.clone();
+                        let oc = op.clone();
+                        let _ = self.store.upsert_orchestration_operation(&oc);
+                    }
+                }
+            }
+
+            // Save authoritative ContextPackage & StructuredCheckpoint reflecting live Git state.
+            let pkg = ContextPackage {
+                context_id: format!("CTX-{}-R{}", task_id, ctx_rev),
+                project_id: project_id.clone(),
+                workflow_id: task_id.to_string(),
+                step_id: "requirement_change".to_string(),
+                attempt_id: String::new(),
+                actor: DepartmentRole::Sol,
+                context_revision: ctx_rev,
+                plan_revision: g.snapshot.v31.current_plan_version(task_id) as u64,
+                requirements_revision: next_ver,
+                objective: trimmed.to_string(),
+                must_follow: vec![format!("REQ-{}-V{}", task_id, next_ver)],
+                acceptance_criteria: criteria,
+                repo_state: RepoContextState {
+                    workspace_id: normalize_canonical_key(&ws_path),
+                    head: repo_head.clone(),
+                    dirty_diff_ref: String::new(),
+                    dirty_files: dirty_files.clone(),
+                },
+                grants: g
+                    .v4
+                    .active_delegation_for_task(task_id, Utc::now().timestamp_millis())
+                    .map(|d| vec![d.delegation_id.clone()])
+                    .unwrap_or_default(),
+                inputs: vec![],
+                verified_facts: vec![format!(
+                    "Yêu cầu cập nhật từ người dùng (v{} -> v{}): {}",
+                    prev_ver, next_ver, summary
+                )],
+                open_questions: vec![],
+                previous_progress: String::new(),
+                blockers: vec![],
+                next_action: format!(
+                    "Áp dụng Context Delta v{} cho bước '{}' và để Carbon kiểm chứng theo tiêu chí mới nhất.",
+                    next_ver, task_title
+                ),
+                expected_outputs: vec!["diff".into(), "tests".into(), "report".into()],
+                attachment_refs: g.v4.task_attachments.get(task_id).cloned().unwrap_or_default(),
+                created_at: now.clone(),
+            };
+            let _ = self.store.save_v4_context_package(&pkg);
+            g.v4.context_packages.insert(0, pkg);
+
+            let cp = StructuredCheckpoint {
+                checkpoint_id: format!("CPV4-REQ-{}-{}", task_id, &Uuid::new_v4().simple().to_string()[..8]),
+                workflow_id: task_id.to_string(),
+                step_id: "requirement_change".to_string(),
+                attempt_id: String::new(),
+                actor: DepartmentRole::User,
+                session_id: String::new(),
+                context_revision: ctx_rev,
+                plan_revision: g.snapshot.v31.current_plan_version(task_id) as u64,
+                requirements_revision: next_ver,
+                repo_head,
+                dirty_files,
+                grant_id: g
+                    .v4
+                    .active_delegation_for_task(task_id, Utc::now().timestamp_millis())
+                    .map(|d| d.delegation_id.clone()),
+                write_lease_active: false,
+                completed_summary: format!(
+                    "Cập nhật yêu cầu sống v{} -> v{} (CTX R{}), vô hiệu hóa {} khảo sát cũ, hủy {} lượt chờ.",
+                    prev_ver,
+                    next_ver,
+                    ctx_rev,
+                    stale_ids.len(),
+                    cancelled_stale_ops
+                ),
+                known_gaps: vec![],
+                blockers: vec![],
+                next_action: "Gửi Context Delta ở lượt kế tiếp; chưa đánh dấu ACK cho tới khi runtime xác nhận.".into(),
+                updated_at: now.clone(),
+            };
+            save_checkpoint_locked(&mut g, &self.store, cp);
+
+            // Record notice envelope so Sol/executors see the exact requirement delta!
+            let env = AgentMessageEnvelope {
+                message_id: format!("MSG-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                idempotency_key: format!("req_change:{}:v{}", task_id, next_ver),
+                schema_version: 4,
+                project_id,
+                task_id: task_id.to_string(),
+                stage_id: String::new(),
+                step_id: "requirement_change".to_string(),
+                attempt_id: String::new(),
+                sender: DepartmentRole::User,
+                recipient: DepartmentRole::Sol,
+                sender_session_id: String::new(),
+                thread_id: task_id.to_string(),
+                reply_to: String::new(),
+                correlation_id: format!("REQ-{}-V{}", task_id, next_ver),
+                kind: AgentMessageKind::ContextUpdate,
+                summary: format!("Thay đổi yêu cầu (v{}): {}", next_ver, summary),
+                body: trimmed.to_string(),
+                refs: vec![],
+                context_revision: ctx_rev,
+                plan_revision: g.snapshot.v31.current_plan_version(task_id) as u64,
+                code_revision: String::new(),
+                grant_id: String::new(),
+                sent_at: now,
+                delivery_state: MessageDeliveryState::Queued,
+                received_at: String::new(),
+                handled_at: String::new(),
+                priority: 1,
+            };
+            record_agent_message_locked(&mut g, &self.store, env);
+            g.sync_v4_snapshot();
+            g.sync_orchestration_snapshot();
+            g.push_event(
+                "V4-REQ-CHANGE",
+                "Context",
+                format!(
+                    "REQ v{} / CTX R{} cho {} (stale_reqs={}, cancelled_ops={}).",
+                    next_ver,
+                    ctx_rev,
+                    task_id,
+                    stale_ids.len(),
+                    cancelled_stale_ops
+                ),
+                "Updated",
+            );
+            (next_ver, ctx_rev, stale_ids.len(), cancelled_stale_ops, active_slot_to_interrupt)
+        };
+        if let Some(slot_id) = cancel_in_flight_slot {
+            self.cancel_active_turn(slot_id);
+        }
+        self.emit();
+        Ok((new_req_ver, new_ctx_rev, stale_reqs, cancelled_ops))
+    }
+
+    /// Triggers a read-only security/logic audit via Carbon (`LIVE-21`, §10.2 Q03).
+    /// When Carbon is connected & idle in live runtime, actually dispatches the read-only audit turn!
     pub fn v4_queue_security_audit(&self, task_id: &str, scope_note: &str) -> Result<String, String> {
         let now = Utc::now().to_rfc3339();
         let msg_id = format!("MSG-{}", &Uuid::new_v4().simple().to_string()[..12]);
-        {
+        let (ws_path, can_dispatch_carbon) = {
             let mut g = self.inner.lock().unwrap();
-            let project_id = g
+            let (project_id, ws) = g
                 .orchestration
                 .task(task_id)
-                .map(|t| t.project_id.clone())
+                .map(|t| (t.project_id.clone(), t.workspace_path.clone()))
                 .unwrap_or_else(|| {
                     g.snapshot
                         .registered_projects
                         .first()
-                        .map(|p| p.project_id.clone())
+                        .map(|p| (p.project_id.clone(), p.workspace_path.clone()))
                         .unwrap_or_default()
                 });
+            let c_slot = g.snapshot.slot(SlotId::Carbon);
+            let dispatchable = c_slot.connection_state
+                == crate::runtime::SlotConnectionState::Connected
+                && c_slot.operation_state == crate::SlotOperationState::Idle
+                && !ws.trim().is_empty();
             let env = AgentMessageEnvelope {
                 message_id: msg_id.clone(),
                 idempotency_key: format!("audit:{}:{}", task_id, msg_id),
@@ -1896,14 +2212,48 @@ impl RuntimeManager {
                 plan_revision: 0,
                 code_revision: String::new(),
                 grant_id: String::new(),
-                sent_at: now,
-                delivery_state: MessageDeliveryState::Queued,
+                sent_at: now.clone(),
+                delivery_state: if dispatchable && !cfg!(test) {
+                    MessageDeliveryState::Dispatched
+                } else {
+                    MessageDeliveryState::Queued
+                },
                 received_at: String::new(),
                 handled_at: String::new(),
                 priority: 3,
             };
             record_agent_message_locked(&mut g, &self.store, env);
+            (ws, dispatchable)
+        };
+        #[cfg(not(test))]
+        if can_dispatch_carbon {
+            let prompt = format!(
+                "[KIỂM TRA BẢO MẬT / LOGIC CHỈ ĐỌC · {} · {}]\n\
+                 Tuyệt đối KHÔNG sửa mã nguồn sản phẩm, KHÔNG commit/push.\n\
+                 Phạm vi kiểm tra: {}\n\
+                 Hãy kiểm tra trực tiếp mã nguồn trong workspace và trả báo cáo ngắn gọn gồm: \
+                 (1) phát hiện P0/P1/P2 kèm file:dòng nếu có, (2) bằng chứng đã kiểm tra, \
+                 (3) dòng kết luận cuối cùng `VERDICT: PASS|PASS_WITH_NOTES|FAIL`.",
+                msg_id,
+                if task_id.is_empty() { "workspace" } else { task_id },
+                scope_note
+            );
+            if let Err(err) = self.send_message(SlotId::Carbon, prompt, &ws_path) {
+                let mut g = self.inner.lock().unwrap();
+                if let Some(m) = g.v4.agent_messages.iter_mut().find(|m| m.message_id == msg_id) {
+                    m.delivery_state = MessageDeliveryState::Failed;
+                    m.handled_at = Utc::now().to_rfc3339();
+                    let mc = m.clone();
+                    let _ = self.store.update_v4_agent_message(&mc);
+                }
+                g.sync_v4_snapshot();
+                drop(g);
+                self.emit();
+                return Err(err);
+            }
         }
+        #[cfg(test)]
+        let _ = (ws_path, can_dispatch_carbon);
         self.emit();
         Ok(msg_id)
     }

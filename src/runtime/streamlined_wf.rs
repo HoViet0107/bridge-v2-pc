@@ -6219,6 +6219,60 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
             return Err(self.record_streamlined_commit_error(&target_tid, err));
         }
 
+        // V4.0 §2 P0 & §10: Verify an isolated ephemeral `gpt-6-luna` (`low`) commit session
+        // strictly separate from coordinator `gpt-6.2-sol` (zero fallback; fail-closed to WaitingCommit).
+        #[cfg(not(test))]
+        let luna_verified: Option<(String, String, String)> = {
+            let ws_c = ws_path.clone();
+            let files_c = designated_files.clone();
+            let msg_c = commit_msg.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.tokio_rt.handle().spawn(async move {
+                let res = crate::adapters::codex::CodexConnection::verify_isolated_luna_commit_session(
+                    &ws_c,
+                    &files_c,
+                    &msg_c,
+                )
+                .await;
+                let _ = tx.send(res);
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(75)) {
+                Ok(Ok(info)) => Some(info),
+                Ok(Err(err)) => {
+                    {
+                        let mut g = self.inner.lock().unwrap();
+                        g.snapshot.v31.code_preservation.insert(
+                            target_tid.clone(),
+                            crate::orchestration::v31_hardening::CodePreservationStatus::WaitingCommit,
+                        );
+                        g.sync_orchestration_snapshot();
+                    }
+                    drop(_ws_guard);
+                    return Err(self.record_streamlined_commit_error(
+                        &target_tid,
+                        format!("Chờ lưu phiên bản — {}", err),
+                    ));
+                }
+                Err(_) => {
+                    {
+                        let mut g = self.inner.lock().unwrap();
+                        g.snapshot.v31.code_preservation.insert(
+                            target_tid.clone(),
+                            crate::orchestration::v31_hardening::CodePreservationStatus::WaitingCommit,
+                        );
+                        g.sync_orchestration_snapshot();
+                    }
+                    drop(_ws_guard);
+                    return Err(self.record_streamlined_commit_error(
+                        &target_tid,
+                        "Chờ lưu phiên bản — quá thời gian xác minh phiên cô lập gpt-6-luna (low).".into(),
+                    ));
+                }
+            }
+        };
+        #[cfg(test)]
+        let luna_verified: Option<(String, String, String)> = None;
+
         let commit_sha = match execute_selective_designated_git_commit(
             Path::new(ws_path.trim()),
             &designated_files,
@@ -6238,6 +6292,17 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
         refresh_workspace_git_snapshot_now(&ws_path);
         {
             let mut g = self.inner.lock().unwrap();
+            if let Some((ref ltid, ref lmodel, ref leffort)) = luna_verified {
+                g.push_event(
+                    "LUNA-COMMIT-VERIFIED",
+                    "Luna Commit",
+                    format!(
+                        "Commit {} đã qua phiên cô lập {} (model={}, effort={}) cho {}.",
+                        short_sha, ltid, lmodel, leffort, target_tid
+                    ),
+                    "Verified",
+                );
+            }
             for gid in &group_step_ids {
                 g.snapshot.streamlined.commit_errors.remove(gid);
                 g.snapshot
@@ -6273,17 +6338,28 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
             "pc_or_web",
             Utc::now().timestamp_millis(),
         );
+        let luna_audit_tag = match &luna_verified {
+            Some((ltid, lmodel, leffort)) => {
+                format!(" [luna_session={}, model={}, effort={}]", ltid, lmodel, leffort)
+            }
+            None => String::new(),
+        };
+        let luna_actor_session = luna_verified
+            .as_ref()
+            .map(|(ltid, _, _)| ltid.as_str())
+            .unwrap_or("");
         self.v31_record_project_context_event(
             &ws_path,
             "workflow_milestone",
             "bridge",
-            "",
+            luna_actor_session,
             "Luna Commit",
             "",
             &format!(
-                "Luna đã commit cục bộ {} tệp (commit {}) cho {}: {}",
+                "Luna đã commit cục bộ {} tệp (commit {}){} cho {}: {}",
                 designated_files.len(),
                 short_sha,
+                luna_audit_tag,
                 target_tid,
                 commit_msg
             ),
