@@ -1091,7 +1091,12 @@ impl RuntimeInner {
             pending_user_escalation_reasons: HashMap::new(),
             in_turn_da3_escalated_ops: HashSet::new(),
             auto_da2_postblock_attempts: HashMap::new(),
-            model_reroute_recoveries: HashMap::new(),
+            model_reroute_recoveries: store
+                .get_app_setting("v4_model_reroute_recoveries_json")
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<HashMap<String, u8>>(&raw).ok())
+                .unwrap_or_default(),
             delegation_pending_ops: HashSet::new(),
             dispatched_delegation_keys: HashSet::new(),
             v4: v4_state,
@@ -11531,9 +11536,24 @@ impl OrchestrationRuntimeCtx {
                     .as_deref()
                     .is_some_and(|e| e.starts_with("[MODEL_REROUTED]"));
             let can_retry_model_reroute = if is_model_rerouted_abort {
-                let used = g.model_reroute_recoveries.entry(op_id.to_string()).or_insert(0);
-                if *used < 1 {
-                    *used += 1;
+                let new_used = {
+                    let used = g.model_reroute_recoveries.entry(op_id.to_string()).or_insert(0);
+                    if *used < 1 {
+                        *used += 1;
+                        Some(*used)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(keep_val) = new_used {
+                    // V4.0 P2-03: Persist bounded reroute recovery count across Bridge restarts!
+                    if g.model_reroute_recoveries.len() > 200 {
+                        g.model_reroute_recoveries.clear();
+                        g.model_reroute_recoveries.insert(op_id.to_string(), keep_val);
+                    }
+                    if let Ok(json_s) = serde_json::to_string(&g.model_reroute_recoveries) {
+                        let _ = self.store.set_app_setting("v4_model_reroute_recoveries_json", &json_s);
+                    }
                     true
                 } else {
                     false
@@ -11627,7 +11647,7 @@ impl OrchestrationRuntimeCtx {
             }
 
             // Update operation entity
-            let op_rec = {
+            let mut op_rec = {
                 let lang_vi = g
                     .snapshot
                     .app_settings
@@ -11889,7 +11909,7 @@ impl OrchestrationRuntimeCtx {
             let mut artifact_for_store: Option<ArtifactRegistryRecord> = None;
 
             let reassess_threshold = g.snapshot.app_settings.reassessment_failure_threshold;
-            let task_rec = {
+            let mut task_rec = {
                 // Priority 1: Structured fenced JSON `bridge-scope-request`
                 // Priority 2: Strict legacy-report explicit proposal (ONLY when report explicitly proposes
                 //             editing/adding out-of-scope file(s); passive citation paths are NEVER extracted).
@@ -12433,60 +12453,110 @@ impl OrchestrationRuntimeCtx {
                         "failed",
                     );
                     updated_fail
-                } else if let Some(task) = g.orchestration.task_mut(&task_id) {
-                    match op_rec.state {
-                        OperationState::Completed => {
-                            match op_rec.kind {
-                                OperationKind::ImplementChange
-                                | OperationKind::ReviseImplementation => {
-                                    task.state = TaskState::WaitingVerification;
-                                    // New edits invalidate any prior verified digest until IndependentVerification passes!
-                                    task.verified_digest_json.clear();
-                                }
-                                OperationKind::IndependentVerification => {
-                                    task.state = TaskState::WaitingTechnicalAcceptance;
-                                    if !finalized_candidate_json.is_empty() {
-                                        task.verified_digest_json = finalized_candidate_json.clone();
+                } else {
+                    // V4.0 P1-02: Evaluate canonical technical acceptance gate & resolve blockers on
+                    // genuine IndependentVerification PASS before mutably borrowing `task`.
+                    if op_rec.state == OperationState::Completed
+                        && op_rec.kind == OperationKind::IndependentVerification
+                    {
+                        v4_router::resolve_open_blockers_on_verified_pass_locked(
+                            &mut g,
+                            &self.store,
+                            &task_id,
+                        );
+                    }
+                    let tech_accept_gate = if op_rec.state == OperationState::Completed
+                        && op_rec.kind == OperationKind::TechnicalReview
+                    {
+                        v4_router::can_grant_technical_acceptance_locked(&g, &task_id)
+                    } else {
+                        Ok(())
+                    };
+                    let mut blocked_tech_accept_msg: Option<String> = None;
+                    let res_task = if let Some(task) = g.orchestration.task_mut(&task_id) {
+                        match op_rec.state {
+                            OperationState::Completed => {
+                                match op_rec.kind {
+                                    OperationKind::ImplementChange
+                                    | OperationKind::ReviseImplementation => {
+                                        task.state = TaskState::WaitingVerification;
+                                        // New edits invalidate any prior verified digest until IndependentVerification passes!
+                                        task.verified_digest_json.clear();
+                                        task.blocker_reason.clear();
                                     }
-                                }
-                                OperationKind::TechnicalReview => {
-                                    task.technical_accepted = true;
-                                    // Technical Acceptance != User Acceptance; Accepted != Completed!
-                                    task.state = TaskState::Accepted;
-                                    if !finalized_candidate_json.is_empty() {
-                                        task.verified_digest_json = finalized_candidate_json.clone();
+                                    OperationKind::IndependentVerification => {
+                                        task.state = TaskState::WaitingTechnicalAcceptance;
+                                        if !finalized_candidate_json.is_empty() {
+                                            task.verified_digest_json = finalized_candidate_json.clone();
+                                        }
+                                        task.blocker_reason.clear();
                                     }
-                                }
-                                _ => {
-                                    task.state = TaskState::InProgress;
+                                    OperationKind::TechnicalReview => {
+                                        match tech_accept_gate {
+                                            Ok(()) => {
+                                                task.technical_accepted = true;
+                                                // Technical Acceptance != User Acceptance; Accepted != Completed!
+                                                task.state = TaskState::Accepted;
+                                                if !finalized_candidate_json.is_empty() {
+                                                    task.verified_digest_json = finalized_candidate_json.clone();
+                                                }
+                                                task.blocker_reason.clear();
+                                            }
+                                            Err(reason) => {
+                                                task.technical_accepted = false;
+                                                task.state = TaskState::Blocked;
+                                                task.verified_digest_json.clear();
+                                                task.blocker_reason = format!(
+                                                    "Đã ghi nhận báo cáo chẩn đoán nhưng chưa đạt nghiệm thu kỹ thuật — {}",
+                                                    reason
+                                                );
+                                                blocked_tech_accept_msg = Some(reason);
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        task.state = TaskState::InProgress;
+                                        task.blocker_reason.clear();
+                                    }
                                 }
                             }
-                            task.blocker_reason.clear();
+                            OperationState::Waiting
+                                if op_rec.waiting_reason == Some(WaitingReason::WaitingQuota) =>
+                            {
+                                task.state = TaskState::SuspendedQuota;
+                                task.blocker_reason = op_rec.blocker_reason.clone();
+                            }
+                            OperationState::Cancelled => {
+                                task.state = TaskState::Cancelled;
+                                task.blocker_reason = op_rec.blocker_reason.clone();
+                            }
+                            OperationState::Failed => {
+                                task.state = TaskState::Failed;
+                                task.blocker_reason = op_rec.blocker_reason.clone();
+                            }
+                            OperationState::Unknown | OperationState::Blocked => {
+                                task.state = TaskState::Blocked;
+                                task.blocker_reason = op_rec.blocker_reason.clone();
+                            }
+                            _ => {}
                         }
-                        OperationState::Waiting
-                            if op_rec.waiting_reason == Some(WaitingReason::WaitingQuota) =>
-                        {
-                            task.state = TaskState::SuspendedQuota;
-                            task.blocker_reason = op_rec.blocker_reason.clone();
-                        }
-                        OperationState::Cancelled => {
-                            task.state = TaskState::Cancelled;
-                            task.blocker_reason = op_rec.blocker_reason.clone();
-                        }
-                        OperationState::Failed => {
-                            task.state = TaskState::Failed;
-                            task.blocker_reason = op_rec.blocker_reason.clone();
-                        }
-                        OperationState::Unknown | OperationState::Blocked => {
-                            task.state = TaskState::Blocked;
-                            task.blocker_reason = op_rec.blocker_reason.clone();
-                        }
-                        _ => {}
+                        task.updated_at = now.clone();
+                        Some(task.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = blocked_tech_accept_msg {
+                        g.push_event(
+                            "TECH-ACCEPT-BLOCKED",
+                            "Governance",
+                            format!(
+                                "Chặn nghiệm thu kỹ thuật giả cho '{}': {}",
+                                task_id, reason
+                            ),
+                            "Blocked",
+                        );
                     }
-                    task.updated_at = now.clone();
-                    Some(task.clone())
-                } else {
-                    None
+                    res_task
                 }
             };
 
@@ -12764,6 +12834,7 @@ impl OrchestrationRuntimeCtx {
                     .assembly_mode
                     .split(';')
                     .find_map(|p| p.strip_prefix("helium_req:"))
+                    .map(str::to_string)
                 {
                     let ev_trimmed_h = evidence_summary.trim();
                     let hreq_has_real_findings = !ev_trimmed_h.is_empty()
@@ -12842,16 +12913,27 @@ impl OrchestrationRuntimeCtx {
                                 break;
                             }
                         }
+                        // V4.0 P2-02: Sync survey operation state to Failed (never leave Completed when
+                        // ResearchRequest failed!) and park task Blocked so waiting executor never runs on empty data.
+                        let empty_msg = "Helium kết thúc lượt khảo sát nhưng không trả về nội dung báo cáo thực tế (không gửi boilerplate cho executor).".to_string();
                         if let Some(op_m) = g.orchestration.operation_mut(op_id) {
-                            op_m.blocker_reason =
-                                "Helium kết thúc lượt khảo sát nhưng không trả về nội dung báo cáo thực tế (không gửi boilerplate cho executor)."
-                                    .to_string();
+                            op_m.state = OperationState::Failed;
+                            op_m.blocker_reason = empty_msg.clone();
+                            op_m.updated_at = now.clone();
+                            op_rec = op_m.clone();
+                        }
+                        if let Some(t_m) = g.orchestration.task_mut(&task_id) {
+                            t_m.state = TaskState::Blocked;
+                            t_m.technical_accepted = false;
+                            t_m.blocker_reason = empty_msg;
+                            t_m.updated_at = now.clone();
+                            task_rec = Some(t_m.clone());
                         }
                         g.push_event(
                             "V4-HELIUM-EMPTY",
                             "Research",
                             format!(
-                                "Helium '{}' kết thúc không có báo cáo thực tế cho yêu cầu '{}' (đánh dấu Failed thay vì gửi boilerplate).",
+                                "Helium '{}' kết thúc không có báo cáo thực tế cho yêu cầu '{}' (đánh dấu Failed & tạm dừng executor).",
                                 op_rec.operation_id, target_req_id
                             ),
                             "Failed",
@@ -15585,7 +15667,8 @@ impl OrchestrationRuntimeCtx {
                             let waiting_tech = g
                                 .orchestration
                                 .task(&v_tid)
-                                .is_some_and(|t| t.state == TaskState::WaitingTechnicalAcceptance);
+                                .is_some_and(|t| t.state == TaskState::WaitingTechnicalAcceptance)
+                                && v4_router::can_grant_technical_acceptance_locked(&g, &v_tid).is_ok();
                             if waiting_tech {
                                 let now_tr = Utc::now().to_rfc3339();
                                 let mut retired_trs = Vec::new();
@@ -23144,8 +23227,10 @@ mod tests {
                 "deadbeef",
                 &[],
             );
-            let cu_disp = g.v4.agent_messages.iter().find(|m| m.task_id == task.task_id && m.kind == AgentMessageKind::ContextUpdate && m.context_revision == cr2).unwrap();
+            let cu_disp = g.v4.agent_messages.iter().find(|m| m.task_id == task.task_id && m.kind == AgentMessageKind::ContextUpdate && m.context_revision == cr2 && m.recipient == crate::orchestration::v4_department::DepartmentRole::Neon).unwrap();
             assert_eq!(cu_disp.delivery_state, MessageDeliveryState::Dispatched, "Delivered ContextUpdate must transition Queued -> Dispatched");
+            let cu_sol = g.v4.agent_messages.iter().find(|m| m.task_id == task.task_id && m.kind == AgentMessageKind::ContextUpdate && m.context_revision == cr2 && m.recipient == crate::orchestration::v4_department::DepartmentRole::Sol).unwrap();
+            assert_eq!(cu_sol.delivery_state, MessageDeliveryState::Queued, "Sol ContextUpdate must remain Queued when only Neon received context");
             if let Some(o) = g.orchestration.operation_mut(&op_neon) {
                 o.state = OperationState::Running;
                 o.blocker_reason.clear();
@@ -23167,8 +23252,10 @@ mod tests {
         assert_eq!(st_v2, OperationState::Completed);
         {
             let g = rt.inner.lock().unwrap();
-            let cu_ack = g.v4.agent_messages.iter().find(|m| m.task_id == task.task_id && m.kind == AgentMessageKind::ContextUpdate && m.context_revision == cr2).unwrap();
+            let cu_ack = g.v4.agent_messages.iter().find(|m| m.task_id == task.task_id && m.kind == AgentMessageKind::ContextUpdate && m.context_revision == cr2 && m.recipient == crate::orchestration::v4_department::DepartmentRole::Neon).unwrap();
             assert_eq!(cu_ack.delivery_state, MessageDeliveryState::Acked, "Confirmed completion must transition Dispatched -> Acked");
+            let cu_sol_after = g.v4.agent_messages.iter().find(|m| m.task_id == task.task_id && m.kind == AgentMessageKind::ContextUpdate && m.context_revision == cr2 && m.recipient == crate::orchestration::v4_department::DepartmentRole::Sol).unwrap();
+            assert_eq!(cu_sol_after.delivery_state, MessageDeliveryState::Queued, "Neon ACK must NOT mark Sol ContextUpdate as Acked");
             assert!(!g.v4.context_acks.is_empty(), "ContextAckRecord must be persisted on confirmed completion");
         }
 
@@ -23449,5 +23536,401 @@ mod tests {
         rt.shutdown_all();
         let _ = std::fs::remove_dir_all(&tmp_ws);
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn v4_candidate2_targeted_patch_regression_suite() {
+        use crate::orchestration::v4_department::{
+            AgentMessageEnvelope, AgentMessageKind, DepartmentRole, MessageDeliveryState,
+            StructuredVerdictKind, StructuredVerificationReport,
+        };
+
+        let tmp = std::env::temp_dir().join(format!("bridge_v4_c2_patch_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join("src/app.js"), "export const v = 1;\n").unwrap();
+        let ws = tmp.to_string_lossy().to_string();
+        let db_path = tmp.join("c2_patch.sqlite");
+
+        // --- P2-01: Legacy single-column PK `v4_attachment_manifests` migrates transactionally to `(task_id, attachment_id)` ---
+        {
+            let raw = rusqlite::Connection::open(&db_path).expect("open raw legacy db");
+            raw.execute_batch(
+                "CREATE TABLE v4_attachment_manifests (
+                    attachment_id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    sha256 TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO v4_attachment_manifests (attachment_id, task_id, sha256, payload_json, created_at)
+                VALUES ('att_shared_1', 'TASK-LEGACY-1', 'deadbeef', '{\"image_id\":\"att_shared_1\",\"task_id\":\"TASK-LEGACY-1\"}', '2026-12-30T00:00:00Z');",
+            )
+            .expect("seed legacy table");
+        }
+        let store = StateStore::open_at(db_path.clone()).expect("open & migrate store");
+        // Insert SAME `attachment_id` for a second task — MUST NOT overwrite `TASK-LEGACY-1`!
+        store
+            .upsert_v4_attachment_manifest_json(
+                "att_shared_1",
+                "TASK-NEW-2",
+                "deadbeef",
+                r#"{"image_id":"att_shared_1","task_id":"TASK-NEW-2"}"#,
+                "2026-12-30T00:01:00Z",
+            )
+            .expect("upsert second task manifest");
+        {
+            let raw = rusqlite::Connection::open(&db_path).expect("verify migrated rows");
+            let cnt: i64 = raw
+                .query_row(
+                    "SELECT COUNT(*) FROM v4_attachment_manifests WHERE attachment_id='att_shared_1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cnt, 2, "P2-01: Both tasks must keep independent manifest rows for the same attachment_id");
+        }
+
+        let rt = RuntimeManager::new(store, Arc::new(|_| {})).expect("rt new");
+        let now = Utc::now().to_rfc3339();
+        let tid = "TASK-C2-PATCH-1".to_string();
+        let tid_other = "TASK-C2-OTHER-2".to_string();
+
+        // Seed two tasks + ops
+        let op_ver = "OP-C2-VER-1".to_string();
+        let op_tr = "OP-C2-TR-1".to_string();
+        let op_hreq = "OP-C2-HREQ-1".to_string();
+        let op_rr = "OP-C2-REROUTE-1".to_string();
+        {
+            let mut g = rt.inner.lock().unwrap();
+            for (t_id, title) in [(&tid, "Patch Task 1"), (&tid_other, "Other Task 2")] {
+                g.orchestration.tasks.push(OrchestratedTask {
+                    task_id: t_id.clone(),
+                    title: title.into(),
+                    objective: "Verify C2 patch".into(),
+                    project_id: "proj-c2".into(),
+                    workspace_path: ws.clone(),
+                    target_paths: vec!["src/app.js".into()],
+                    depends_on: vec![],
+                    supervisor_slot: SlotId::Codex,
+                    executor_slot: SlotId::Neon,
+                    verifier_slot: SlotId::Carbon,
+                    state: TaskState::InProgress,
+                    technical_accepted: false,
+                    user_accepted: false,
+                    consecutive_revision_failures: 0,
+                    reassessment_required: false,
+                    reassessment_completed: false,
+                    blocker_reason: String::new(),
+                    verified_digest_json: String::new(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                });
+            }
+            for (oid, kind, slot, role, seq, am, tmodel) in [
+                (&op_ver, OperationKind::IndependentVerification, SlotId::Carbon, AgentRole::IndependentReviewer, 1, "", "strong"),
+                (&op_tr, OperationKind::TechnicalReview, SlotId::Codex, AgentRole::ChiefSupervisor, 2, "", "gpt-6.2-sol"),
+                (&op_hreq, OperationKind::SurveyOrResearch, SlotId::Agent6, AgentRole::Researcher, 3, "helium_req:MSG-C2-HREQ", "gemini-helium"),
+                (&op_rr, OperationKind::ImplementChange, SlotId::Neon, AgentRole::SeniorExecutor, 4, "", "standard"),
+            ] {
+                g.orchestration.operations.push(RuntimeOperation {
+                    operation_id: oid.clone(),
+                    task_id: tid.clone(),
+                    assignment_id: String::new(),
+                    kind,
+                    slot_id: slot,
+                    role,
+                    state: OperationState::Running,
+                    waiting_reason: None,
+                    depends_on_ops: vec![],
+                    sequence_order: seq,
+                    transport_retries_used: 0,
+                    transport_retry_limit: 3,
+                    quota_reset_at: String::new(),
+                    blocker_reason: String::new(),
+                    evidence_summary: String::new(),
+                    pre_snapshot_json: String::new(),
+                    post_snapshot_json: String::new(),
+                    stop_confirmed: false,
+                    complexity_level: "CX2".into(),
+                    target_model: tmodel.into(),
+                    target_effort: "low".into(),
+                    routing_rationale: String::new(),
+                    assembly_mode: am.into(),
+                    dispatched_prompt: String::new(),
+                    candidate_fingerprint_json: String::new(),
+                    step_objective: String::new(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                });
+            }
+
+            // --- P1-01: Multi-recipient ContextUpdate (Sol, Neon, Hydragon, Carbon) + higher rev + other task ---
+            for (mid, task_id_m, recip, rev) in [
+                ("MSG-CU-SOL", &tid, DepartmentRole::Sol, 3u64),
+                ("MSG-CU-NEON", &tid, DepartmentRole::Neon, 3u64),
+                ("MSG-CU-NEON-R5", &tid, DepartmentRole::Neon, 5u64),
+                ("MSG-CU-HYD", &tid, DepartmentRole::Hydragon, 3u64),
+                ("MSG-CU-CARB", &tid, DepartmentRole::Carbon, 3u64),
+                ("MSG-CU-OTHER-NEON", &tid_other, DepartmentRole::Neon, 3u64),
+            ] {
+                let env = AgentMessageEnvelope {
+                    message_id: mid.into(),
+                    idempotency_key: format!("cu:{}", mid),
+                    schema_version: 4,
+                    project_id: "proj-c2".into(),
+                    task_id: task_id_m.clone(),
+                    stage_id: String::new(),
+                    step_id: "req".into(),
+                    attempt_id: String::new(),
+                    sender: DepartmentRole::User,
+                    recipient: recip,
+                    sender_session_id: String::new(),
+                    thread_id: task_id_m.clone(),
+                    reply_to: String::new(),
+                    correlation_id: String::new(),
+                    kind: AgentMessageKind::ContextUpdate,
+                    summary: format!("CU for {:?}", recip),
+                    body: "Updated spec".into(),
+                    refs: vec![],
+                    context_revision: rev,
+                    plan_revision: 1,
+                    code_revision: String::new(),
+                    grant_id: String::new(),
+                    sent_at: now.clone(),
+                    delivery_state: MessageDeliveryState::Queued,
+                    received_at: String::new(),
+                    handled_at: String::new(),
+                    priority: 1,
+                };
+                v4_router::record_agent_message_locked(&mut g, &rt.store, env);
+            }
+
+            // Deliver context to Neon at rev 3 (simulating dispatch) then ACK Neon at rev 3!
+            for m in &mut g.v4.agent_messages {
+                if m.task_id == tid
+                    && m.recipient == DepartmentRole::Neon
+                    && m.context_revision <= 3
+                    && m.kind == AgentMessageKind::ContextUpdate
+                {
+                    m.delivery_state = MessageDeliveryState::Dispatched;
+                }
+            }
+            v4_router::record_context_ack_and_advance_updates_locked(
+                &mut g,
+                &rt.store,
+                &tid,
+                DepartmentRole::Neon,
+                "sess-neon-1",
+                3,
+                2,
+                true,
+            );
+            let st_of = |id: &str| {
+                g.v4.agent_messages
+                    .iter()
+                    .find(|m| m.message_id == id)
+                    .unwrap()
+                    .delivery_state
+            };
+            assert_eq!(st_of("MSG-CU-NEON"), MessageDeliveryState::Acked, "P1-01: Neon R3 must be Acked");
+            assert_eq!(st_of("MSG-CU-NEON-R5"), MessageDeliveryState::Queued, "P1-01: Newer R5 must NOT be Acked by R3");
+            assert_eq!(st_of("MSG-CU-SOL"), MessageDeliveryState::Queued, "P1-01: Sol must NOT be Acked by Neon");
+            assert_eq!(st_of("MSG-CU-HYD"), MessageDeliveryState::Queued, "P1-01: Hydragon must NOT be Acked by Neon");
+            assert_eq!(st_of("MSG-CU-CARB"), MessageDeliveryState::Queued, "P1-01: Carbon must NOT be Acked by Neon");
+            assert_eq!(st_of("MSG-CU-OTHER-NEON"), MessageDeliveryState::Queued, "P1-01: Other task Neon must NOT be Acked");
+
+            // Seed Carbon FAIL report + open Blocker for P1-02 test
+            v4_router::record_verification_report_locked(
+                &mut g,
+                &rt.store,
+                StructuredVerificationReport {
+                    report_id: "VR-FAIL-1".into(),
+                    task_id: tid.clone(),
+                    step_id: op_ver.clone(),
+                    verifier: DepartmentRole::Carbon,
+                    overall_verdict: StructuredVerdictKind::Fail,
+                    code_revision: "abc".into(),
+                    binary_sha256: String::new(),
+                    criteria: vec![],
+                    security_findings: vec![],
+                    limitations: vec![],
+                    created_at: now.clone(),
+                },
+            );
+            v4_router::record_agent_message_locked(
+                &mut g,
+                &rt.store,
+                AgentMessageEnvelope {
+                    message_id: "MSG-BLK-1".into(),
+                    idempotency_key: "blk:1".into(),
+                    schema_version: 4,
+                    project_id: "proj-c2".into(),
+                    task_id: tid.clone(),
+                    stage_id: String::new(),
+                    step_id: "step1".into(),
+                    attempt_id: String::new(),
+                    sender: DepartmentRole::Neon,
+                    recipient: DepartmentRole::Sol,
+                    sender_session_id: String::new(),
+                    thread_id: tid.clone(),
+                    reply_to: String::new(),
+                    correlation_id: String::new(),
+                    kind: AgentMessageKind::Blocker,
+                    summary: "Unresolved test failure".into(),
+                    body: "assert.equal(1, 2)".into(),
+                    refs: vec![],
+                    context_revision: 1,
+                    plan_revision: 1,
+                    code_revision: String::new(),
+                    grant_id: String::new(),
+                    sent_at: now.clone(),
+                    delivery_state: MessageDeliveryState::Queued,
+                    received_at: String::new(),
+                    handled_at: String::new(),
+                    priority: 2,
+                },
+            );
+            // Seed ResearchRequest for P2-02 empty Helium test
+            v4_router::record_agent_message_locked(
+                &mut g,
+                &rt.store,
+                AgentMessageEnvelope {
+                    message_id: "MSG-C2-HREQ".into(),
+                    idempotency_key: "hreq:c2".into(),
+                    schema_version: 4,
+                    project_id: "proj-c2".into(),
+                    task_id: tid.clone(),
+                    stage_id: String::new(),
+                    step_id: "step1".into(),
+                    attempt_id: String::new(),
+                    sender: DepartmentRole::Neon,
+                    recipient: DepartmentRole::Helium,
+                    sender_session_id: String::new(),
+                    thread_id: tid.clone(),
+                    reply_to: String::new(),
+                    correlation_id: String::new(),
+                    kind: AgentMessageKind::ResearchRequest,
+                    summary: "Need doc".into(),
+                    body: "Read doc".into(),
+                    refs: vec![],
+                    context_revision: 1,
+                    plan_revision: 1,
+                    code_revision: String::new(),
+                    grant_id: String::new(),
+                    sent_at: now.clone(),
+                    delivery_state: MessageDeliveryState::Queued,
+                    received_at: String::new(),
+                    handled_at: String::new(),
+                    priority: 2,
+                },
+            );
+        }
+
+        // --- P1-02: Sol TechnicalReview completes while Carbon verdict is FAIL -> MUST NOT set technical_accepted=true! ---
+        let _ = rt
+            .finalize_orchestrated_operation_with_zero_change_gate(
+                &op_tr,
+                "att-tr-fail",
+                TurnEndKind::Completed,
+                "Duyệt báo cáo chẩn đoán lỗi.".into(),
+                None,
+                None,
+                true,
+                None,
+            )
+            .expect("finalize TR under FAIL");
+        {
+            let g = rt.inner.lock().unwrap();
+            let t = g.orchestration.task(&tid).unwrap();
+            assert!(!t.technical_accepted, "P1-02: MUST NOT set technical_accepted=true when Carbon verdict is FAIL");
+            assert_eq!(t.state, TaskState::Blocked, "P1-02: Task must park Blocked instead of Accepted");
+            assert!(v4_router::can_grant_technical_acceptance_locked(&g, &tid).is_err());
+        }
+        assert!(
+            rt.streamlined_confirm_workflow_acceptance(&tid).is_err(),
+            "P1-02: Workflow acceptance must reject task with Carbon FAIL / open blocker"
+        );
+        rt.seed_luna_available_for_test();
+        assert!(
+            rt.streamlined_execute_designated_commit(&tid, Some("bad commit".into())).is_err(),
+            "P1-02: Luna Commit must reject task that failed Carbon verification"
+        );
+
+        // --- P2-02: Empty Helium survey marks BOTH ResearchRequest=Failed AND op.state=Failed AND task.state=Blocked ---
+        let h_st = rt
+            .finalize_orchestrated_operation_with_zero_change_gate(
+                &op_hreq,
+                "att-hreq-empty",
+                TurnEndKind::Completed,
+                format!("{} ended with Completed.", op_hreq),
+                None,
+                None,
+                true,
+                None,
+            )
+            .expect("finalize empty hreq");
+        assert_eq!(h_st, OperationState::Failed, "P2-02: Empty Helium op must transition to Failed");
+        {
+            let g = rt.inner.lock().unwrap();
+            assert_eq!(g.orchestration.operation(&op_hreq).unwrap().state, OperationState::Failed);
+            assert_eq!(g.orchestration.task(&tid).unwrap().state, TaskState::Blocked);
+            let rr = g.v4.agent_messages.iter().find(|m| m.message_id == "MSG-C2-HREQ").unwrap();
+            assert_eq!(rr.delivery_state, MessageDeliveryState::Failed);
+        }
+
+        // --- P2-04: OP-REV-* telemetry uses canonical model IDs (never "standard"/"strong") ---
+        {
+            let mut g = rt.inner.lock().unwrap();
+            let rev_ops = g
+                .orchestration
+                .enqueue_bounded_revision_cycle(&tid, &op_ver)
+                .expect("enqueue revision cycle");
+            let rev_op = rev_ops.iter().find(|o| o.operation_id.starts_with("OP-REV-")).unwrap();
+            assert_eq!(rev_op.target_model, "gemini-4-neon", "P2-04: Revision op must carry canonical model ID");
+            assert_ne!(rev_op.target_model, "standard");
+            let ver_op = rev_ops.iter().find(|o| o.operation_id.starts_with("OP-VER-")).unwrap();
+            assert_eq!(ver_op.target_model, "gemini-4-carbon");
+        }
+
+        // --- P2-03: Persist `model_reroute_recoveries` across full Bridge restart! ---
+        let rr1 = rt
+            .finalize_orchestrated_operation_with_zero_change_gate(
+                &op_rr,
+                "att-rr-p1",
+                TurnEndKind::Failed,
+                String::new(),
+                Some("[MODEL_REROUTED] from gpt-6.2-sol to gpt-6-luna".into()),
+                None,
+                true,
+                None,
+            )
+            .expect("reroute 1");
+        assert_eq!(rr1, OperationState::Queued, "First reroute auto-requeues once");
+        rt.shutdown_all();
+
+        // Reopen fresh RuntimeManager on the SAME SQLite DB -> 2nd reroute MUST fail closed!
+        let rt2 = RuntimeManager::new(StateStore::open_at(db_path.clone()).unwrap(), Arc::new(|_| {})).unwrap();
+        {
+            let mut g = rt2.inner.lock().unwrap();
+            if let Some(o) = g.orchestration.operation_mut(&op_rr) {
+                o.state = OperationState::Running;
+            }
+        }
+        let rr2 = rt2
+            .finalize_orchestrated_operation_with_zero_change_gate(
+                &op_rr,
+                "att-rr-p2",
+                TurnEndKind::Failed,
+                String::new(),
+                Some("[MODEL_REROUTED] from gpt-6.2-sol to gpt-6-luna".into()),
+                None,
+                true,
+                None,
+            )
+            .expect("reroute 2 after restart");
+        assert_eq!(rr2, OperationState::Failed, "P2-03: Reroute limit MUST survive Bridge restart and fail closed");
+
+        rt2.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

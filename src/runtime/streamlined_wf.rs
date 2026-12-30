@@ -5993,6 +5993,11 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
             if incomplete {
                 return Err("Chưa thể nghiệm thu toàn bộ quy trình khi vẫn còn bước chưa hoàn thành.".into());
             }
+            for gid in &group_ids {
+                if let Err(reason) = crate::runtime::v4_router::can_grant_technical_acceptance_locked(&g, gid) {
+                    return Err(format!("Chưa thể nghiệm thu quy trình ({}): {}", gid, reason));
+                }
+            }
 
             let root_tid = group_ids[0].clone();
             let now_rfc = Utc::now().to_rfc3339();
@@ -6188,6 +6193,12 @@ Kết thúc báo cáo bằng ĐÚNG 1 dòng ở cuối: `VERDICT: PASS` hoặc `
                 None => Err("Không tìm thấy bước/quy trình cần lưu code.".to_string()),
                 Some(task) if !is_done(&task) => Err("Chỉ có thể lưu code (commit) sau khi bước này đã hoàn thành/đạt kiểm chứng.".to_string()),
                 Some(task) => {
+                    if let Err(reason) = crate::runtime::v4_router::can_grant_technical_acceptance_locked(&g, &task.task_id) {
+                        return Err(format!(
+                            "Không thể lưu code (commit) khi chưa đủ điều kiện nghiệm thu kỹ thuật: {}",
+                            reason
+                        ));
+                    }
                 let proj_refs: Vec<&OrchestratedTask> = g
                     .orchestration
                     .tasks

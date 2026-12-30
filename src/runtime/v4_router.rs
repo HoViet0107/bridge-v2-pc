@@ -790,11 +790,13 @@ pub(crate) fn build_and_deliver_context_block_locked(
         }
     };
 
-    // V4.0 §7 P2: Transition queued `ContextUpdate` envelopes covered by this dispatched context
-    // to `Dispatched` (never `Acked` until the runtime confirms turn completion!).
+    // V4.0 §7 P2 / P1-01: Transition queued `ContextUpdate` envelopes addressed SPECIFICALLY to `actor`
+    // and covered by this dispatched context revision to `Dispatched` (never cross-recipient, never `Acked`
+    // until the runtime confirms turn completion for that recipient!).
     let now_disp = Utc::now().to_rfc3339();
     for m in &mut g.v4.agent_messages {
         if m.task_id == task_id
+            && m.recipient == actor
             && m.kind == AgentMessageKind::ContextUpdate
             && m.context_revision <= ctx_rev
             && m.delivery_state == MessageDeliveryState::Queued
@@ -818,7 +820,9 @@ pub(crate) fn build_and_deliver_context_block_locked(
 }
 
 /// Persists a confirmed `ContextAckRecord` and advances matching `Dispatched` `ContextUpdate`
-/// envelopes to `Acked` (V4.0 §7 P2: only invoked after confirmed runtime turn completion!).
+/// envelopes addressed strictly to `actor` to `Acked` (or `Failed` on failed turn).
+/// V4.0 P1-01: Never lets one actor's ACK alter another recipient's `ContextUpdate`, and
+/// never lets an older `ctx_rev` ACK a newer revision (`m.context_revision <= ctx_rev`).
 pub(crate) fn record_context_ack_and_advance_updates_locked(
     inner: &mut RuntimeInner,
     store: &StateStore,
@@ -847,6 +851,7 @@ pub(crate) fn record_context_ack_and_advance_updates_locked(
         inner.v4.context_acks.insert(key, ack);
         for m in &mut inner.v4.agent_messages {
             if m.task_id == task_id
+                && m.recipient == actor
                 && m.kind == AgentMessageKind::ContextUpdate
                 && m.context_revision <= ctx_rev
                 && m.delivery_state == MessageDeliveryState::Dispatched
@@ -860,6 +865,7 @@ pub(crate) fn record_context_ack_and_advance_updates_locked(
     } else {
         for m in &mut inner.v4.agent_messages {
             if m.task_id == task_id
+                && m.recipient == actor
                 && m.kind == AgentMessageKind::ContextUpdate
                 && m.context_revision <= ctx_rev
                 && m.delivery_state == MessageDeliveryState::Dispatched
@@ -872,6 +878,121 @@ pub(crate) fn record_context_ack_and_advance_updates_locked(
         }
     }
     inner.sync_v4_snapshot();
+}
+
+/// Canonical P1-02 technical acceptance gate: prevents setting `technical_accepted = true` or
+/// allowing normal commit when Carbon's latest verification failed, open blockers remain, or
+/// required verification evidence is missing/stale.
+pub(crate) fn can_grant_technical_acceptance_locked(
+    g: &RuntimeInner,
+    task_id: &str,
+) -> Result<(), String> {
+    // 1. Check latest structured Carbon verification report for this task (list is newest-first).
+    if let Some(latest_vr) = g
+        .v4
+        .verification_reports
+        .iter()
+        .find(|r| r.task_id == task_id)
+    {
+        if matches!(
+            latest_vr.overall_verdict,
+            crate::orchestration::v4_department::StructuredVerdictKind::Fail
+                | crate::orchestration::v4_department::StructuredVerdictKind::Blocked
+        ) {
+            return Err(format!(
+                "Báo cáo kiểm chứng Carbon mới nhất ({}) có kết quả {:?} — không thể nghiệm thu kỹ thuật.",
+                latest_vr.report_id, latest_vr.overall_verdict
+            ));
+        }
+    }
+
+    // 2. Check latest IndependentVerification operation state (if any exists on this task).
+    let latest_ver_op = g
+        .orchestration
+        .operations
+        .iter()
+        .filter(|o| {
+            o.task_id == task_id
+                && o.kind == crate::orchestration::OperationKind::IndependentVerification
+                && o.state != crate::orchestration::OperationState::Cancelled
+        })
+        .max_by_key(|o| o.sequence_order);
+    if let Some(vop) = latest_ver_op {
+        if vop.state != crate::orchestration::OperationState::Completed {
+            return Err(format!(
+                "Bước kiểm chứng độc lập mới nhất ({}) đang ở trạng thái {:?} (chưa hoàn tất ĐẠT).",
+                vop.operation_id, vop.state
+            ));
+        }
+    }
+
+    // 3. Check unresolved Blocker agent messages on this task.
+    let open_blockers: Vec<&AgentMessageEnvelope> = g
+        .v4
+        .agent_messages
+        .iter()
+        .filter(|m| {
+            m.task_id == task_id
+                && m.kind == AgentMessageKind::Blocker
+                && matches!(
+                    m.delivery_state,
+                    MessageDeliveryState::Queued | MessageDeliveryState::Dispatched
+                )
+        })
+        .collect();
+    if !open_blockers.is_empty() {
+        return Err(format!(
+            "Còn {} blocker chưa được giải quyết ({}) — không thể nghiệm thu kỹ thuật.",
+            open_blockers.len(),
+            open_blockers[0].summary
+        ));
+    }
+
+    // 4. Check open V3.1 defects recorded for this task.
+    let open_defect_count = g
+        .snapshot
+        .v31
+        .open_defects
+        .iter()
+        .filter(|d| d.workflow_id == task_id || d.step_id == task_id)
+        .count();
+    if open_defect_count > 0 {
+        return Err(format!(
+            "Còn {} lỗi mở chưa được khắc phục trên tác vụ '{}'.",
+            open_defect_count, task_id
+        ));
+    }
+
+    Ok(())
+}
+
+/// Marks previously queued/dispatched/received `Blocker` messages on `task_id` as `Handled`
+/// ONLY when an independent verification genuinely passes (never silently on failure!).
+pub(crate) fn resolve_open_blockers_on_verified_pass_locked(
+    g: &mut RuntimeInner,
+    store: &StateStore,
+    task_id: &str,
+) {
+    let now = Utc::now().to_rfc3339();
+    let mut changed = false;
+    for m in &mut g.v4.agent_messages {
+        if m.task_id == task_id
+            && m.kind == AgentMessageKind::Blocker
+            && matches!(
+                m.delivery_state,
+                MessageDeliveryState::Queued | MessageDeliveryState::Dispatched
+            )
+        {
+            m.delivery_state = MessageDeliveryState::Handled;
+            m.handled_at = now.clone();
+            let mc = m.clone();
+            let _ = store.update_v4_agent_message(&mc);
+            changed = true;
+        }
+    }
+    if changed {
+        g.sync_v4_snapshot();
+    }
 }
 
 /// Pure helper invoked while holding `inner` to record an idempotent agent message.
@@ -2196,37 +2317,53 @@ impl RuntimeManager {
             };
             save_checkpoint_locked(&mut g, &self.store, cp);
 
-            // Record notice envelope so Sol/executors see the exact requirement delta!
-            let env = AgentMessageEnvelope {
-                message_id: format!("MSG-{}", &Uuid::new_v4().simple().to_string()[..12]),
-                idempotency_key: format!("req_change:{}:v{}", task_id, next_ver),
-                schema_version: 4,
-                project_id,
-                task_id: task_id.to_string(),
-                stage_id: String::new(),
-                step_id: "requirement_change".to_string(),
-                attempt_id: String::new(),
-                sender: DepartmentRole::User,
-                recipient: DepartmentRole::Sol,
-                sender_session_id: String::new(),
-                thread_id: task_id.to_string(),
-                reply_to: String::new(),
-                correlation_id: format!("REQ-{}-V{}", task_id, next_ver),
-                kind: AgentMessageKind::ContextUpdate,
-                summary: format!("Thay đổi yêu cầu (v{}): {}", next_ver, summary),
-                body: trimmed.to_string(),
-                refs: vec![],
-                context_revision: ctx_rev,
-                plan_revision: g.snapshot.v31.current_plan_version(task_id) as u64,
-                code_revision: String::new(),
-                grant_id: String::new(),
-                sent_at: now,
-                delivery_state: MessageDeliveryState::Queued,
-                received_at: String::new(),
-                handled_at: String::new(),
-                priority: 1,
-            };
-            record_agent_message_locked(&mut g, &self.store, env);
+            // Record per-recipient notice envelopes so Sol and each impacted agent independently
+            // receive and ACK the exact requirement delta (P1-01 strict recipient isolation).
+            let mut recipients: Vec<DepartmentRole> = vec![DepartmentRole::Sol];
+            for op in g
+                .orchestration
+                .operations
+                .iter()
+                .filter(|o| o.task_id == task_id)
+            {
+                let role = slot_to_department_role(op.slot_id);
+                if !recipients.contains(&role) {
+                    recipients.push(role);
+                }
+            }
+            let plan_rev = g.snapshot.v31.current_plan_version(task_id) as u64;
+            for recip in recipients {
+                let env = AgentMessageEnvelope {
+                    message_id: format!("MSG-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                    idempotency_key: format!("req_change:{}:v{}:{}", task_id, next_ver, recip.as_str()),
+                    schema_version: 4,
+                    project_id: project_id.clone(),
+                    task_id: task_id.to_string(),
+                    stage_id: String::new(),
+                    step_id: "requirement_change".to_string(),
+                    attempt_id: String::new(),
+                    sender: DepartmentRole::User,
+                    recipient: recip,
+                    sender_session_id: String::new(),
+                    thread_id: task_id.to_string(),
+                    reply_to: String::new(),
+                    correlation_id: format!("REQ-{}-V{}", task_id, next_ver),
+                    kind: AgentMessageKind::ContextUpdate,
+                    summary: format!("Thay đổi yêu cầu (v{}): {}", next_ver, summary),
+                    body: trimmed.to_string(),
+                    refs: vec![],
+                    context_revision: ctx_rev,
+                    plan_revision: plan_rev,
+                    code_revision: String::new(),
+                    grant_id: String::new(),
+                    sent_at: now.clone(),
+                    delivery_state: MessageDeliveryState::Queued,
+                    received_at: String::new(),
+                    handled_at: String::new(),
+                    priority: 1,
+                };
+                record_agent_message_locked(&mut g, &self.store, env);
+            }
             g.sync_v4_snapshot();
             g.sync_orchestration_snapshot();
             g.push_event(

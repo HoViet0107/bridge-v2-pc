@@ -1868,18 +1868,19 @@ static DISK_SHA_NOTIFY_PENDING: AtomicBool = AtomicBool::new(false);
 static DISK_SHA_LISTENER: OnceLock<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
 const DISK_SHA_NOTIFY_COALESCE_MS: u64 = 250;
 #[cfg(test)]
-static DISK_SHA_FORCE_ASYNC_IN_TEST: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
-static WF_GROUP_CACHE_FORCE_IN_TEST: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static DISK_SHA_FORCE_ASYNC_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WF_GROUP_CACHE_FORCE_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[cfg(test)]
 pub fn set_disk_sha_force_async_in_test(v: bool) {
-    DISK_SHA_FORCE_ASYNC_IN_TEST.store(v, Ordering::Relaxed);
+    DISK_SHA_FORCE_ASYNC_IN_TEST.with(|c| c.set(v));
 }
 
 #[cfg(test)]
 pub fn set_wf_group_cache_force_in_test(v: bool) {
-    WF_GROUP_CACHE_FORCE_IN_TEST.store(v, Ordering::Relaxed);
+    WF_GROUP_CACHE_FORCE_IN_TEST.with(|c| c.set(v));
 }
 
 pub fn set_disk_sha_completed_listener(cb: Arc<dyn Fn() + Send + Sync>) {
@@ -2351,7 +2352,7 @@ fn memoized_disk_file_sha256(abs_path: &Path) -> DiskShaLookup {
         }
     }
     #[cfg(test)]
-    let run_async = DISK_SHA_FORCE_ASYNC_IN_TEST.load(Ordering::Relaxed);
+    let run_async = DISK_SHA_FORCE_ASYNC_IN_TEST.with(|c| c.get());
     #[cfg(not(test))]
     let run_async = true;
 
@@ -3362,7 +3363,7 @@ pub fn project_shared_workflow_group_cached(
     #[cfg(not(test))]
     let use_group_cache = true;
     #[cfg(test)]
-    let use_group_cache = WF_GROUP_CACHE_FORCE_IN_TEST.load(Ordering::Relaxed);
+    let use_group_cache = WF_GROUP_CACHE_FORCE_IN_TEST.with(|c| c.get());
     if !use_group_cache {
         return Arc::new(project_shared_workflow_group_uncached(
             snap,
@@ -8956,7 +8957,7 @@ mod item2a_disk_sha_tests {
             notified_c.fetch_add(1, Ordering::Relaxed);
         }));
         let epoch_before = disk_sha_completed_epoch();
-        DISK_SHA_FORCE_ASYNC_IN_TEST.store(true, Ordering::Relaxed);
+        DISK_SHA_FORCE_ASYNC_IN_TEST.with(|c| c.set(true));
         let first = memoized_disk_file_sha256(&file_path);
         assert_eq!(first, DiskShaLookup::Pending);
         // Second call while in-flight deduplicates without panic
@@ -8976,7 +8977,7 @@ mod item2a_disk_sha_tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        DISK_SHA_FORCE_ASYNC_IN_TEST.store(false, Ordering::Relaxed);
+        DISK_SHA_FORCE_ASYNC_IN_TEST.with(|c| c.set(false));
         assert_eq!(ready_sha.as_deref(), Some(expected_sha.as_str()));
         assert!(disk_sha_completed_epoch() > epoch_before);
         assert!(

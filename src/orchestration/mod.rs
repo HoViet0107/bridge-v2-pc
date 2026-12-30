@@ -2032,24 +2032,47 @@ impl OrchestrationEngine {
             })
             .unwrap_or_else(|| ("strong".to_string(), "medium".to_string()));
 
+        let canonical_slot_model = |slot: SlotId| -> String {
+            match slot {
+                SlotId::Codex => crate::orchestration::v4_department::SOL_MODEL_ID.to_string(),
+                SlotId::Neon | SlotId::NeonOrchestrator => {
+                    crate::orchestration::v4_department::NEON_MODEL_ID.to_string()
+                }
+                SlotId::Hydrogen => {
+                    crate::orchestration::v4_department::HYDRAGON_MODEL_ID.to_string()
+                }
+                SlotId::Carbon | SlotId::CarbonOrchestrator => {
+                    crate::orchestration::v4_department::CARBON_MODEL_ID.to_string()
+                }
+                SlotId::Agent6 => crate::orchestration::v4_department::HELIUM_MODEL_ID.to_string(),
+                SlotId::Flexible => crate::orchestration::v4_department::NEON_MODEL_ID.to_string(),
+            }
+        };
+        let normalize_model_id = |raw: &str, slot: SlotId| -> String {
+            let t = raw.trim();
+            if t.is_empty()
+                || t.eq_ignore_ascii_case("standard")
+                || t.eq_ignore_ascii_case("strong")
+                || t.eq_ignore_ascii_case("fast")
+            {
+                canonical_slot_model(slot)
+            } else {
+                t.to_string()
+            }
+        };
+
         // Cause-driven retry escalation (`II.7`):
         // - 1st revision (`consecutive_failures <= 1`): preserve effort + supply concrete failure evidence.
         // - 2nd+ revision (`consecutive_failures >= 2`): escalate effort +1 bounded step (`low -> medium -> high`)!
         let (next_exec_effort, next_exec_model, rev_rationale) = if executor_slot == SlotId::Codex {
             (
                 String::new(),
-                String::new(),
+                canonical_slot_model(SlotId::Codex),
                 "Codex revision — fixed native thread configuration (AAH-R10).".to_string(),
             )
         } else if consecutive_failures >= 2 {
             let escalated = plan::escalate_effort_step(&prev_exec_effort).to_string();
-            let model = if escalated == "high" && prev_exec_model == "fast" {
-                "strong".to_string()
-            } else if prev_exec_model.is_empty() {
-                "standard".to_string()
-            } else {
-                prev_exec_model.clone()
-            };
+            let model = normalize_model_id(&prev_exec_model, executor_slot);
             (
                 escalated.clone(),
                 model,
@@ -2061,17 +2084,14 @@ impl OrchestrationEngine {
         } else {
             (
                 prev_exec_effort.clone(),
-                if prev_exec_model.is_empty() {
-                    "standard".to_string()
-                } else {
-                    prev_exec_model
-                },
+                normalize_model_id(&prev_exec_model, executor_slot),
                 format!(
                     "Cause-driven revision #1: kept Minimum Sufficient Effort '{}' and attached failure evidence (II.7).",
                     prev_exec_effort
                 ),
             )
         };
+        let prev_ver_model = normalize_model_id(&prev_ver_model, verifier_slot);
 
         let next_ver_effort = if verifier_slot == SlotId::Codex {
             String::new()
@@ -2292,10 +2312,16 @@ impl OrchestrationEngine {
             post_snapshot_json: String::new(),
             stop_confirmed: true,
             complexity_level: "CX2".into(),
-            target_model: if slot_id == SlotId::Codex {
-                String::new()
-            } else {
-                "standard".into()
+            target_model: match slot_id {
+                SlotId::Codex => crate::orchestration::v4_department::SOL_MODEL_ID.to_string(),
+                SlotId::Hydrogen => crate::orchestration::v4_department::HYDRAGON_MODEL_ID.to_string(),
+                SlotId::Carbon | SlotId::CarbonOrchestrator => {
+                    crate::orchestration::v4_department::CARBON_MODEL_ID.to_string()
+                }
+                SlotId::Agent6 => crate::orchestration::v4_department::HELIUM_MODEL_ID.to_string(),
+                SlotId::Neon | SlotId::NeonOrchestrator | SlotId::Flexible => {
+                    crate::orchestration::v4_department::NEON_MODEL_ID.to_string()
+                }
             },
             target_effort: if slot_id == SlotId::Codex {
                 String::new()
@@ -3116,14 +3142,19 @@ impl OrchestrationEngine {
 
     /// Explicitly marks Codex Technical Acceptance (`DA2`) — distinct from User Acceptance & `Completed`!
     pub fn record_technical_acceptance(&mut self, task_id: &str) -> Result<OrchestratedTask, String> {
-        let has_verified = self.operations.iter().any(|o| {
-            o.task_id == task_id
-                && o.kind == OperationKind::IndependentVerification
-                && o.state == OperationState::Completed
-        });
+        let latest_ver = self
+            .operations
+            .iter()
+            .filter(|o| {
+                o.task_id == task_id
+                    && o.kind == OperationKind::IndependentVerification
+                    && o.state != OperationState::Cancelled
+            })
+            .max_by_key(|o| o.sequence_order);
+        let has_verified = latest_ver.is_some_and(|o| o.state == OperationState::Completed);
         if !has_verified {
             return Err(
-                "Cannot grant Codex Technical Acceptance before IndependentVerification has Completed.".into(),
+                "Cannot grant Codex Technical Acceptance before the latest IndependentVerification has Completed.".into(),
             );
         }
         let task = self

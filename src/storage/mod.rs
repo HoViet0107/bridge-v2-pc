@@ -1337,11 +1337,12 @@ impl StateStore {
                 ON v4_agent_messages(recipient, delivery_state, sent_at ASC);
 
             CREATE TABLE IF NOT EXISTS v4_attachment_manifests (
-                attachment_id TEXT PRIMARY KEY,
                 task_id TEXT NOT NULL DEFAULT '',
+                attachment_id TEXT NOT NULL,
                 sha256 TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (task_id, attachment_id)
             );
             CREATE INDEX IF NOT EXISTS idx_v4_attach_task
                 ON v4_attachment_manifests(task_id, created_at DESC);
@@ -1405,6 +1406,42 @@ impl StateStore {
                 [],
             )
             .map_err(|e| format!("Failed migrating v31_permission_requests.meta_json: {}", e))?;
+        }
+
+        // V4.0 P2-01: Transactional idempotent upgrade of `v4_attachment_manifests` from legacy
+        // single-column `attachment_id TEXT PRIMARY KEY` to composite `PRIMARY KEY (task_id, attachment_id)`
+        // so multiple tasks can reference the same physical attachment independently without clobbering.
+        let attach_needs_composite_pk: bool = {
+            let mut stmt = tx
+                .prepare("PRAGMA table_info(v4_attachment_manifests)")
+                .map_err(|e| format!("Failed inspecting v4_attachment_manifests PK: {}", e))?;
+            let cols: Vec<(String, i64)> = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?)))
+                .map_err(|e| format!("Failed reading v4_attachment_manifests PK: {}", e))?
+                .filter_map(Result::ok)
+                .collect();
+            !cols.is_empty() && cols.iter().any(|(name, pk)| name == "task_id" && *pk == 0)
+        };
+        if attach_needs_composite_pk {
+            tx.execute_batch(
+                "
+                CREATE TABLE v4_attachment_manifests_new (
+                    task_id TEXT NOT NULL DEFAULT '',
+                    attachment_id TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (task_id, attachment_id)
+                );
+                INSERT OR REPLACE INTO v4_attachment_manifests_new (task_id, attachment_id, sha256, payload_json, created_at)
+                SELECT task_id, attachment_id, sha256, payload_json, created_at FROM v4_attachment_manifests;
+                DROP TABLE v4_attachment_manifests;
+                ALTER TABLE v4_attachment_manifests_new RENAME TO v4_attachment_manifests;
+                CREATE INDEX IF NOT EXISTS idx_v4_attach_task
+                    ON v4_attachment_manifests(task_id, created_at DESC);
+                ",
+            )
+            .map_err(|e| format!("Failed migrating v4_attachment_manifests to composite PK: {}", e))?;
         }
 
         // Additive non-destructive column check for `v31_commit_candidates.approval_json`
@@ -4482,6 +4519,18 @@ impl StateStore {
         Ok(())
     }
 
+    pub fn get_app_setting(&self, key: &str) -> Result<Option<String>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT value FROM app_settings WHERE key = ?1")
+            .map_err(|e| format!("Failed preparing app_setting query: {}", e))?;
+        match stmt.query_row(params![key], |r| r.get::<_, String>(0)) {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(format!("Failed reading app_setting '{}': {}", key, e)),
+        }
+    }
+
     pub fn set_app_setting(&self, key: &str, value: &str) -> Result<(), String> {
         let normalized_value = match key {
             "bridge_docs_folder" => sanitize_bridge_docs_folder(value),
@@ -7401,10 +7450,10 @@ impl StateStore {
     ) -> Result<(), String> {
         let conn = self.connect()?;
         conn.execute(
-            "INSERT INTO v4_attachment_manifests (attachment_id, task_id, sha256, payload_json, created_at)
+            "INSERT INTO v4_attachment_manifests (task_id, attachment_id, sha256, payload_json, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(attachment_id) DO UPDATE SET task_id = excluded.task_id, payload_json = excluded.payload_json",
-            params![attachment_id, task_id, sha256, payload_json, created_at],
+             ON CONFLICT(task_id, attachment_id) DO UPDATE SET sha256 = excluded.sha256, payload_json = excluded.payload_json",
+            params![task_id, attachment_id, sha256, payload_json, created_at],
         )
         .map_err(|e| format!("Failed upserting v4 attachment manifest: {}", e))?;
         Ok(())
